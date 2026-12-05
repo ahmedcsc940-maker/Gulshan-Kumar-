@@ -274,6 +274,10 @@ financeDocsRouter.get('/expenses', requireAuth, requireRole('admin', 'manager'),
     where += ' AND e.status = ?';
     params.push(String(req.query.status));
   }
+  if (req.query.spent_by && String(req.query.spent_by).trim()) {
+    where += ` AND LOWER(COALESCE(NULLIF(TRIM(e.spent_by), ''), u.full_name, '')) LIKE ?`;
+    params.push(`%${String(req.query.spent_by).trim().toLowerCase()}%`);
+  }
 
   const expenses = db
     .prepare(
@@ -308,6 +312,8 @@ financeDocsRouter.post(
       contract_id = null,
       expense_date,
       category,
+      vendor_name = '',
+      spent_by = '',
       description,
       amount,
       payment_mode = 'Cash',
@@ -340,13 +346,14 @@ financeDocsRouter.post(
       const initialStatus = req.user!.role === 'admin' ? 'Approved' : 'Pending';
       const validSource = source === 'RationRoomRent' ? 'RationRoomRent' : 'Manual';
       const voucherNumber = generateNextVoucherNumber();
+      const spentByClean = String(spent_by || '').trim().slice(0, 120) || req.user!.full_name || '';
 
       // deduct_from_salary is hard-enforced to 0 (Ration & Room Rent are ALWAYS Company Expenses)
       const info = db
         .prepare(
           `INSERT INTO expenses
-           (voucher_number, location_id, contract_id, expense_date, category, description, amount, payment_mode, deduct_from_salary, receipt_file_id, status, source, approved_by, approved_at, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
+           (voucher_number, location_id, contract_id, expense_date, category, vendor_name, spent_by, description, amount, payment_mode, deduct_from_salary, receipt_file_id, status, source, approved_by, approved_at, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           voucherNumber,
@@ -354,6 +361,8 @@ financeDocsRouter.post(
           contract_id ? Number(contract_id) : null,
           String(expense_date),
           String(category),
+          String(vendor_name || '').trim().slice(0, 160),
+          spentByClean,
           String(description).trim(),
           Math.round(Number(amount) * 100) / 100,
           String(payment_mode).trim() || 'Cash',
@@ -370,7 +379,7 @@ financeDocsRouter.post(
         'EXPENSE_CREATED',
         validSource === 'RationRoomRent' ? 'Ration & Room Rent' : 'Expenses',
         info.lastInsertRowid,
-        `${voucherNumber} ${category}: INR ${amount} (${initialStatus})`
+        `${voucherNumber} ${category}: INR ${amount} · Spent by: ${spentByClean || req.user!.full_name} (${initialStatus})`
       );
       res.status(201).json({ id: info.lastInsertRowid, voucher_number: voucherNumber, status: initialStatus });
     } catch (err: unknown) {
@@ -389,6 +398,7 @@ financeDocsRouter.put('/expenses/:id', requireAuth, requireRole('admin', 'manage
         expense_date: string;
         category: string;
         vendor_name: string;
+        spent_by?: string;
         description: string;
         amount: number;
         payment_mode: string;
@@ -432,6 +442,7 @@ financeDocsRouter.put('/expenses/:id', requireAuth, requireRole('admin', 'manage
   const nextDate = mergeText(body.expense_date, existing.expense_date, 'expense_date', clearFields, { required: true });
   const nextCategory = mergeEnum(body.category, existing.category, VALID_EXPENSE_CATEGORIES, existing.category);
   const nextVendor = mergeText(body.vendor_name, existing.vendor_name, 'vendor_name', clearFields);
+  const nextSpentBy = mergeText(body.spent_by, existing.spent_by || '', 'spent_by', clearFields).slice(0, 120);
   const nextDesc = mergeText(body.description, existing.description, 'description', clearFields, { required: true });
   const nextAmount = mergeNumber(body.amount, existing.amount, 'amount', new Set(), { min: 0.01, round2: true });
   const nextPaymentMode = mergeText(body.payment_mode, existing.payment_mode, 'payment_mode', clearFields, { required: true }) || 'Cash';
@@ -450,7 +461,7 @@ financeDocsRouter.put('/expenses/:id', requireAuth, requireRole('admin', 'manage
       return db
         .prepare(
           `UPDATE expenses
-           SET location_id = ?, contract_id = ?, expense_date = ?, category = ?, vendor_name = ?,
+           SET location_id = ?, contract_id = ?, expense_date = ?, category = ?, vendor_name = ?, spent_by = ?,
                description = ?, amount = ?, payment_mode = ?, updated_by = ?, updated_at = datetime('now'),
                row_version = COALESCE(row_version, 1) + 1
            WHERE id = ? AND COALESCE(row_version, 1) = ?`
@@ -461,6 +472,7 @@ financeDocsRouter.put('/expenses/:id', requireAuth, requireRole('admin', 'manage
           nextDate,
           nextCategory,
           nextVendor,
+          nextSpentBy,
           nextDesc,
           nextAmount,
           nextPaymentMode,
@@ -472,7 +484,7 @@ financeDocsRouter.put('/expenses/:id', requireAuth, requireRole('admin', 'manage
     return db
       .prepare(
         `UPDATE expenses
-         SET location_id = ?, contract_id = ?, expense_date = ?, category = ?, vendor_name = ?,
+         SET location_id = ?, contract_id = ?, expense_date = ?, category = ?, vendor_name = ?, spent_by = ?,
              description = ?, amount = ?, payment_mode = ?, updated_by = ?, updated_at = datetime('now'),
              row_version = COALESCE(row_version, 1) + 1
          WHERE id = ?`
@@ -483,6 +495,7 @@ financeDocsRouter.put('/expenses/:id', requireAuth, requireRole('admin', 'manage
         nextDate,
         nextCategory,
         nextVendor,
+        nextSpentBy,
         nextDesc,
         nextAmount,
         nextPaymentMode,
@@ -650,11 +663,12 @@ financeDocsRouter.post('/expenses/commit-extracted', requireAuth, requireRole('a
 
       const voucherNumber = String(r.voucher_number || '').trim() || generateNextVoucherNumber();
       const rowConId = r.contract_id ? Number(r.contract_id) : contract_id ? Number(contract_id) : null;
+      const rowSpentBy = String(r.spent_by || req.body?.spent_by || req.user!.full_name || '').trim().slice(0, 120);
       db.prepare(
         `INSERT INTO expenses (
-          voucher_number, location_id, contract_id, expense_date, category, vendor_name, description, amount,
+          voucher_number, location_id, contract_id, expense_date, category, vendor_name, spent_by, description, amount,
           payment_mode, deduct_from_salary, receipt_file_id, status, source, fingerprint, approved_by, approved_at, created_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'PdfOcr', ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'PdfOcr', ?, ?, ?, ?)`
       ).run(
         voucherNumber,
         rowLocId,
@@ -662,6 +676,7 @@ financeDocsRouter.post('/expenses/commit-extracted', requireAuth, requireRole('a
         expDate,
         category,
         vendorName,
+        rowSpentBy,
         desc,
         amount,
         String(r.payment_mode || 'Bank Transfer').trim() || 'Bank Transfer',

@@ -1837,6 +1837,7 @@ export function initDatabase(): void {
       expense_date TEXT NOT NULL,
       category TEXT NOT NULL CHECK (category IN ('Fuel', 'Transport', 'Food', 'Ration', 'Room Rent', 'Materials', 'Labour', 'Scaffolding', 'Painting', 'Other')),
       vendor_name TEXT DEFAULT '',
+      spent_by TEXT DEFAULT '',
       description TEXT NOT NULL,
       amount REAL NOT NULL DEFAULT 0,
       payment_mode TEXT NOT NULL DEFAULT 'Cash',
@@ -2635,6 +2636,7 @@ export function initDatabase(): void {
   }
   safeAddColumn('expenses', "voucher_number TEXT DEFAULT ''");
   safeAddColumn('expenses', "vendor_name TEXT DEFAULT ''");
+  safeAddColumn('expenses', "spent_by TEXT DEFAULT ''");
   safeAddColumn('expenses', "fingerprint TEXT DEFAULT ''");
   safeAddColumn('expenses', "reversal_reason TEXT DEFAULT ''");
   safeAddColumn('expenses', 'reversed_by INTEGER');

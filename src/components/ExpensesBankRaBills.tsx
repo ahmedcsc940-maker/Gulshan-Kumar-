@@ -75,6 +75,7 @@ interface ExpenseRow {
   expense_date: string;
   category: string;
   vendor_name?: string;
+  spent_by?: string;
   description: string;
   amount: number;
   payment_mode: string;
@@ -122,6 +123,7 @@ export function ExpensesModule({
   const [filterLoc, setFilterLoc] = useState('');
   const [filterMonth, setFilterMonth] = useState('');
   const [filterCat, setFilterCat] = useState('');
+  const [filterSpentBy, setFilterSpentBy] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -152,6 +154,7 @@ export function ExpensesModule({
     expense_date: TODAY_ISO(),
     category: onlyRationRent ? 'Ration' : 'Fuel',
     vendor_name: '',
+    spent_by: user.full_name || '',
     description: '',
     amount: '',
     payment_mode: 'Cash',
@@ -222,6 +225,7 @@ export function ExpensesModule({
       expense_date: TODAY_ISO(),
       category: onlyRationRent ? 'Ration' : 'Fuel',
       vendor_name: '',
+      spent_by: user.full_name || '',
       description: '',
       amount: '',
       payment_mode: 'Cash',
@@ -240,6 +244,7 @@ export function ExpensesModule({
       expense_date: row.expense_date,
       category: row.category,
       vendor_name: row.vendor_name || '',
+      spent_by: row.spent_by || row.created_by_name || '',
       description: row.description,
       amount: String(row.amount),
       payment_mode: row.payment_mode || 'Cash',
@@ -268,8 +273,9 @@ export function ExpensesModule({
             location_id: nextLocationId,
             contract_id: nextContractId,
             vendor_name: form.vendor_name,
+            spent_by: form.spent_by,
           },
-          ['location_id', 'contract_id', 'vendor_name']
+          ['location_id', 'contract_id', 'vendor_name', 'spent_by']
         );
         await apiFetch(`/api/expenses/${editing.id}`, {
           method: 'PUT',
@@ -280,6 +286,7 @@ export function ExpensesModule({
             expense_date: form.expense_date,
             category: form.category,
             vendor_name: form.vendor_name,
+            spent_by: form.spent_by.trim(),
             description: form.description,
             amount: form.amount === '' ? editing.amount : Number(form.amount),
             payment_mode: form.payment_mode,
@@ -295,6 +302,7 @@ export function ExpensesModule({
         fd.append('expense_date', form.expense_date);
         fd.append('category', form.category);
         if (form.vendor_name) fd.append('vendor_name', form.vendor_name);
+        if (form.spent_by.trim()) fd.append('spent_by', form.spent_by.trim());
         fd.append('description', form.description);
         fd.append('amount', form.amount);
         fd.append('payment_mode', form.payment_mode);
@@ -448,16 +456,32 @@ export function ExpensesModule({
     }
   }
 
-  const approvedTotal = expenses
+  const spentBySuggestions = Array.from(
+    new Set(
+      [
+        user.full_name || '',
+        ...expenses.map((e) => (e.spent_by || e.created_by_name || '').trim()),
+      ].filter(Boolean)
+    )
+  ).sort((a, b) => a.localeCompare(b));
+
+  const visibleExpenses = filterSpentBy.trim()
+    ? expenses.filter((e) => {
+        const spender = (e.spent_by || e.created_by_name || '').toLowerCase();
+        return spender.includes(filterSpentBy.trim().toLowerCase());
+      })
+    : expenses;
+
+  const approvedTotal = visibleExpenses
     .filter((e) => e.status === 'Approved')
     .reduce((s, e) => s + e.amount, 0);
-  const pendingTotal = expenses
+  const pendingTotal = visibleExpenses
     .filter((e) => e.status === 'Pending')
     .reduce((s, e) => s + e.amount, 0);
-  const rationTotal = expenses
+  const rationTotal = visibleExpenses
     .filter((e) => e.category === 'Ration' && e.status !== 'Rejected' && e.status !== 'Reversed')
     .reduce((s, e) => s + e.amount, 0);
-  const roomRentTotal = expenses
+  const roomRentTotal = visibleExpenses
     .filter((e) => e.category === 'Room Rent' && e.status !== 'Rejected' && e.status !== 'Reversed')
     .reduce((s, e) => s + e.amount, 0);
 
@@ -468,7 +492,7 @@ export function ExpensesModule({
         subtitle={
           onlyRationRent
             ? 'Recorded strictly as Company Expenses. Database-enforced zero deduction from worker salaries.'
-            : 'Track fuel, transport, food, ration, room rent, materials, and labour site expenses with voucher numbers, receipts, and Admin approval.'
+            : 'Track fuel, transport, food, ration, room rent, materials, and labour site expenses with voucher numbers, spent-by accountability, receipts, and Admin approval.'
         }
         actions={
           <div className="flex flex-wrap items-center gap-2">
@@ -487,6 +511,7 @@ export function ExpensesModule({
                   columns: [
                     'Voucher #',
                     'Date',
+                    'Spent By',
                     'Category',
                     'Location',
                     'Work Order',
@@ -497,9 +522,10 @@ export function ExpensesModule({
                     'Status',
                     'Source',
                   ],
-                  rows: expenses.map((e) => [
+                  rows: visibleExpenses.map((e) => [
                     e.voucher_number || `EXP-${e.id}`,
                     e.expense_date,
+                    e.spent_by || e.created_by_name || '—',
                     e.category,
                     e.location_name || 'Company Wide',
                     e.work_order_number || '',
@@ -510,10 +536,11 @@ export function ExpensesModule({
                     e.status,
                     e.source,
                   ]),
-                  pdfColumns: ['Voucher #', 'Date', 'Category', 'Location', 'Description', 'Amount', 'Status'],
-                  pdfRows: expenses.map((e) => [
+                  pdfColumns: ['Voucher #', 'Date', 'Spent By', 'Category', 'Location', 'Description', 'Amount', 'Status'],
+                  pdfRows: visibleExpenses.map((e) => [
                     e.voucher_number || `#${e.id}`,
                     e.expense_date,
+                    e.spent_by || e.created_by_name || '—',
                     e.category,
                     e.location_name || 'General',
                     e.description,
@@ -571,7 +598,7 @@ export function ExpensesModule({
               value={formatINR(pendingTotal)}
               tone={pendingTotal > 0 ? 'warning' : 'default'}
             />
-            <StatCell label="Total Records" value={expenses.length} />
+            <StatCell label="Total Records" value={visibleExpenses.length} />
           </>
         )}
       </div>
@@ -609,13 +636,22 @@ export function ExpensesModule({
             ))}
           </select>
         )}
-        {(filterLoc || filterMonth || filterCat) && (
+        <input
+          type="text"
+          list="expense-spent-by-list"
+          value={filterSpentBy}
+          onChange={(e) => setFilterSpentBy(e.target.value)}
+          placeholder="Filter by Spent By..."
+          className="px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-md w-48"
+        />
+        {(filterLoc || filterMonth || filterCat || filterSpentBy) && (
           <button
             type="button"
             onClick={() => {
               setFilterLoc('');
               setFilterMonth('');
               setFilterCat('');
+              setFilterSpentBy('');
             }}
             className="text-xs font-medium text-[#0B4EA2] hover:underline px-2"
           >
@@ -624,9 +660,15 @@ export function ExpensesModule({
         )}
       </div>
 
+      <datalist id="expense-spent-by-list">
+        {spentBySuggestions.map((name) => (
+          <option key={name} value={name} />
+        ))}
+      </datalist>
+
       {loading ? (
         <div className="p-8 text-center text-sm text-slate-500">Loading expense ledger...</div>
-      ) : expenses.length === 0 ? (
+      ) : visibleExpenses.length === 0 ? (
         <EmptyState
           title={onlyRationRent ? 'No ration or room rent entries yet' : 'No expenses recorded yet'}
           description={
@@ -643,6 +685,7 @@ export function ExpensesModule({
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
                 <th className="py-3 px-4">Voucher &amp; Date</th>
+                <th className="py-3 px-4">Spent By</th>
                 <th className="py-3 px-4">Category &amp; Source</th>
                 <th className="py-3 px-4">Location &amp; WO</th>
                 <th className="py-3 px-4">Description</th>
@@ -653,8 +696,13 @@ export function ExpensesModule({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
-              {expenses.map((e) => {
+              {visibleExpenses.map((e) => {
                 const canEdit = (isAdmin && e.status !== 'Reversed') || e.status === 'Pending';
+                const spenderName = (e.spent_by || '').trim() || e.created_by_name || '—';
+                const showLoggedBy =
+                  Boolean((e.spent_by || '').trim()) &&
+                  Boolean(e.created_by_name) &&
+                  (e.spent_by || '').trim().toLowerCase() !== (e.created_by_name || '').trim().toLowerCase();
                 return (
                   <tr key={e.id} className={`hover:bg-slate-50/80 ${e.status === 'Reversed' ? 'opacity-65 bg-slate-50/60' : ''}`}>
                     <td className="py-3 px-4 whitespace-nowrap">
@@ -662,6 +710,12 @@ export function ExpensesModule({
                         {e.voucher_number || `EXP-${e.id}`}
                       </div>
                       <div className="font-mono text-xs text-slate-500">{e.expense_date}</div>
+                    </td>
+                    <td className="py-3 px-4 whitespace-nowrap">
+                      <div className="font-medium text-slate-900">{spenderName}</div>
+                      {showLoggedBy && (
+                        <div className="text-[11px] text-slate-400">Entry: {e.created_by_name}</div>
+                      )}
                     </td>
                     <td className="py-3 px-4">
                       <div className="font-medium text-slate-900">{e.category}</div>
@@ -871,6 +925,18 @@ export function ExpensesModule({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
+              <label className={labelCls}>Spent By (Kisne Kharcha Kiya) *</label>
+              <input
+                type="text"
+                required
+                list="expense-spent-by-list"
+                value={form.spent_by}
+                onChange={(e) => setForm({ ...form, spent_by: e.target.value })}
+                placeholder="e.g. Gulshan Kumar / Rajesh Supervisor"
+                className={inputCls}
+              />
+            </div>
+            <div>
               <label className={labelCls}>Vendor / Payee (Optional)</label>
               <input
                 type="text"
@@ -880,21 +946,22 @@ export function ExpensesModule({
                 className={inputCls}
               />
             </div>
-            <div>
-              <label className={labelCls}>Description / Particulars</label>
-              <input
-                type="text"
-                required
-                value={form.description}
-                onChange={(e) => setForm({ ...form, description: e.target.value })}
-                placeholder={
-                  onlyRationRent
-                    ? 'e.g. Monthly site camp ration groceries / accommodation rent'
-                    : 'e.g. Diesel for compressor / tempo transport charges'
-                }
-                className={inputCls}
-              />
-            </div>
+          </div>
+
+          <div>
+            <label className={labelCls}>Description / Particulars</label>
+            <input
+              type="text"
+              required
+              value={form.description}
+              onChange={(e) => setForm({ ...form, description: e.target.value })}
+              placeholder={
+                onlyRationRent
+                  ? 'e.g. Monthly site camp ration groceries / accommodation rent'
+                  : 'e.g. Diesel for compressor / tempo transport charges'
+              }
+              className={inputCls}
+            />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
