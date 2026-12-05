@@ -3177,7 +3177,7 @@ export function initDatabase(): void {
 
     CREATE TABLE IF NOT EXISTS expense_saved_options (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      option_type TEXT NOT NULL CHECK (option_type IN ('category', 'spent_by')),
+      option_type TEXT NOT NULL CHECK (option_type IN ('category', 'spent_by', 'vendor_name')),
       label TEXT NOT NULL,
       usage_count INTEGER NOT NULL DEFAULT 1,
       last_used_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -3294,6 +3294,22 @@ export function initDatabase(): void {
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
   `);
+
+  migrateTableCheckConstraint(
+    'expense_saved_options',
+    'vendor_name',
+    `CREATE TABLE expense_saved_options (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      option_type TEXT NOT NULL CHECK (option_type IN ('category', 'spent_by', 'vendor_name')),
+      label TEXT NOT NULL,
+      usage_count INTEGER NOT NULL DEFAULT 1,
+      last_used_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (option_type, label COLLATE NOCASE)
+    )`
+  );
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_expense_saved_options_type ON expense_saved_options(option_type, last_used_at DESC);`);
 
   db.pragma(`user_version = ${SCHEMA_VERSION}`);
 

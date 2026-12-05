@@ -155,7 +155,6 @@ const MODULE_LABELS: Record<string, string> = {
   'ra-bills': 'RA Bills',
   'document-folders': 'Document & Folder Manager',
   'iocl-forms': 'IOCL Forms & Annexure IV',
-  'ration-files': 'Ration Files',
   'hr-documents': 'HR Documents',
   'worker-documents': 'Worker Documents',
   measurements: 'Measurement Excel',

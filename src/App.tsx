@@ -30,7 +30,6 @@ import {
   UserCheck,
   Archive,
   Mail,
-  FileArchive,
   FileText,
   CheckCircle2,
   AlertCircle,
@@ -63,7 +62,7 @@ import { ContractsModule, LocationsModule, UsersModule } from './components/User
 import { MaterialsModule, PaintingModule, ScaffoldingModule } from './components/SiteOperations';
 import { AttendanceModule, LabourPaymentsModule, ManpowerModule } from './components/ManpowerAttendancePayments';
 import { BankStatementsModule, ExpensesModule, RaBillsModule } from './components/ExpensesBankRaBills';
-import { HrDocumentsModule, MeasurementsModule, RationFilesModule, WorkerDocumentsModule } from './components/DocumentsCompliance';
+import { HrDocumentsModule, MeasurementsModule, WorkerDocumentsModule } from './components/DocumentsCompliance';
 import {
   SiteFinancialsModule,
   StaffRegistrationsModule,
@@ -127,7 +126,6 @@ const NAV_ITEMS: NavItem[] = [
 
   { id: 'document-folders', label: 'Document & Folder Manager', group: 'Documents & Files', roles: ['admin'], icon: <FolderOpen className="w-4 h-4" /> },
   { id: 'iocl-forms', label: 'IOCL Forms & Annexure IV', group: 'Documents & Files', roles: ['admin', 'manager'], icon: <FileSpreadsheet className="w-4 h-4" /> },
-  { id: 'ration-files', label: 'Ration Files', group: 'Documents & Files', roles: ['admin', 'manager'], icon: <FileArchive className="w-4 h-4" /> },
   { id: 'hr-documents', label: 'HR Documents', group: 'Documents & Files', roles: ['admin', 'manager'], icon: <FolderCheck className="w-4 h-4" /> },
   { id: 'worker-documents', label: 'Worker Documents', group: 'Documents & Files', roles: ['admin', 'manager'], icon: <IdCard className="w-4 h-4" /> },
   { id: 'measurements', label: 'Measurement Excel', group: 'Documents & Files', roles: ['admin', 'manager'], icon: <FileSpreadsheet className="w-4 h-4" /> },
@@ -443,8 +441,6 @@ export default function App() {
         return user!.role === 'admin' ? <DocumentFolderManagerModule /> : null;
       case 'iocl-forms':
         return <IoclFormsModule user={user!} />;
-      case 'ration-files':
-        return <RationFilesModule user={user!} />;
       case 'hr-documents':
         return <HrDocumentsModule user={user!} />;
       case 'worker-documents':

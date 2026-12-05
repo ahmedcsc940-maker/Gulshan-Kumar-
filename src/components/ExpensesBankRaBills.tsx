@@ -76,6 +76,8 @@ interface ExpenseMetaResponse {
   categories: string[];
   spent_by_names: string[];
   saved_spent_by: SavedOptionItem[];
+  vendor_names: string[];
+  saved_vendors: SavedOptionItem[];
   saved_custom_categories: SavedOptionItem[];
 }
 
@@ -140,6 +142,7 @@ export function ExpensesModule({
   const [filterMonth, setFilterMonth] = useState('');
   const [filterCat, setFilterCat] = useState('');
   const [filterSpentBy, setFilterSpentBy] = useState('');
+  const [filterVendor, setFilterVendor] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -170,6 +173,8 @@ export function ExpensesModule({
     categories: EXPENSE_CATEGORIES,
     spent_by_names: [],
     saved_spent_by: [],
+    vendor_names: [],
+    saved_vendors: [],
     saved_custom_categories: [],
   });
   const [showAddCategory, setShowAddCategory] = useState(false);
@@ -245,7 +250,10 @@ export function ExpensesModule({
     (c) => !form.location_id || c.location_id === Number(form.location_id)
   );
 
-  async function handleSaveCustomOption(optionType: 'category' | 'spent_by', rawLabel: string) {
+  async function handleSaveCustomOption(
+    optionType: 'category' | 'spent_by' | 'vendor_name',
+    rawLabel: string
+  ) {
     const label = rawLabel.trim();
     if (!label || savingOption) return;
     setSavingOption(true);
@@ -261,12 +269,16 @@ export function ExpensesModule({
         categories: res.categories || EXPENSE_CATEGORIES,
         spent_by_names: res.spent_by_names || [],
         saved_spent_by: res.saved_spent_by || [],
+        vendor_names: res.vendor_names || [],
+        saved_vendors: res.saved_vendors || [],
         saved_custom_categories: res.saved_custom_categories || [],
       });
       if (optionType === 'category') {
         setForm((prev) => ({ ...prev, category: res.label || label }));
         setNewCategoryName('');
         setShowAddCategory(false);
+      } else if (optionType === 'vendor_name') {
+        setForm((prev) => ({ ...prev, vendor_name: res.label || label }));
       } else {
         setForm((prev) => ({ ...prev, spent_by: res.label || label }));
       }
@@ -290,6 +302,8 @@ export function ExpensesModule({
         categories: res.categories || EXPENSE_CATEGORIES,
         spent_by_names: res.spent_by_names || [],
         saved_spent_by: res.saved_spent_by || [],
+        vendor_names: res.vendor_names || [],
+        saved_vendors: res.saved_vendors || [],
         saved_custom_categories: res.saved_custom_categories || [],
       });
     } catch (err: unknown) {
@@ -574,12 +588,37 @@ export function ExpensesModule({
     (expenseMeta.saved_spent_by || []).map((item) => [item.label.trim().toLowerCase(), item.id])
   );
 
-  const visibleExpenses = filterSpentBy.trim()
-    ? expenses.filter((e) => {
-        const spender = (e.spent_by || e.created_by_name || '').toLowerCase();
-        return spender.includes(filterSpentBy.trim().toLowerCase());
-      })
-    : expenses;
+  const vendorSuggestions = (() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    const push = (val: string) => {
+      const clean = val.trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      list.push(clean);
+    };
+    for (const n of expenseMeta.vendor_names || []) push(n);
+    for (const e of expenses) push(e.vendor_name || '');
+    return list;
+  })();
+
+  const savedVendorIdByLower = new Map(
+    (expenseMeta.saved_vendors || []).map((item) => [item.label.trim().toLowerCase(), item.id])
+  );
+
+  const visibleExpenses = expenses.filter((e) => {
+    if (filterSpentBy.trim()) {
+      const spender = (e.spent_by || e.created_by_name || '').toLowerCase();
+      if (!spender.includes(filterSpentBy.trim().toLowerCase())) return false;
+    }
+    if (filterVendor.trim()) {
+      const vendor = (e.vendor_name || '').toLowerCase();
+      if (!vendor.includes(filterVendor.trim().toLowerCase())) return false;
+    }
+    return true;
+  });
 
   const approvedTotal = visibleExpenses
     .filter((e) => e.status === 'Approved')
@@ -621,6 +660,7 @@ export function ExpensesModule({
                     'Voucher #',
                     'Date',
                     'Spent By',
+                    'Paid To / Vendor',
                     'Category',
                     'Location',
                     'Work Order',
@@ -635,6 +675,7 @@ export function ExpensesModule({
                     e.voucher_number || `EXP-${e.id}`,
                     e.expense_date,
                     e.spent_by || e.created_by_name || '—',
+                    e.vendor_name || '—',
                     e.category,
                     e.location_name || 'Company Wide',
                     e.work_order_number || '',
@@ -645,11 +686,12 @@ export function ExpensesModule({
                     e.status,
                     e.source,
                   ]),
-                  pdfColumns: ['Voucher #', 'Date', 'Spent By', 'Category', 'Location', 'Description', 'Amount', 'Status'],
+                  pdfColumns: ['Voucher #', 'Date', 'Spent By', 'Paid To', 'Category', 'Location', 'Description', 'Amount', 'Status'],
                   pdfRows: visibleExpenses.map((e) => [
                     e.voucher_number || `#${e.id}`,
                     e.expense_date,
                     e.spent_by || e.created_by_name || '—',
+                    e.vendor_name || '—',
                     e.category,
                     e.location_name || 'General',
                     e.description,
@@ -748,7 +790,7 @@ export function ExpensesModule({
         <select
           value={filterSpentBy}
           onChange={(e) => setFilterSpentBy(e.target.value)}
-          className="px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-md min-w-[190px]"
+          className="px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-md min-w-[180px]"
         >
           <option value="">All Spenders (Spent By)</option>
           {spentBySuggestions.map((name) => (
@@ -757,7 +799,19 @@ export function ExpensesModule({
             </option>
           ))}
         </select>
-        {(filterLoc || filterMonth || filterCat || filterSpentBy) && (
+        <select
+          value={filterVendor}
+          onChange={(e) => setFilterVendor(e.target.value)}
+          className="px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-md min-w-[180px]"
+        >
+          <option value="">All Payees (Paid To)</option>
+          {vendorSuggestions.map((name) => (
+            <option key={name} value={name}>
+              {name}
+            </option>
+          ))}
+        </select>
+        {(filterLoc || filterMonth || filterCat || filterSpentBy || filterVendor) && (
           <button
             type="button"
             onClick={() => {
@@ -765,6 +819,7 @@ export function ExpensesModule({
               setFilterMonth('');
               setFilterCat('');
               setFilterSpentBy('');
+              setFilterVendor('');
             }}
             className="text-xs font-medium text-[#0B4EA2] hover:underline px-2"
           >
@@ -775,6 +830,11 @@ export function ExpensesModule({
 
       <datalist id="expense-spent-by-list">
         {spentBySuggestions.map((name) => (
+          <option key={name} value={name} />
+        ))}
+      </datalist>
+      <datalist id="expense-vendor-list">
+        {vendorSuggestions.map((name) => (
           <option key={name} value={name} />
         ))}
       </datalist>
@@ -799,6 +859,7 @@ export function ExpensesModule({
               <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
                 <th className="py-3 px-4">Voucher &amp; Date</th>
                 <th className="py-3 px-4">Spent By</th>
+                <th className="py-3 px-4">Paid To</th>
                 <th className="py-3 px-4">Category &amp; Source</th>
                 <th className="py-3 px-4">Location &amp; WO</th>
                 <th className="py-3 px-4">Description</th>
@@ -830,6 +891,9 @@ export function ExpensesModule({
                         <div className="text-[11px] text-slate-400">Entry: {e.created_by_name}</div>
                       )}
                     </td>
+                    <td className="py-3 px-4 whitespace-nowrap">
+                      <div className="font-medium text-slate-800">{e.vendor_name?.trim() || '—'}</div>
+                    </td>
                     <td className="py-3 px-4">
                       <div className="font-medium text-slate-900">{e.category}</div>
                       <div className="text-xs text-slate-500">
@@ -843,7 +907,6 @@ export function ExpensesModule({
                       )}
                     </td>
                     <td className="py-3 px-4 text-slate-700 max-w-xs">
-                      {e.vendor_name && <div className="text-xs font-semibold text-slate-800">{e.vendor_name}</div>}
                       <div>{e.description}</div>
                       {e.reversal_reason && (
                         <div className="text-[11px] text-red-700 mt-0.5">Reversed: {e.reversal_reason}</div>
@@ -1203,14 +1266,101 @@ export function ExpensesModule({
                 )}
             </div>
             <div>
-              <label className={labelCls}>Vendor / Payee (Optional)</label>
-              <input
-                type="text"
-                value={form.vendor_name}
-                onChange={(e) => setForm({ ...form, vendor_name: e.target.value })}
-                placeholder="e.g. HPCL Fuel Station / Sharma Kirana"
-                className={inputCls}
-              />
+              <label className={labelCls}>Paid To / Vendor (Jisko Pay Kiya)</label>
+              <div className="relative">
+                <input
+                  type="text"
+                  list="expense-vendor-list"
+                  value={form.vendor_name}
+                  onChange={(e) => setForm({ ...form, vendor_name: e.target.value })}
+                  placeholder="Search saved payee or type new..."
+                  className={`${inputCls} pr-8`}
+                />
+                {form.vendor_name && (
+                  <button
+                    type="button"
+                    onClick={() => setForm({ ...form, vendor_name: '' })}
+                    title="Clear payee name"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              {vendorSuggestions.length > 0 && (
+                <div className="mt-1.5">
+                  <div className="text-[11px] text-slate-500 mb-1">
+                    Saved Payees (1-tap select — dubara likhne ki zaroorat nahi):
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                    {vendorSuggestions
+                      .filter(
+                        (name) =>
+                          !form.vendor_name.trim() ||
+                          vendorSuggestions.some(
+                            (s) => s.toLowerCase() === form.vendor_name.trim().toLowerCase()
+                          ) ||
+                          name.toLowerCase().includes(form.vendor_name.trim().toLowerCase())
+                      )
+                      .map((name) => {
+                        const isSelected =
+                          form.vendor_name.trim().toLowerCase() === name.toLowerCase();
+                        const savedId = savedVendorIdByLower.get(name.toLowerCase());
+                        return (
+                          <span
+                            key={name}
+                            className={`inline-flex items-center gap-1 rounded border text-xs transition-colors ${
+                              isSelected
+                                ? 'bg-[#0B4EA2] text-white border-[#0B4EA2]'
+                                : 'bg-slate-50 hover:bg-blue-50 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setForm({ ...form, vendor_name: name })}
+                              className="px-2 py-0.5 font-medium"
+                            >
+                              {name}
+                            </button>
+                            {savedId && (
+                              <button
+                                type="button"
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  handleDeleteSavedOption(savedId);
+                                }}
+                                title="Remove from saved payees"
+                                className={`pr-1.5 ${
+                                  isSelected
+                                    ? 'text-blue-100 hover:text-white'
+                                    : 'text-slate-400 hover:text-red-600'
+                                }`}
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            )}
+                          </span>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
+              {form.vendor_name.trim() &&
+                !vendorSuggestions.some(
+                  (s) => s.toLowerCase() === form.vendor_name.trim().toLowerCase()
+                ) && (
+                  <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-emerald-700">
+                    <span>New name — save hote hi next time ke liye list mein add ho jayega.</span>
+                    <button
+                      type="button"
+                      disabled={savingOption}
+                      onClick={() => handleSaveCustomOption('vendor_name', form.vendor_name)}
+                      className="font-semibold text-[#0B4EA2] hover:underline shrink-0"
+                    >
+                      + Save Name
+                    </button>
+                  </div>
+                )}
             </div>
           </div>
 
