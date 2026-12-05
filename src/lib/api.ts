@@ -1,0 +1,474 @@
+import {
+  markMutationFailed,
+  markMutationSaving,
+  notifyMutationConfirmed,
+  retryFailedCloudSync,
+} from './cloudSync';
+import { enqueueOfflineMutation, isEligibleForOfflineQueue } from './offlineQueue';
+
+export type UserRole = 'admin' | 'manager' | 'staff';
+export type LoginPortal = 'admin' | 'manager' | 'hr' | 'staff';
+
+export interface SupervisorPermissions {
+  can_submit_attendance: boolean;
+  can_view_workers: boolean;
+  can_view_materials: boolean;
+  can_record_material_issue: boolean;
+  can_submit_work_progress: boolean;
+  can_upload_site_docs: boolean;
+}
+
+export function isHrUser(user?: { role?: string; sub_role?: string } | null): boolean {
+  return Boolean(user && user.role === 'manager' && /\bhr\b/i.test(user.sub_role || ''));
+}
+
+export function isSupervisorUser(
+  user?: { role?: string; sub_role?: string; is_supervisor?: boolean } | null
+): boolean {
+  if (!user || user.role === 'admin') return false;
+  return Boolean(user.is_supervisor || /\bsupervisor\b/i.test(user.sub_role || ''));
+}
+
+export function hasSupervisorPermission(
+  user: AuthUser | null | undefined,
+  perm: keyof SupervisorPermissions
+): boolean {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  if (!isSupervisorUser(user)) return user.role === 'manager';
+  return Boolean(user.permissions?.[perm]);
+}
+
+export function getRoleLabel(role: UserRole | LoginPortal | string | null | undefined, subRole?: string | null): string {
+  if (role === 'admin') return 'Admin';
+  if (role === 'hr') return 'HR';
+  if (role === 'manager') {
+    if (subRole && /\bsupervisor\b/i.test(subRole)) return 'Supervisor';
+    if (subRole && /\bhr\b/i.test(subRole)) return 'HR';
+    return 'Staff';
+  }
+  if (role === 'staff') return 'Worker';
+  return role ? String(role) : '';
+}
+
+export interface AuthUser {
+  id: number;
+  full_name: string;
+  email: string;
+  mobile: string;
+  role: UserRole;
+  sub_role?: string;
+  is_active: number;
+  worker_id: number | null;
+  staff_code?: string;
+  is_supervisor?: boolean;
+  supervisor_id?: number | null;
+  can_view_full_bank_details?: number | boolean;
+  permissions?: SupervisorPermissions;
+}
+
+// Keep auth token strictly in memory (never localStorage/sessionStorage)
+let memoryToken: string | null = null;
+
+// Short-window duplicate-submit guard + in-memory last-failed mutation for safe Retry
+interface PendingMutationReplay {
+  path: string;
+  method: string;
+  body: unknown;
+  idempotencyKey?: string;
+  extraHeaders?: Record<string, string>;
+}
+
+const recentMutationKeys = new Map<string, { key: string; ts: number; inFlight?: Promise<unknown> }>();
+let lastFailedMutation: PendingMutationReplay | null = null;
+
+export function setAuthToken(token: string | null): void {
+  memoryToken = token;
+  if (!token) {
+    lastFailedMutation = null;
+    recentMutationKeys.clear();
+  }
+}
+
+export function getAuthToken(): string | null {
+  return memoryToken;
+}
+
+export function hasFailedDatabaseMutation(): boolean {
+  return Boolean(lastFailedMutation);
+}
+
+export async function retryLastFailedSave(): Promise<boolean> {
+  if (lastFailedMutation) {
+    const attempt = { ...lastFailedMutation };
+    try {
+      await apiFetch(attempt.path, {
+        method: attempt.method,
+        body: attempt.body,
+        idempotencyKey: attempt.idempotencyKey,
+        extraHeaders: attempt.extraHeaders,
+        allowOfflineQueue: false,
+      });
+      lastFailedMutation = null;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  await retryFailedCloudSync();
+  return true;
+}
+
+function isTrackedDatabaseMutation(path: string, method: string): boolean {
+  const upper = method.toUpperCase();
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(upper)) return false;
+  if (path.startsWith('/api/sync/')) return false;
+  if (path.startsWith('/api/pdf-tools/')) return false;
+  if (
+    path.startsWith('/api/auth/login') ||
+    path.startsWith('/api/auth/logout') ||
+    path.startsWith('/api/auth/otp/')
+  ) {
+    return false;
+  }
+  return path.startsWith('/api/');
+}
+
+function computeMutationFingerprint(method: string, path: string, bodyString: string | undefined): string {
+  // Simple deterministic FNV-1a hash of payload to coalesce rapid double-clicks on Save
+  const raw = `${method.toUpperCase()}|${path}|${bodyString || ''}`;
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${method.toUpperCase()}:${path}:${(hash >>> 0).toString(16)}:${raw.length}`;
+}
+
+export async function apiFetch<T = unknown>(
+  path: string,
+  options: {
+    method?: string;
+    body?: unknown;
+    isFormData?: boolean;
+    idempotencyKey?: string;
+    allowOfflineQueue?: boolean;
+    extraHeaders?: Record<string, string>;
+  } = {}
+): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase();
+  const tracked = isTrackedDatabaseMutation(path, method);
+  const isFormData = options.body instanceof FormData || Boolean(options.isFormData);
+  const serializedBody =
+    options.body === undefined || options.body instanceof FormData
+      ? undefined
+      : typeof options.body === 'string'
+      ? options.body
+      : JSON.stringify(options.body);
+
+  let idempotencyKey = options.idempotencyKey;
+  let fingerprint: string | null = null;
+
+  if (!idempotencyKey && tracked && !isFormData && ['POST', 'PUT', 'PATCH'].includes(method)) {
+    fingerprint = computeMutationFingerprint(method, path, serializedBody);
+    const now = Date.now();
+    // Prune stale dedup entries (> 5s)
+    for (const [fp, entry] of recentMutationKeys.entries()) {
+      if (now - entry.ts > 5000 && !entry.inFlight) {
+        recentMutationKeys.delete(fp);
+      }
+    }
+    const existing = recentMutationKeys.get(fingerprint);
+    if (existing?.inFlight) {
+      // Exact duplicate rapid double-click while previous request is in flight: reuse same promise
+      return existing.inFlight as Promise<T>;
+    }
+    if (existing && now - existing.ts < 2500) {
+      // Rapid second click right after completion: reuse same X-Idempotency-Key so server replays cleanly
+      idempotencyKey = existing.key;
+    } else {
+      idempotencyKey = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+  }
+
+  if (tracked) {
+    markMutationSaving();
+  }
+
+  const headers: Record<string, string> = {};
+  if (memoryToken) {
+    headers['Authorization'] = `Bearer ${memoryToken}`;
+  }
+  if (idempotencyKey) {
+    headers['X-Idempotency-Key'] = idempotencyKey;
+  }
+  if (options.extraHeaders) {
+    for (const [k, v] of Object.entries(options.extraHeaders)) {
+      if (v) headers[k] = v;
+    }
+  }
+
+  let body: BodyInit | undefined;
+  if (options.body instanceof FormData) {
+    body = options.body;
+  } else if (serializedBody !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    body = serializedBody;
+  }
+
+  const canQueueOffline =
+    options.allowOfflineQueue !== false &&
+    Boolean(idempotencyKey) &&
+    isEligibleForOfflineQueue(path, method, isFormData);
+
+  if (canQueueOffline && typeof navigator !== 'undefined' && !navigator.onLine && idempotencyKey) {
+    await enqueueOfflineMutation(path, method, options.body, idempotencyKey);
+    return { ok: true, queued_offline: true } as T;
+  }
+
+  const executeRequest = async (): Promise<T> => {
+    let res: Response;
+    try {
+      res = await fetch(path, {
+        method,
+        headers,
+        body,
+        cache: 'no-store',
+      });
+    } catch (networkErr: unknown) {
+      if (canQueueOffline && idempotencyKey) {
+        await enqueueOfflineMutation(path, method, options.body, idempotencyKey);
+        return { ok: true, queued_offline: true } as T;
+      }
+      const msg = networkErr instanceof Error ? networkErr.message : 'Network connection failed';
+      if (tracked && !isFormData) {
+        lastFailedMutation = {
+          path,
+          method,
+          body: options.body,
+          idempotencyKey,
+          extraHeaders: options.extraHeaders,
+        };
+      }
+      if (tracked) markMutationFailed(msg);
+      throw new Error(msg);
+    }
+
+    if (!res.ok) {
+      let errMsg = `Request failed (${res.status})`;
+      try {
+        const data = await res.json();
+        if (data && typeof data.error === 'string') errMsg = data.error;
+      } catch {
+        // Ignore JSON parse errors on error response
+      }
+      // Allow retrying transient server/conflict failures with the same idempotency key
+      if (tracked && !isFormData && (res.status >= 500 || res.status === 408 || res.status === 429 || res.status === 503)) {
+        lastFailedMutation = {
+          path,
+          method,
+          body: options.body,
+          idempotencyKey,
+          extraHeaders: options.extraHeaders,
+        };
+      }
+      if (tracked) markMutationFailed(errMsg);
+      throw new Error(errMsg);
+    }
+
+    const json = (await res.json()) as T;
+    // Confirm Saved ONLY AFTER server database transaction succeeded (HTTP 2xx)
+    if (tracked) {
+      if (lastFailedMutation && lastFailedMutation.idempotencyKey === idempotencyKey) {
+        lastFailedMutation = null;
+      }
+      notifyMutationConfirmed(path);
+    }
+    return json;
+  };
+
+  if (fingerprint && idempotencyKey) {
+    const promise = executeRequest();
+    recentMutationKeys.set(fingerprint, { key: idempotencyKey, ts: Date.now(), inFlight: promise });
+    try {
+      const result = await promise;
+      recentMutationKeys.set(fingerprint, { key: idempotencyKey, ts: Date.now() });
+      return result;
+    } catch (err) {
+      // Remove inFlight so manual retry isn't stuck on rejected promise
+      recentMutationKeys.delete(fingerprint);
+      throw err;
+    }
+  }
+
+  return executeRequest();
+}
+
+export async function downloadPrivateFile(
+  fileId: string,
+  filename: string,
+  mode: 'download' | 'view' = 'download',
+  includeArchived = false
+): Promise<void> {
+  const headers: Record<string, string> = {};
+  if (memoryToken) {
+    headers['Authorization'] = `Bearer ${memoryToken}`;
+  }
+
+  const params = new URLSearchParams();
+  if (mode === 'download') params.set('download', '1');
+  if (includeArchived) params.set('archived', '1');
+  const qs = params.toString();
+  const url = `/api/files/${encodeURIComponent(fileId)}${qs ? `?${qs}` : ''}`;
+  const res = await fetch(url, { headers });
+  if (!res.ok) {
+    let msg = 'Could not access private file';
+    try {
+      const data = await res.json();
+      if (data.error) msg = data.error;
+    } catch {
+      // fallback
+    }
+    throw new Error(msg);
+  }
+
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objectUrl;
+  if (mode === 'download') {
+    a.download = filename || 'document';
+  } else {
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+  }
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 15000);
+}
+
+export async function fetchPrivateFileArrayBuffer(fileId: string): Promise<ArrayBuffer> {
+  const headers: Record<string, string> = {};
+  if (memoryToken) {
+    headers['Authorization'] = `Bearer ${memoryToken}`;
+  }
+  const res = await fetch(`/api/files/${encodeURIComponent(fileId)}`, { headers });
+  if (!res.ok) {
+    let msg = 'Could not load PDF file';
+    try {
+      const data = await res.json();
+      if (data.error) msg = data.error;
+    } catch {
+      // fallback
+    }
+    throw new Error(msg);
+  }
+  return res.arrayBuffer();
+}
+
+export async function softDeletePrivateFile(fileId: string, reason: string): Promise<void> {
+  await apiFetch(`/api/files/${encodeURIComponent(fileId)}`, {
+    method: 'DELETE',
+    body: { reason },
+  });
+}
+
+export async function downloadBackupJson(): Promise<void> {
+  const headers: Record<string, string> = {};
+  if (memoryToken) {
+    headers['Authorization'] = `Bearer ${memoryToken}`;
+  }
+  const res = await fetch('/api/admin/backup', { headers });
+  if (!res.ok) {
+    throw new Error('Failed to export database backup');
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objectUrl;
+  a.download = `siteledger-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+}
+
+export async function downloadAuthorizedBackup(filename: string): Promise<void> {
+  const headers: Record<string, string> = {};
+  if (memoryToken) {
+    headers['Authorization'] = `Bearer ${memoryToken}`;
+  }
+  const res = await fetch(`/api/admin/backups/${encodeURIComponent(filename)}/download`, { headers });
+  if (!res.ok) {
+    let msg = 'Failed to download SQLite backup file';
+    try {
+      const data = await res.json();
+      if (data.error) msg = data.error;
+    } catch {
+      // fallback
+    }
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objectUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+}
+
+export async function downloadFilesArchive(): Promise<void> {
+  const headers: Record<string, string> = {};
+  if (memoryToken) {
+    headers['Authorization'] = `Bearer ${memoryToken}`;
+  }
+  const res = await fetch('/api/admin/backups/files-archive', { headers });
+  if (!res.ok) {
+    throw new Error('Failed to export uploaded files archive');
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objectUrl;
+  a.download = `siteledger-files-archive-${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+}
+
+/**
+ * Compares the originally loaded record against the edited form state for
+ * optional fields. Returns field names that previously had a value and were
+ * intentionally emptied by the user, so the backend only clears fields when
+ * explicitly requested and never overwrites saved data with accidental blanks.
+ */
+export function computeClearFields(
+  original: Record<string, unknown> | null | undefined,
+  current: Record<string, unknown>,
+  optionalFields: string[]
+): string[] {
+  if (!original) return [];
+  const cleared: string[] = [];
+  for (const field of optionalFields) {
+    const prev = original[field];
+    const next = current[field];
+    const hadValue =
+      prev !== null &&
+      prev !== undefined &&
+      (typeof prev === 'string' ? prev.trim() !== '' : Array.isArray(prev) ? prev.length > 0 : true);
+    const isNowEmpty =
+      next === null ||
+      next === undefined ||
+      (typeof next === 'string' ? next.trim() === '' : Array.isArray(next) ? next.length === 0 : false);
+    if (hadValue && isNowEmpty) {
+      cleared.push(field);
+    }
+  }
+  return cleared;
+}
+

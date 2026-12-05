@@ -1,0 +1,6 @@
+{
+  "name": "SiteLedger — Contract Management Dashboard",
+  "description": "Full-stack contracting operations ERP for managing locations, work orders, painting, scaffolding, manpower, attendance, labour payments, expenses, bank statement parsing, RA bills, HR & worker documents, measurement sheets, and INR financial reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

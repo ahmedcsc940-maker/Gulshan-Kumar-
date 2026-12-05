@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" role="img" aria-label="M/s Gulshan Kumar GK Logo">
+  <defs>
+    <linearGradient id="gkBlue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D5BC0" />
+      <stop offset="100%" stop-color="#083B7D" />
+    </linearGradient>
+    <linearGradient id="gkRed" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E53935" />
+      <stop offset="100%" stop-color="#B71C1C" />
+    </linearGradient>
+  </defs>
+  <!-- Crisp White Corporate Shield / Rounded Square Container -->
+  <rect x="3" y="3" width="114" height="114" rx="22" fill="#FFFFFF" stroke="#0B4EA2" stroke-width="4" />
+  <!-- Subtle Top Corporate Red Accent Bar -->
+  <rect x="24" y="13" width="72" height="5" rx="2.5" fill="url(#gkRed)" />
+  <!-- Bold Corporate G (Blue) -->
+  <path
+    d="M54.5 41.5C50.6 37.9 45.5 36 39.8 36C27.2 36 18 45.6 18 59.5C18 73.4 27 83 40.3 83C47.7 83 54.4 79.8 58 74.2V56.5H39.5V65.5H48.2V70.4C46.2 72.7 43.3 73.9 40.1 73.9C32.4 73.9 28.2 68.1 28.2 59.5C28.2 50.8 32.8 45.1 40.2 45.1C44.3 45.1 47.4 46.7 49.4 49.4L54.5 41.5Z"
+    fill="url(#gkBlue)"
+  />
+  <!-- Bold Corporate K (Blue Stem + Crimson Red Diagonal Arms) -->
+  <rect x="65" y="37" width="10.5" height="45" rx="1.5" fill="url(#gkBlue)" />
+  <polygon points="75.5,58.5 93.5,37 104.5,37 85.8,59 105,82 93.2,82 75.5,60.2" fill="url(#gkRed)" />
+  <!-- Bottom Thin Corporate Blue Base Rule -->
+  <rect x="24" y="96" width="44" height="4" rx="2" fill="url(#gkBlue)" />
+  <rect x="72" y="96" width="24" height="4" rx="2" fill="url(#gkRed)" />
+</svg>

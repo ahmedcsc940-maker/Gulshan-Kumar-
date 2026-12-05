@@ -1,0 +1,1122 @@
+import crypto from 'crypto';
+import path from 'path';
+import multer from 'multer';
+import { Router, type Response } from 'express';
+import { checkpointDatabase, db } from '../db.ts';
+import {
+  canAccessLocation,
+  getManagerLocationIds,
+  hasSupervisorPermission,
+  isSupervisorUser,
+  logActivity,
+  requireAuth,
+  requireRole,
+  type AuthedRequest,
+} from '../auth.ts';
+import { savePrivateFile } from '../fileStorage.ts';
+
+export const materialStockRouter = Router();
+
+const ALLOWED_MAT_DOC_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.xls', '.xlsx', '.csv']);
+const materialDocUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 12 * 1024 * 1024, files: 1 },
+});
+
+function materialLocationScopeSql(req: AuthedRequest, columnAlias: string): { clause: string; params: unknown[] } {
+  const user = req.user!;
+  if (user.role === 'admin') return { clause: '1=1', params: [] };
+  if (user.role === 'manager') {
+    const ids = getManagerLocationIds(user.id);
+    if (ids.length === 0) return { clause: '1=0', params: [] };
+    return {
+      clause: `${columnAlias} IN (${ids.map(() => '?').join(',')})`,
+      params: ids,
+    };
+  }
+  return { clause: '1=0', params: [] };
+}
+
+function roundQty(v: number): number {
+  return Math.round((Number(v) || 0) * 1000) / 1000;
+}
+
+function computeStockStatus(available: number, minStockLevel: number): 'In Stock' | 'Low Stock' | 'Out of Stock' | 'Negative Stock' {
+  if (available < 0) return 'Negative Stock';
+  if (available === 0) return 'Out of Stock';
+  if (minStockLevel > 0 && available <= minStockLevel) return 'Low Stock';
+  return 'In Stock';
+}
+
+function generateMaterialCode(name: string, locationId: number): string {
+  const prefix =
+    name
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '')
+      .slice(0, 4) || 'MAT';
+  const row = db
+    .prepare(`SELECT COUNT(*) as cnt FROM material_items WHERE location_id = ?`)
+    .get(locationId) as { cnt: number };
+  const seq = String(Number(row?.cnt || 0) + 1).padStart(4, '0');
+  return `${prefix}-${locationId}-${seq}`;
+}
+
+/**
+ * Non-destructive reconciliation: if pre-existing entries exist in the legacy `materials` table
+ * that are not yet reflected in `material_stock_transactions`, mirror them cleanly into
+ * `material_items` + `material_stock_transactions` using deterministic fingerprints so zero
+ * historical material entries are ever lost or double-counted.
+ */
+function ensureLegacyMaterialsReconciled(): void {
+  const legacyRows = db
+    .prepare(
+      `SELECT id, location_id, contract_id, entry_type, description, quantity, unit, unit_rate,
+              entry_date, supplier, challan_number, amount, transfer_group_id, counterpart_location_id,
+              remarks, created_by, created_at
+       FROM materials
+       WHERE COALESCE(is_deleted, 0) = 0
+       ORDER BY id ASC`
+    )
+    .all() as Array<{
+    id: number;
+    location_id: number;
+    contract_id: number | null;
+    entry_type: string;
+    description: string;
+    quantity: number;
+    unit: string;
+    unit_rate: number;
+    entry_date: string;
+    supplier: string;
+    challan_number: string;
+    amount: number;
+    transfer_group_id: string;
+    counterpart_location_id: number | null;
+    remarks: string;
+    created_by: number | null;
+    created_at: string;
+  }>;
+
+  if (legacyRows.length === 0) return;
+
+  const mapType = (t: string): 'Received' | 'Issued' | 'Returned' | 'Transfer Out' | 'Transfer In' => {
+    if (t === 'Inward') return 'Received';
+    if (t === 'Return') return 'Returned';
+    if (t === 'Transfer Out') return 'Transfer Out';
+    if (t === 'Transfer In') return 'Transfer In';
+    return 'Issued'; // Outward / Consumption
+  };
+
+  const checkFp = db.prepare(`SELECT id FROM material_stock_transactions WHERE fingerprint = ? LIMIT 1`);
+  const findItem = db.prepare(
+    `SELECT id FROM material_items
+     WHERE location_id = ? AND LOWER(name) = LOWER(?) AND LOWER(unit) = LOWER(?) AND COALESCE(is_deleted, 0) = 0
+     LIMIT 1`
+  );
+  const insertItem = db.prepare(
+    `INSERT INTO material_items (material_code, name, category, location_id, opening_stock, min_stock_level, unit, created_by, updated_by, created_at, updated_at)
+     VALUES (?, ?, 'General', ?, 0, 0, ?, ?, ?, ?, ?)`
+  );
+  const insertTx = db.prepare(
+    `INSERT INTO material_stock_transactions (
+      material_item_id, location_id, contract_id, transaction_type, quantity, unit, unit_rate, amount,
+      supplier_name, invoice_number, transaction_date, target_location_id, linked_transfer_id,
+      remarks, approval_status, fingerprint, created_by, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Approved', ?, ?, ?)`
+  );
+
+  let changed = false;
+  db.transaction(() => {
+    for (const row of legacyRows) {
+      const fp = `legacy_material_${row.id}`;
+      if (checkFp.get(fp)) continue;
+
+      const name = String(row.description || 'Material Item').trim().slice(0, 140);
+      const unit = String(row.unit || 'Nos').trim().slice(0, 30) || 'Nos';
+      let item = findItem.get(row.location_id, name, unit) as { id: number } | undefined;
+      if (!item) {
+        const code = generateMaterialCode(name, row.location_id);
+        const info = insertItem.run(
+          code,
+          name,
+          row.location_id,
+          unit,
+          row.created_by,
+          row.created_by,
+          row.created_at || new Date().toISOString(),
+          row.created_at || new Date().toISOString()
+        );
+        item = { id: Number(info.lastInsertRowid) };
+      }
+
+      insertTx.run(
+        item.id,
+        row.location_id,
+        row.contract_id,
+        mapType(row.entry_type),
+        Math.abs(Number(row.quantity || 0)),
+        unit,
+        Number(row.unit_rate || 0),
+        Number(row.amount || 0),
+        row.supplier || '',
+        row.challan_number || '',
+        row.entry_date || new Date().toISOString().slice(0, 10),
+        row.counterpart_location_id,
+        row.transfer_group_id || '',
+        row.remarks || '',
+        fp,
+        row.created_by,
+        row.created_at || new Date().toISOString()
+      );
+      changed = true;
+    }
+  })();
+
+  if (changed) checkpointDatabase();
+}
+
+// ================= MATERIAL STOCK OVERVIEW (DASHBOARD + FULL STOCK TABLE) =================
+
+materialStockRouter.get(
+  '/material-stock/overview',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  (req: AuthedRequest, res: Response) => {
+    if (isSupervisorUser(req.user) && !hasSupervisorPermission(req.user, 'can_view_materials')) {
+      res.status(403).json({ error: 'Material Stock access is not enabled for your Supervisor account.' });
+      return;
+    }
+
+    try {
+      ensureLegacyMaterialsReconciled();
+    } catch {
+      // non-fatal guard
+    }
+
+    const scope = materialLocationScopeSql(req, 'mi.location_id');
+    const params: unknown[] = [...scope.params];
+    let itemWhere = `COALESCE(mi.is_deleted, 0) = 0 AND ${scope.clause}`;
+
+    if (req.query.location_id) {
+      const locId = Number(req.query.location_id);
+      if (!canAccessLocation(req.user!, locId)) {
+        res.status(403).json({ error: 'Access denied for the requested site/location.' });
+        return;
+      }
+      itemWhere += ' AND mi.location_id = ?';
+      params.push(locId);
+    }
+
+    const categoryFilter = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+    if (categoryFilter && categoryFilter !== 'All') {
+      itemWhere += ' AND LOWER(mi.category) = LOWER(?)';
+      params.push(categoryFilter);
+    }
+
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    if (search) {
+      const like = `%${search}%`;
+      itemWhere += ` AND (LOWER(mi.name) LIKE ? OR LOWER(mi.material_code) LIKE ? OR LOWER(mi.category) LIKE ? OR LOWER(l.name) LIKE ?)`;
+      params.push(like, like, like, like);
+    }
+
+    const dateFrom = typeof req.query.date_from === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date_from)
+      ? req.query.date_from
+      : '';
+    const dateTo = typeof req.query.date_to === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date_to)
+      ? req.query.date_to
+      : '';
+
+    const items = db
+      .prepare(
+        `SELECT mi.id, mi.material_code, mi.name, mi.category, mi.location_id, l.name as location_name,
+                mi.opening_stock, mi.min_stock_level, mi.unit, mi.remarks, mi.created_at, mi.updated_at
+         FROM material_items mi
+         JOIN locations l ON l.id = mi.location_id
+         WHERE ${itemWhere}
+         ORDER BY l.name ASC, mi.name ASC`
+      )
+      .all(...params) as Array<{
+      id: number;
+      material_code: string;
+      name: string;
+      category: string;
+      location_id: number;
+      location_name: string;
+      opening_stock: number;
+      min_stock_level: number;
+      unit: string;
+      remarks: string;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+    // Fetch all approved non-deleted transactions for these items
+    const txByItem = new Map<
+      number,
+      {
+        totalReceived: number;
+        totalIssued: number;
+        totalReturned: number;
+        totalAdjustments: number;
+        periodReceived: number;
+        periodIssued: number;
+        lastTxAt: string | null;
+      }
+    >();
+
+    if (items.length > 0) {
+      const itemIds = items.map((i) => i.id);
+      const txs = db
+        .prepare(
+          `SELECT material_item_id, transaction_type, quantity, transaction_date, created_at
+           FROM material_stock_transactions
+           WHERE material_item_id IN (${itemIds.map(() => '?').join(',')})
+             AND COALESCE(is_deleted, 0) = 0
+             AND approval_status = 'Approved'`
+        )
+        .all(...itemIds) as Array<{
+        material_item_id: number;
+        transaction_type: string;
+        quantity: number;
+        transaction_date: string;
+        created_at: string;
+      }>;
+
+      for (const tx of txs) {
+        const agg = txByItem.get(tx.material_item_id) || {
+          totalReceived: 0,
+          totalIssued: 0,
+          totalReturned: 0,
+          totalAdjustments: 0,
+          periodReceived: 0,
+          periodIssued: 0,
+          lastTxAt: null,
+        };
+        const q = Number(tx.quantity || 0);
+        const inPeriod =
+          (!dateFrom || tx.transaction_date >= dateFrom) && (!dateTo || tx.transaction_date <= dateTo);
+
+        const isSiteFiltered = Boolean(req.query.location_id);
+        if (tx.transaction_type === 'Received' || tx.transaction_type === 'Transfer In') {
+          agg.totalReceived += Math.abs(q);
+          if (inPeriod && (isSiteFiltered || tx.transaction_type === 'Received')) {
+            agg.periodReceived += Math.abs(q);
+          }
+        } else if (tx.transaction_type === 'Issued' || tx.transaction_type === 'Transfer Out') {
+          agg.totalIssued += Math.abs(q);
+          if (inPeriod && (isSiteFiltered || tx.transaction_type === 'Issued')) {
+            agg.periodIssued += Math.abs(q);
+          }
+        } else if (tx.transaction_type === 'Returned') {
+          agg.totalReturned += Math.abs(q);
+        } else if (tx.transaction_type === 'Adjustment') {
+          agg.totalAdjustments += q; // signed adjustment
+        }
+
+        const stamp = tx.created_at || tx.transaction_date;
+        if (!agg.lastTxAt || stamp > agg.lastTxAt) {
+          agg.lastTxAt = stamp;
+        }
+        txByItem.set(tx.material_item_id, agg);
+      }
+    }
+
+    const availableByUnit: Record<string, number> = {};
+    const receivedByUnit: Record<string, number> = {};
+    const issuedByUnit: Record<string, number> = {};
+    const siteMap = new Map<
+      number,
+      {
+        location_id: number;
+        location_name: string;
+        item_count: number;
+        low_stock_count: number;
+        out_of_stock_count: number;
+        negative_stock_count: number;
+        available_by_unit: Record<string, number>;
+      }
+    >();
+
+    const computedRows = items.map((item) => {
+      const agg = txByItem.get(item.id) || {
+        totalReceived: 0,
+        totalIssued: 0,
+        totalReturned: 0,
+        totalAdjustments: 0,
+        periodReceived: 0,
+        periodIssued: 0,
+        lastTxAt: null,
+      };
+      const opening = roundQty(item.opening_stock);
+      const received = roundQty(agg.totalReceived);
+      const issued = roundQty(agg.totalIssued);
+      const returned = roundQty(agg.totalReturned);
+      const adjustments = roundQty(agg.totalAdjustments);
+      // Exact formula: Available = Opening + Received - Issued + Returns ± Approved Adjustments
+      const available = roundQty(opening + received - issued + returned + adjustments);
+      const minLevel = roundQty(item.min_stock_level);
+      const status = computeStockStatus(available, minLevel);
+      const unitKey = item.unit || 'Nos';
+
+      availableByUnit[unitKey] = roundQty((availableByUnit[unitKey] || 0) + available);
+      receivedByUnit[unitKey] = roundQty((receivedByUnit[unitKey] || 0) + roundQty(agg.periodReceived));
+      issuedByUnit[unitKey] = roundQty((issuedByUnit[unitKey] || 0) + roundQty(agg.periodIssued));
+
+      const siteEntry = siteMap.get(item.location_id) || {
+        location_id: item.location_id,
+        location_name: item.location_name,
+        item_count: 0,
+        low_stock_count: 0,
+        out_of_stock_count: 0,
+        negative_stock_count: 0,
+        available_by_unit: {},
+      };
+      siteEntry.item_count += 1;
+      if (status === 'Low Stock') siteEntry.low_stock_count += 1;
+      if (status === 'Out of Stock') siteEntry.out_of_stock_count += 1;
+      if (status === 'Negative Stock') siteEntry.negative_stock_count += 1;
+      siteEntry.available_by_unit[unitKey] = roundQty((siteEntry.available_by_unit[unitKey] || 0) + available);
+      siteMap.set(item.location_id, siteEntry);
+
+      return {
+        id: item.id,
+        material_name: item.name,
+        material_code: item.material_code,
+        category: item.category,
+        location_id: item.location_id,
+        location_name: item.location_name,
+        opening_stock: opening,
+        received_qty: received,
+        issued_qty: issued,
+        returned_qty: returned,
+        adjustments_qty: adjustments,
+        available_stock: available,
+        min_stock_level: minLevel,
+        unit: unitKey,
+        last_updated: agg.lastTxAt || item.updated_at || item.created_at,
+        stock_status: status,
+        remarks: item.remarks,
+        period_received_qty: roundQty(agg.periodReceived),
+        period_issued_qty: roundQty(agg.periodIssued),
+      };
+    });
+
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    const filteredRows =
+      statusFilter && ['In Stock', 'Low Stock', 'Out of Stock', 'Negative Stock'].includes(statusFilter)
+        ? computedRows.filter((r) => r.stock_status === statusFilter)
+        : computedRows;
+
+    const lowStockAlerts = computedRows.filter((r) => r.stock_status === 'Low Stock');
+    const outOfStockAlerts = computedRows.filter((r) => r.stock_status === 'Out of Stock');
+    const negativeStockAlerts = computedRows.filter((r) => r.stock_status === 'Negative Stock');
+
+    const categories = Array.from(new Set(computedRows.map((r) => r.category).filter(Boolean))).sort();
+
+    res.json({
+      is_empty: computedRows.length === 0,
+      summary: {
+        total_items: computedRows.length,
+        available_by_unit: availableByUnit,
+        received_by_unit: receivedByUnit,
+        issued_by_unit: issuedByUnit,
+        low_stock_count: lowStockAlerts.length,
+        out_of_stock_count: outOfStockAlerts.length,
+        negative_stock_count: negativeStockAlerts.length,
+      },
+      site_breakdown: Array.from(siteMap.values()),
+      alerts: [...negativeStockAlerts, ...outOfStockAlerts, ...lowStockAlerts],
+      items: filteredRows,
+      categories,
+      permissions: {
+        can_manage_items: req.user!.role === 'admin' || !isSupervisorUser(req.user),
+        can_record_transactions:
+          req.user!.role === 'admin' ||
+          !isSupervisorUser(req.user) ||
+          hasSupervisorPermission(req.user, 'can_record_material_issue'),
+      },
+    });
+  }
+);
+
+// ================= CREATE MATERIAL ITEM MASTER =================
+
+materialStockRouter.post(
+  '/material-stock/items',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  (req: AuthedRequest, res: Response) => {
+    if (isSupervisorUser(req.user)) {
+      res.status(403).json({ error: 'Only Admin or Location Manager can create new material master items.' });
+      return;
+    }
+
+    const name = String(req.body?.name || '').trim().slice(0, 140);
+    const rawCode = String(req.body?.material_code || '').trim().toUpperCase().slice(0, 40);
+    const category = String(req.body?.category || 'General').trim().slice(0, 80) || 'General';
+    const locationId = Number(req.body?.location_id);
+    const openingStock = roundQty(Number(req.body?.opening_stock || 0));
+    const minStockLevel = Math.max(0, roundQty(Number(req.body?.min_stock_level || 0)));
+    const unit = String(req.body?.unit || 'Nos').trim().slice(0, 30) || 'Nos';
+    const remarks = String(req.body?.remarks || '').trim().slice(0, 400);
+
+    if (!name || name.length < 2) {
+      res.status(400).json({ error: 'Material Name is required (at least 2 characters).' });
+      return;
+    }
+    if (!Number.isInteger(locationId) || locationId <= 0) {
+      res.status(400).json({ error: 'Valid Site/Location is required.' });
+      return;
+    }
+    if (!canAccessLocation(req.user!, locationId)) {
+      res.status(403).json({ error: 'You do not have access to this site/location.' });
+      return;
+    }
+
+    const materialCode = rawCode || generateMaterialCode(name, locationId);
+
+    const dup = db
+      .prepare(
+        `SELECT id FROM material_items
+         WHERE location_id = ? AND LOWER(material_code) = LOWER(?) AND COALESCE(is_deleted, 0) = 0
+         LIMIT 1`
+      )
+      .get(locationId, materialCode);
+    if (dup) {
+      res.status(409).json({ error: `Material code "${materialCode}" already exists at this site.` });
+      return;
+    }
+
+    const info = db
+      .prepare(
+        `INSERT INTO material_items (
+          material_code, name, category, location_id, opening_stock, min_stock_level, unit, remarks,
+          created_by, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`
+      )
+      .run(materialCode, name, category, locationId, openingStock, minStockLevel, unit, remarks, req.user!.id, req.user!.id);
+
+    checkpointDatabase();
+    const item = db.prepare(`SELECT * FROM material_items WHERE id = ?`).get(info.lastInsertRowid);
+    logActivity(
+      req.user,
+      'MATERIAL_ITEM_CREATED',
+      'Material Stock',
+      info.lastInsertRowid,
+      `Added material master ${name} (${materialCode}, ${unit}) with opening stock ${openingStock}`
+    );
+    res.status(201).json({ item });
+  }
+);
+
+// ================= UPDATE MATERIAL ITEM MASTER =================
+
+materialStockRouter.patch(
+  '/material-stock/items/:id',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  (req: AuthedRequest, res: Response) => {
+    if (isSupervisorUser(req.user)) {
+      res.status(403).json({ error: 'Only Admin or Location Manager can edit material master items.' });
+      return;
+    }
+
+    const id = Number(req.params.id);
+    const existing = db
+      .prepare(`SELECT * FROM material_items WHERE id = ? AND COALESCE(is_deleted, 0) = 0`)
+      .get(id) as
+      | {
+          id: number;
+          material_code: string;
+          name: string;
+          category: string;
+          location_id: number;
+          opening_stock: number;
+          min_stock_level: number;
+          unit: string;
+          remarks: string;
+          row_version?: number;
+        }
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Material item not found' });
+      return;
+    }
+    if (!canAccessLocation(req.user!, existing.location_id)) {
+      res.status(403).json({ error: 'Access denied for this location.' });
+      return;
+    }
+
+    const expectedVersionRaw =
+      req.body?.expected_version !== undefined ? req.body.expected_version : req.body?.row_version;
+    const expectedVersion = expectedVersionRaw !== undefined && expectedVersionRaw !== null && expectedVersionRaw !== ''
+      ? Number(expectedVersionRaw)
+      : null;
+    const currentVersion = Number(existing.row_version || 1);
+    if (expectedVersion !== null && Number.isFinite(expectedVersion) && expectedVersion !== currentVersion) {
+      res.status(409).json({
+        error: 'This material item was updated by another user. Reload the latest version before saving.',
+        code: 'VERSION_CONFLICT',
+        current_version: currentVersion,
+      });
+      return;
+    }
+
+    const name = req.body?.name !== undefined ? String(req.body.name).trim().slice(0, 140) : existing.name;
+    const category = req.body?.category !== undefined ? String(req.body.category).trim().slice(0, 80) : existing.category;
+    const openingStock =
+      req.body?.opening_stock !== undefined ? roundQty(Number(req.body.opening_stock)) : existing.opening_stock;
+    const minStockLevel =
+      req.body?.min_stock_level !== undefined
+        ? Math.max(0, roundQty(Number(req.body.min_stock_level)))
+        : existing.min_stock_level;
+    const unit = req.body?.unit !== undefined ? String(req.body.unit).trim().slice(0, 30) : existing.unit;
+    const remarks = req.body?.remarks !== undefined ? String(req.body.remarks).trim().slice(0, 400) : existing.remarks;
+
+    db.prepare(
+      `UPDATE material_items
+       SET name = ?, category = ?, opening_stock = ?, min_stock_level = ?, unit = ?, remarks = ?,
+           row_version = COALESCE(row_version, 1) + 1,
+           updated_by = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(name, category, openingStock, minStockLevel, unit, remarks, req.user!.id, id);
+
+    checkpointDatabase();
+    const updated = db.prepare(`SELECT * FROM material_items WHERE id = ?`).get(id);
+    logActivity(req.user, 'MATERIAL_ITEM_UPDATED', 'Material Stock', id, `Updated material ${name} (${existing.material_code})`);
+    res.json({ item: updated });
+  }
+);
+
+// ================= RECORD MATERIAL STOCK TRANSACTION (RECEIVED / ISSUED / RETURNED / ADJUSTMENT / TRANSFER) =================
+
+materialStockRouter.post(
+  '/material-stock/transactions',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  materialDocUpload.single('proof_file'),
+  (req: AuthedRequest, res: Response) => {
+    const isSup = isSupervisorUser(req.user);
+    if (isSup && !hasSupervisorPermission(req.user, 'can_record_material_issue')) {
+      res.status(403).json({ error: 'Your Supervisor account does not have permission to record material transactions.' });
+      return;
+    }
+
+    const materialItemId = Number(req.body?.material_item_id);
+    const txType = String(req.body?.transaction_type || '').trim();
+    const rawQty = Number(req.body?.quantity);
+    const unitRate = Math.max(0, Number(req.body?.unit_rate || 0));
+    const supplierName = String(req.body?.supplier_name || '').trim().slice(0, 140);
+    const invoiceNumber = String(req.body?.invoice_number || '').trim().slice(0, 100);
+    const transactionDate =
+      String(req.body?.transaction_date || '').trim() || new Date().toISOString().slice(0, 10);
+    const contractId = req.body?.contract_id ? Number(req.body.contract_id) : null;
+    const workerId = req.body?.worker_id ? Number(req.body.worker_id) : null;
+    const targetLocationId = req.body?.target_location_id ? Number(req.body.target_location_id) : null;
+    const remarks = String(req.body?.remarks || '').trim().slice(0, 400);
+    const clientNonce = String(req.body?.request_id || '').trim();
+
+    if (!Number.isInteger(materialItemId) || materialItemId <= 0) {
+      res.status(400).json({ error: 'Please select a valid Material Item.' });
+      return;
+    }
+    if (!['Received', 'Issued', 'Returned', 'Adjustment', 'Transfer'].includes(txType)) {
+      res.status(400).json({ error: 'Transaction type must be Received, Issued, Returned, Adjustment, or Transfer.' });
+      return;
+    }
+    if (isSup && !['Issued', 'Returned'].includes(txType)) {
+      res.status(403).json({ error: 'Supervisors can only record Issued or Returned material entries.' });
+      return;
+    }
+    if (txType === 'Adjustment' && req.user!.role !== 'admin') {
+      res.status(403).json({ error: 'Only Admin can post approved Stock Adjustments.' });
+      return;
+    }
+    if (!Number.isFinite(rawQty) || rawQty === 0) {
+      res.status(400).json({ error: 'Quantity must be a non-zero number.' });
+      return;
+    }
+    if (txType !== 'Adjustment' && rawQty < 0) {
+      res.status(400).json({ error: 'Quantity must be greater than 0 (only Adjustments may be negative).' });
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(transactionDate)) {
+      res.status(400).json({ error: 'Valid transaction date (YYYY-MM-DD) is required.' });
+      return;
+    }
+
+    const item = db
+      .prepare(
+        `SELECT mi.*, l.name as location_name
+         FROM material_items mi
+         JOIN locations l ON l.id = mi.location_id
+         WHERE mi.id = ? AND COALESCE(mi.is_deleted, 0) = 0`
+      )
+      .get(materialItemId) as
+      | {
+          id: number;
+          material_code: string;
+          name: string;
+          category: string;
+          location_id: number;
+          location_name: string;
+          opening_stock: number;
+          min_stock_level: number;
+          unit: string;
+        }
+      | undefined;
+
+    if (!item) {
+      res.status(404).json({ error: 'Material item not found.' });
+      return;
+    }
+    if (!canAccessLocation(req.user!, item.location_id)) {
+      res.status(403).json({ error: 'You do not have access to this site/location.' });
+      return;
+    }
+
+    if (txType === 'Transfer') {
+      if (!targetLocationId || !Number.isInteger(targetLocationId) || targetLocationId === item.location_id) {
+        res.status(400).json({ error: 'Select a different destination Site/Location for inter-site Transfer.' });
+        return;
+      }
+      if (!canAccessLocation(req.user!, targetLocationId) && req.user!.role !== 'admin') {
+        res.status(403).json({ error: 'You do not have access to the destination site/location.' });
+        return;
+      }
+      const destLoc = db.prepare(`SELECT id FROM locations WHERE id = ? AND COALESCE(is_deleted, 0) = 0`).get(targetLocationId);
+      if (!destLoc) {
+        res.status(404).json({ error: 'Destination site/location not found.' });
+        return;
+      }
+    }
+
+    if (req.file) {
+      const ext = path.extname(req.file.originalname || '').toLowerCase();
+      if (!ALLOWED_MAT_DOC_EXTS.has(ext)) {
+        res.status(400).json({ error: 'Invoice/Challan attachment must be PDF, JPG, PNG, WebP, XLS, XLSX, or CSV.' });
+        return;
+      }
+    }
+
+    let proofFileId: string | null = null;
+    if (req.file) {
+      try {
+        const saved = savePrivateFile({
+          file: req.file,
+          module: 'material_doc',
+          uploadedBy: req.user!.id,
+          locationId: item.location_id,
+          contractId,
+          locationLabel: item.location_name,
+        });
+        proofFileId = saved.id;
+      } catch (err: unknown) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to store invoice/challan attachment' });
+        return;
+      }
+    }
+
+    const qty = roundQty(rawQty);
+    const amount = Math.round(Math.abs(qty) * unitRate * 100) / 100;
+    const headerIdem = String(req.headers['x-idempotency-key'] || '').trim();
+    const effectiveNonce = (clientNonce || headerIdem).slice(0, 120);
+    const allowNegativeOverride =
+      req.user!.role === 'admin' &&
+      (req.body?.allow_negative_override === true ||
+        String(req.body?.allow_negative_override || '').toLowerCase() === 'true');
+
+    // 1. Idempotent replay when client supplies request_id / X-Idempotency-Key
+    if (effectiveNonce) {
+      const nonceFp = crypto.createHash('sha256').update(`nonce:${effectiveNonce}`).digest('hex').slice(0, 40);
+      const existingByNonce = db
+        .prepare(
+          `SELECT id, linked_transfer_id FROM material_stock_transactions
+           WHERE fingerprint IN (?, ?) AND COALESCE(is_deleted, 0) = 0
+           LIMIT 1`
+        )
+        .get(nonceFp, `${nonceFp}_out`) as { id: number; linked_transfer_id: string } | undefined;
+      if (existingByNonce) {
+        const replayTx = db.prepare(`SELECT * FROM material_stock_transactions WHERE id = ?`).get(existingByNonce.id);
+        res.status(200).json({
+          id: existingByNonce.id,
+          idempotent_replay: true,
+          linked_transfer_id: existingByNonce.linked_transfer_id || '',
+          transaction: replayTx,
+        });
+        return;
+      }
+    }
+
+    // 2. Invoice duplicate guard (same item + same invoice + same quantity on Received)
+    if (txType === 'Received' && invoiceNumber) {
+      const invoiceDup = db
+        .prepare(
+          `SELECT id FROM material_stock_transactions
+           WHERE material_item_id = ? AND transaction_type = 'Received'
+             AND LOWER(invoice_number) = LOWER(?) AND ABS(quantity - ?) < 0.0001
+             AND COALESCE(is_deleted, 0) = 0
+           LIMIT 1`
+        )
+        .get(item.id, invoiceNumber, Math.abs(qty));
+      if (invoiceDup) {
+        res.status(409).json({
+          error: `Duplicate invoice entry prevented: invoice "${invoiceNumber}" for this item and quantity is already recorded.`,
+        });
+        return;
+      }
+    }
+
+    // 3. Rapid double-click guard (15-second window; allows legitimate same-day repeat issues with blank remarks)
+    const dbTxTypeForCheck = txType === 'Transfer' ? 'Transfer Out' : txType;
+    const rapidDup = db
+      .prepare(
+        `SELECT id FROM material_stock_transactions
+         WHERE material_item_id = ? AND transaction_type = ?
+           AND ABS(quantity - ?) < 0.0001 AND transaction_date = ?
+           AND created_by = ? AND COALESCE(is_deleted, 0) = 0
+           AND created_at >= datetime('now', '-15 seconds')
+         LIMIT 1`
+      )
+      .get(item.id, dbTxTypeForCheck, txType === 'Adjustment' ? qty : Math.abs(qty), transactionDate, req.user!.id);
+    if (rapidDup) {
+      res.status(409).json({
+        error: 'Duplicate click detected within 15 seconds for the exact same material and quantity. Please wait a moment before submitting another entry.',
+      });
+      return;
+    }
+
+    const fpSeed = effectiveNonce
+      ? `nonce:${effectiveNonce}`
+      : `auto:${crypto.randomUUID()}:${item.id}:${txType}:${qty}:${transactionDate}`;
+    const fingerprint = crypto.createHash('sha256').update(fpSeed).digest('hex').slice(0, 40);
+
+    // 4. Atomic negative-stock protection inside transaction (blocks non-Admin; Admin requires explicit allow_negative_override)
+    const stockDelta =
+      txType === 'Issued' || txType === 'Transfer'
+        ? -Math.abs(qty)
+        : txType === 'Adjustment'
+        ? qty
+        : Math.abs(qty);
+
+    let createdTxId: number;
+    let linkedTransferId = '';
+    try {
+      createdTxId = db.transaction(() => {
+        if (stockDelta < 0) {
+          const aggRow = db
+            .prepare(
+              `SELECT
+                 COALESCE(SUM(CASE WHEN transaction_type IN ('Received', 'Transfer In') THEN ABS(quantity) ELSE 0 END), 0) as recv_q,
+                 COALESCE(SUM(CASE WHEN transaction_type IN ('Issued', 'Transfer Out') THEN ABS(quantity) ELSE 0 END), 0) as iss_q,
+                 COALESCE(SUM(CASE WHEN transaction_type = 'Returned' THEN ABS(quantity) ELSE 0 END), 0) as ret_q,
+                 COALESCE(SUM(CASE WHEN transaction_type = 'Adjustment' THEN quantity ELSE 0 END), 0) as adj_q
+               FROM material_stock_transactions
+               WHERE material_item_id = ? AND COALESCE(is_deleted, 0) = 0 AND approval_status = 'Approved'`
+            )
+            .get(item.id) as { recv_q: number; iss_q: number; ret_q: number; adj_q: number };
+          const currentAvailable = roundQty(
+            Number(item.opening_stock || 0) +
+              Number(aggRow?.recv_q || 0) -
+              Number(aggRow?.iss_q || 0) +
+              Number(aggRow?.ret_q || 0) +
+              Number(aggRow?.adj_q || 0)
+          );
+          const projected = roundQty(currentAvailable + stockDelta);
+          if (projected < 0 && !allowNegativeOverride) {
+            const err = new Error(
+              req.user!.role === 'admin'
+                ? `Insufficient stock: available balance is ${currentAvailable} ${item.unit}, so posting ${Math.abs(stockDelta)} ${item.unit} would make stock negative (${projected} ${item.unit}). Check "Allow Negative Stock Override" to proceed.`
+                : `Insufficient stock: available balance is ${currentAvailable} ${item.unit}. You cannot issue or transfer more than available stock.`
+            ) as Error & { statusCode?: number; code?: string; available_stock?: number; projected_stock?: number };
+            err.statusCode = 409;
+            err.code = 'NEGATIVE_STOCK_BLOCKED';
+            err.available_stock = currentAvailable;
+            err.projected_stock = projected;
+            throw err;
+          }
+        }
+
+        if (txType === 'Transfer' && targetLocationId) {
+          linkedTransferId = `TRF-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+
+          // 1) Atomic Transfer Out at source site
+          const outInfo = db
+            .prepare(
+              `INSERT INTO material_stock_transactions (
+                material_item_id, location_id, contract_id, transaction_type, quantity, unit, unit_rate, amount,
+                supplier_name, invoice_number, transaction_date, worker_id, target_location_id, linked_transfer_id,
+                proof_file_id, remarks, approval_status, approved_by, approved_at, fingerprint, created_by, created_at
+              ) VALUES (?, ?, ?, 'Transfer Out', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Approved', ?, datetime('now'), ?, ?, datetime('now'))`
+            )
+            .run(
+              item.id,
+              item.location_id,
+              contractId,
+              Math.abs(qty),
+              item.unit,
+              unitRate,
+              amount,
+              supplierName,
+              invoiceNumber,
+              transactionDate,
+              workerId,
+              targetLocationId,
+              linkedTransferId,
+              proofFileId,
+              remarks || `Transferred out to destination site (${linkedTransferId})`,
+              req.user!.id,
+              `${fingerprint}_out`,
+              req.user!.id
+            );
+
+          // 2) Find or create matching material master item at destination site
+          let destItem = db
+            .prepare(
+              `SELECT id FROM material_items
+               WHERE location_id = ? AND LOWER(name) = LOWER(?) AND LOWER(unit) = LOWER(?) AND COALESCE(is_deleted, 0) = 0
+               LIMIT 1`
+            )
+            .get(targetLocationId, item.name, item.unit) as { id: number } | undefined;
+
+          if (!destItem) {
+            const destCode = generateMaterialCode(item.name, targetLocationId);
+            const di = db
+              .prepare(
+                `INSERT INTO material_items (
+                  material_code, name, category, location_id, opening_stock, min_stock_level, unit, remarks,
+                  created_by, updated_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`
+              )
+              .run(
+                destCode,
+                item.name,
+                item.category,
+                targetLocationId,
+                item.min_stock_level,
+                item.unit,
+                `Auto-created via inter-site transfer from ${item.location_name}`,
+                req.user!.id,
+                req.user!.id
+              );
+            destItem = { id: Number(di.lastInsertRowid) };
+          }
+
+          // 3) Atomic Transfer In at destination site (linked so totals never double-count)
+          db.prepare(
+            `INSERT INTO material_stock_transactions (
+              material_item_id, location_id, contract_id, transaction_type, quantity, unit, unit_rate, amount,
+              supplier_name, invoice_number, transaction_date, worker_id, target_location_id, linked_transfer_id,
+              proof_file_id, remarks, approval_status, approved_by, approved_at, fingerprint, created_by, created_at
+            ) VALUES (?, ?, ?, 'Transfer In', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Approved', ?, datetime('now'), ?, ?, datetime('now'))`
+          ).run(
+            destItem.id,
+            targetLocationId,
+            contractId,
+            Math.abs(qty),
+            item.unit,
+            unitRate,
+            amount,
+            supplierName,
+            invoiceNumber,
+            transactionDate,
+            workerId,
+            item.location_id,
+            linkedTransferId,
+            proofFileId,
+            remarks || `Transferred in from ${item.location_name} (${linkedTransferId})`,
+            req.user!.id,
+            `${fingerprint}_in`,
+            req.user!.id
+          );
+
+          db.prepare(`UPDATE material_items SET updated_at = datetime('now') WHERE id IN (?, ?)`).run(
+            item.id,
+            destItem.id
+          );
+
+          return Number(outInfo.lastInsertRowid);
+        }
+
+        const info = db
+          .prepare(
+            `INSERT INTO material_stock_transactions (
+              material_item_id, location_id, contract_id, transaction_type, quantity, unit, unit_rate, amount,
+              supplier_name, invoice_number, transaction_date, worker_id, target_location_id, linked_transfer_id,
+              proof_file_id, remarks, approval_status, approved_by, approved_at, fingerprint, created_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?, 'Approved', ?, datetime('now'), ?, ?, datetime('now'))`
+          )
+          .run(
+            item.id,
+            item.location_id,
+            contractId,
+            txType,
+            txType === 'Adjustment' ? qty : Math.abs(qty),
+            item.unit,
+            unitRate,
+            amount,
+            supplierName,
+            invoiceNumber,
+            transactionDate,
+            workerId,
+            proofFileId,
+            remarks,
+            req.user!.id,
+            fingerprint,
+            req.user!.id
+          );
+
+        db.prepare(`UPDATE material_items SET updated_at = datetime('now') WHERE id = ?`).run(item.id);
+        return Number(info.lastInsertRowid);
+      })();
+    } catch (err: unknown) {
+      const typedErr = err as Error & { statusCode?: number; code?: string; available_stock?: number; projected_stock?: number };
+      const msg = typedErr?.message || 'Failed to record stock transaction';
+      if (typedErr?.statusCode === 409) {
+        res.status(409).json({
+          error: msg,
+          code: typedErr.code || 'CONFLICT',
+          available_stock: typedErr.available_stock,
+          projected_stock: typedErr.projected_stock,
+        });
+        return;
+      }
+      if (msg.includes('UNIQUE constraint failed') && msg.includes('fingerprint')) {
+        res.status(409).json({ error: 'Duplicate stock transaction prevented.' });
+        return;
+      }
+      res.status(500).json({ error: msg });
+      return;
+    }
+
+    // Recompute current available stock to surface any Low/Out/Negative stock warning immediately
+    const deltaRow = db
+      .prepare(
+        `SELECT COALESCE(SUM(CASE
+           WHEN transaction_type IN ('Received', 'Returned', 'Transfer In') THEN quantity
+           WHEN transaction_type IN ('Issued', 'Transfer Out') THEN -quantity
+           WHEN transaction_type = 'Adjustment' THEN quantity
+           ELSE 0 END), 0) as delta
+         FROM material_stock_transactions
+         WHERE material_item_id = ? AND COALESCE(is_deleted, 0) = 0 AND approval_status = 'Approved'`
+      )
+      .get(item.id) as { delta: number };
+
+    const newAvailable = roundQty(Number(item.opening_stock || 0) + Number(deltaRow?.delta || 0));
+    const newStatus = computeStockStatus(newAvailable, Number(item.min_stock_level || 0));
+
+    checkpointDatabase();
+    logActivity(
+      req.user,
+      'MATERIAL_STOCK_TX',
+      'Material Stock',
+      createdTxId,
+      `${txType} ${qty} ${item.unit} of ${item.name} (${item.material_code}) at ${item.location_name}${linkedTransferId ? ` [${linkedTransferId}]` : ''}`
+    );
+
+    res.status(201).json({
+      id: createdTxId,
+      linked_transfer_id: linkedTransferId || null,
+      available_stock: newAvailable,
+      stock_status: newStatus,
+      warning:
+        newStatus === 'Negative Stock'
+          ? `Warning: Stock for ${item.name} is now NEGATIVE (${newAvailable} ${item.unit}). Review receipts or post an Admin adjustment.`
+          : newStatus === 'Out of Stock'
+          ? `Alert: ${item.name} is now Out of Stock (0 ${item.unit}).`
+          : newStatus === 'Low Stock'
+          ? `Low Stock Alert: ${item.name} is at ${newAvailable} ${item.unit} (Min: ${item.min_stock_level} ${item.unit}).`
+          : null,
+    });
+  }
+);
+
+// ================= ITEM STOCK MOVEMENT HISTORY LEDGER =================
+
+materialStockRouter.get(
+  '/material-stock/items/:id/ledger',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  (req: AuthedRequest, res: Response) => {
+    if (isSupervisorUser(req.user) && !hasSupervisorPermission(req.user, 'can_view_materials')) {
+      res.status(403).json({ error: 'Material Stock access is not enabled for your Supervisor account.' });
+      return;
+    }
+
+    const id = Number(req.params.id);
+    const item = db
+      .prepare(
+        `SELECT mi.*, l.name as location_name
+         FROM material_items mi
+         JOIN locations l ON l.id = mi.location_id
+         WHERE mi.id = ? AND COALESCE(mi.is_deleted, 0) = 0`
+      )
+      .get(id) as
+      | {
+          id: number;
+          material_code: string;
+          name: string;
+          category: string;
+          location_id: number;
+          location_name: string;
+          opening_stock: number;
+          min_stock_level: number;
+          unit: string;
+        }
+      | undefined;
+
+    if (!item) {
+      res.status(404).json({ error: 'Material item not found.' });
+      return;
+    }
+    if (!canAccessLocation(req.user!, item.location_id)) {
+      res.status(403).json({ error: 'Access denied for this site/location.' });
+      return;
+    }
+
+    const txs = db
+      .prepare(
+        `SELECT t.*,
+                u.full_name as created_by_name,
+                w.name as worker_name,
+                tl.name as target_location_name,
+                f.original_name as proof_file_name
+         FROM material_stock_transactions t
+         LEFT JOIN users u ON u.id = t.created_by
+         LEFT JOIN workers w ON w.id = t.worker_id
+         LEFT JOIN locations tl ON tl.id = t.target_location_id
+         LEFT JOIN files f ON f.id = t.proof_file_id AND COALESCE(f.is_deleted, 0) = 0
+         WHERE t.material_item_id = ? AND COALESCE(t.is_deleted, 0) = 0
+         ORDER BY t.transaction_date ASC, t.id ASC`
+      )
+      .all(id) as Array<Record<string, unknown>>;
+
+    let running = roundQty(item.opening_stock);
+    const ledger = txs.map((t) => {
+      const type = String(t.transaction_type || '');
+      const qty = Number(t.quantity || 0);
+      let signed = 0;
+      if (t.approval_status === 'Approved') {
+        if (type === 'Received' || type === 'Returned' || type === 'Transfer In') signed = Math.abs(qty);
+        else if (type === 'Issued' || type === 'Transfer Out') signed = -Math.abs(qty);
+        else if (type === 'Adjustment') signed = qty;
+        running = roundQty(running + signed);
+      }
+      return {
+        ...t,
+        signed_quantity: signed,
+        running_balance: running,
+      };
+    });
+
+    res.json({
+      item,
+      opening_stock: roundQty(item.opening_stock),
+      current_balance: running,
+      stock_status: computeStockStatus(running, Number(item.min_stock_level || 0)),
+      ledger: ledger.reverse(), // newest first for UI display
+    });
+  }
+);

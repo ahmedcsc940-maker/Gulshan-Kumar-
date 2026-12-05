@@ -1,0 +1,885 @@
+import React, { useEffect, useState } from 'react';
+import {
+  LayoutDashboard,
+  MapPin,
+  FileSignature,
+  Paintbrush,
+  Layers,
+  Users,
+  CalendarCheck,
+  CalendarOff,
+  Wallet,
+  Home,
+  Package,
+  Receipt,
+  Landmark,
+  FileSpreadsheet,
+  FolderCheck,
+  IdCard,
+  BarChart3,
+  Bell,
+  Shield,
+  Database,
+  LogOut,
+  KeyRound,
+  Menu,
+  X,
+  HardHat,
+  FileCheck2,
+  Building2,
+  UserCheck,
+  Archive,
+  Mail,
+  FileArchive,
+  FileText,
+  CheckCircle2,
+  AlertCircle,
+  Loader2,
+  UserCog,
+  ShieldCheck,
+  FolderOpen,
+  CreditCard,
+  Activity,
+  WifiOff,
+  Clock,
+  History,
+  ArrowRight,
+} from 'lucide-react';
+import { apiFetch, getAuthToken, getRoleLabel, isHrUser, isSupervisorUser, retryLastFailedSave, setAuthToken, type AuthUser, type UserRole } from './lib/api';
+import { clearGoogleDriveAccessToken } from './lib/firebase';
+import { flushOfflineQueue, initOfflineQueueSync } from './lib/offlineQueue';
+import { setReportCompanyHeader } from './lib/exportUtils';
+import {
+  clearRecoveryBanner,
+  getCloudSyncStatus,
+  hydrateServerFromCloud,
+  initCloudPersistenceObserver,
+  subscribeCloudSyncStatus,
+  type CloudSyncStatus,
+} from './lib/cloudSync';
+import { AuthScreen } from './components/AuthScreen';
+import { DashboardReports } from './components/DashboardReports';
+import { ContractsModule, LocationsModule, UsersModule } from './components/UsersLocationsContracts';
+import { MaterialsModule, PaintingModule, ScaffoldingModule } from './components/SiteOperations';
+import { AttendanceModule, LabourPaymentsModule, ManpowerModule } from './components/ManpowerAttendancePayments';
+import { BankStatementsModule, ExpensesModule, RaBillsModule } from './components/ExpensesBankRaBills';
+import { HrDocumentsModule, MeasurementsModule, RationFilesModule, WorkerDocumentsModule } from './components/DocumentsCompliance';
+import {
+  SiteFinancialsModule,
+  StaffRegistrationsModule,
+} from './components/SiteFinancialsAndRegistrations';
+import {
+  AuditBackupModule,
+  ChangePasswordModal,
+  NotificationsModule,
+  OwnerProfileModal,
+  StaffPortalModule,
+} from './components/StaffPortalAndSystem';
+import { ArchivedFilesModule } from './components/ArchivedFilesModule';
+import { IoclFormsModule, PayrollModule } from './components/PayrollAndIoclModule';
+import { EmailSystemModule } from './components/EmailSystemModule';
+import { PdfToolsModule } from './components/PdfToolsModule';
+import { AttendanceApprovalModule } from './components/AttendanceApprovalModule';
+import { DocumentFolderManagerModule } from './components/DocumentFolderManagerModule';
+import { WorkerBankAccountsModule } from './components/WorkerBankAccountsModule';
+import { SupervisorDashboardModule, SupervisorManagementModule } from './components/SupervisorModule';
+import { SystemHealthModule } from './components/SystemHealthModule';
+import { LeaveManagementModule } from './components/LeaveManagementModule';
+import { COMPANY_BRAND, CompanyBrandLockup, CompanyLogoMark } from './components/CompanyBrand';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallBanner';
+
+interface NavItem {
+  id: string;
+  label: string;
+  group: string;
+  roles: UserRole[];
+  icon: React.ReactNode;
+}
+
+const NAV_ITEMS: NavItem[] = [
+  { id: 'dashboard', label: 'Dashboard', group: 'Overview', roles: ['admin', 'manager'], icon: <LayoutDashboard className="w-4 h-4" /> },
+  { id: 'supervisor-dashboard', label: 'Supervisor Workspace', group: 'Overview', roles: ['manager'], icon: <HardHat className="w-4 h-4" /> },
+  { id: 'staff-portal', label: 'My Worker Portal', group: 'Personal', roles: ['staff'], icon: <HardHat className="w-4 h-4" /> },
+  { id: 'notifications', label: 'Notifications', group: 'Overview', roles: ['admin', 'manager', 'staff'], icon: <Bell className="w-4 h-4" /> },
+  { id: 'reports', label: 'Reports & Export', group: 'Overview', roles: ['admin', 'manager'], icon: <BarChart3 className="w-4 h-4" /> },
+
+  { id: 'locations', label: 'Locations', group: 'Site Operations', roles: ['admin', 'manager'], icon: <MapPin className="w-4 h-4" /> },
+  { id: 'contracts', label: 'Contracts & WO', group: 'Site Operations', roles: ['admin', 'manager'], icon: <FileSignature className="w-4 h-4" /> },
+  { id: 'painting', label: 'Painting Work', group: 'Site Operations', roles: ['admin', 'manager'], icon: <Paintbrush className="w-4 h-4" /> },
+  { id: 'scaffolding', label: 'Scaffolding Work', group: 'Site Operations', roles: ['admin', 'manager'], icon: <Layers className="w-4 h-4" /> },
+  { id: 'materials', label: 'Materials', group: 'Site Operations', roles: ['admin', 'manager'], icon: <Package className="w-4 h-4" /> },
+
+  { id: 'manpower', label: 'Manpower', group: 'Workforce', roles: ['admin', 'manager'], icon: <Users className="w-4 h-4" /> },
+  { id: 'supervisors', label: 'Supervisor Management', group: 'Workforce', roles: ['admin'], icon: <HardHat className="w-4 h-4" /> },
+  { id: 'bank-accounts', label: 'Bank Account Details', group: 'Workforce', roles: ['admin', 'manager'], icon: <CreditCard className="w-4 h-4" /> },
+  { id: 'staff-registrations', label: 'Worker Registrations', group: 'Workforce', roles: ['admin', 'manager'], icon: <UserCheck className="w-4 h-4" /> },
+  { id: 'attendance', label: 'Attendance Register', group: 'Workforce', roles: ['admin', 'manager'], icon: <CalendarCheck className="w-4 h-4" /> },
+  { id: 'attendance-approval', label: 'Attendance Approval', group: 'Workforce', roles: ['admin'], icon: <ShieldCheck className="w-4 h-4" /> },
+  { id: 'leave-management', label: 'Staff & Worker Leave', group: 'Workforce', roles: ['admin', 'manager'], icon: <CalendarOff className="w-4 h-4" /> },
+  { id: 'labour-payments', label: 'Labour Payments', group: 'Workforce', roles: ['admin', 'manager'], icon: <Wallet className="w-4 h-4" /> },
+  { id: 'payroll', label: 'Payroll & Payslips', group: 'Workforce', roles: ['admin', 'manager'], icon: <FileCheck2 className="w-4 h-4" /> },
+
+  { id: 'site-financials', label: 'Site Financials', group: 'Finance & Billing', roles: ['admin', 'manager'], icon: <Building2 className="w-4 h-4" /> },
+  { id: 'ration-rent', label: 'Ration & Room Rent', group: 'Finance & Billing', roles: ['admin', 'manager'], icon: <Home className="w-4 h-4" /> },
+  { id: 'expenses', label: 'Daily Expenses', group: 'Finance & Billing', roles: ['admin', 'manager'], icon: <Receipt className="w-4 h-4" /> },
+  { id: 'bank-statements', label: 'Bank Statements', group: 'Finance & Billing', roles: ['admin', 'manager'], icon: <Landmark className="w-4 h-4" /> },
+  { id: 'ra-bills', label: 'RA Bills', group: 'Finance & Billing', roles: ['admin', 'manager'], icon: <FileCheck2 className="w-4 h-4" /> },
+
+  { id: 'document-folders', label: 'Document & Folder Manager', group: 'Documents & Files', roles: ['admin'], icon: <FolderOpen className="w-4 h-4" /> },
+  { id: 'iocl-forms', label: 'IOCL Forms & Annexure IV', group: 'Documents & Files', roles: ['admin', 'manager'], icon: <FileSpreadsheet className="w-4 h-4" /> },
+  { id: 'ration-files', label: 'Ration Files', group: 'Documents & Files', roles: ['admin', 'manager'], icon: <FileArchive className="w-4 h-4" /> },
+  { id: 'hr-documents', label: 'HR Documents', group: 'Documents & Files', roles: ['admin', 'manager'], icon: <FolderCheck className="w-4 h-4" /> },
+  { id: 'worker-documents', label: 'Worker Documents', group: 'Documents & Files', roles: ['admin', 'manager'], icon: <IdCard className="w-4 h-4" /> },
+  { id: 'measurements', label: 'Measurement Excel', group: 'Documents & Files', roles: ['admin', 'manager'], icon: <FileSpreadsheet className="w-4 h-4" /> },
+  { id: 'pdf-tools', label: 'PDF Tools', group: 'Documents & Files', roles: ['admin', 'manager', 'staff'], icon: <FileText className="w-4 h-4" /> },
+
+  { id: 'email-center', label: 'Email Center', group: 'Communications', roles: ['admin', 'manager'], icon: <Mail className="w-4 h-4" /> },
+
+  { id: 'users', label: 'User Accounts', group: 'Admin Control', roles: ['admin'], icon: <Shield className="w-4 h-4" /> },
+  { id: 'audit-backup', label: 'Backup & Audit', group: 'Admin Control', roles: ['admin'], icon: <Database className="w-4 h-4" /> },
+  { id: 'system-health', label: 'System Health', group: 'Admin Control', roles: ['admin'], icon: <Activity className="w-4 h-4" /> },
+  { id: 'archived-files', label: 'Archived & Recovery', group: 'Admin Control', roles: ['admin'], icon: <Archive className="w-4 h-4" /> },
+];
+
+const HR_ALLOWED_MODULE_IDS = new Set([
+  'dashboard',
+  'notifications',
+  'reports',
+  'locations',
+  'contracts',
+  'manpower',
+  'staff-registrations',
+  'attendance',
+  'leave-management',
+  'labour-payments',
+  'payroll',
+  'iocl-forms',
+  'hr-documents',
+  'worker-documents',
+  'pdf-tools',
+  'email-center',
+]);
+
+export default function App() {
+  const [booting, setBooting] = useState(true);
+  const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [activeModule, setActiveModule] = useState('dashboard');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [passwordModalOpen, setPasswordModalOpen] = useState(false);
+  const [ownerModalOpen, setOwnerModalOpen] = useState(false);
+  const [alertCount, setAlertCount] = useState(0);
+  const [pendingAttApprovalCount, setPendingAttApprovalCount] = useState(0);
+  const [pendingLeaveCount, setPendingLeaveCount] = useState(0);
+  const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus>(() => getCloudSyncStatus());
+  const [signedOutNotice, setSignedOutNotice] = useState('');
+  const [portalRecentWork, setPortalRecentWork] = useState<{
+    last_module: string | null;
+    recent_work: Array<{
+      id: number;
+      details: string;
+      action: string;
+      entity: string;
+      created_at: string;
+      module_id: string;
+      module_label: string;
+    }>;
+    storage_status?: {
+      total_verified_backups?: number;
+    };
+  } | null>(null);
+  const [dismissedPortalWorkCard, setDismissedPortalWorkCard] = useState(false);
+  const [dataRefreshVersion, setDataRefreshVersion] = useState(0);
+
+  async function checkAuthStatus() {
+    try {
+      const res = await apiFetch<{ needsAdminSetup: boolean }>('/api/auth/status');
+      setNeedsAdminSetup(res.needsAdminSetup);
+    } catch {
+      // Fallback handled on retry
+    } finally {
+      setBooting(false);
+    }
+  }
+
+  useEffect(() => {
+    const unsubscribe = subscribeCloudSyncStatus(setCloudStatus);
+    const cleanupOffline = initOfflineQueueSync(getAuthToken);
+    initCloudPersistenceObserver((mergedCount) => {
+      void checkAuthStatus();
+      if (mergedCount > 0) {
+        setDataRefreshVersion((v) => v + 1);
+      }
+    });
+    checkAuthStatus();
+    return () => {
+      unsubscribe();
+      cleanupOffline();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    void flushOfflineQueue(getAuthToken);
+    if (user.role === 'staff') {
+      setActiveModule('staff-portal');
+    } else if (isSupervisorUser(user)) {
+      setActiveModule('supervisor-dashboard');
+    } else if (isHrUser(user)) {
+      setActiveModule('hr-documents');
+    } else {
+      setActiveModule('dashboard');
+    }
+    setDismissedPortalWorkCard(false);
+    setPortalRecentWork(null);
+    if (user.role === 'admin') {
+      void hydrateServerFromCloud().then((res) => {
+        if (res.mergedCount > 0 || res.restoredFilesCount > 0) {
+          setDataRefreshVersion((v) => v + 1);
+          apiFetch<{
+            last_module: string | null;
+            recent_work: Array<{
+              id: number;
+              details: string;
+              action: string;
+              entity: string;
+              created_at: string;
+              module_id: string;
+              module_label: string;
+            }>;
+            storage_status?: { total_verified_backups?: number };
+          }>('/api/work/recent')
+            .then((w) => setPortalRecentWork(w))
+            .catch(() => {});
+        }
+      });
+    }
+    apiFetch<{
+      last_module: string | null;
+      recent_work: Array<{
+        id: number;
+        details: string;
+        action: string;
+        entity: string;
+        created_at: string;
+        module_id: string;
+        module_label: string;
+      }>;
+      storage_status?: { total_verified_backups?: number };
+    }>('/api/work/recent')
+      .then((res) => setPortalRecentWork(res))
+      .catch(() => {});
+    apiFetch<{ count: number }>('/api/notifications')
+      .then((res) => setAlertCount(res.count || 0))
+      .catch(() => {});
+    if (user.role === 'admin') {
+      apiFetch<{ counts?: { pending_batches?: number } }>('/api/attendance/approvals?status=pending')
+        .then((res) => setPendingAttApprovalCount(res.counts?.pending_batches || 0))
+        .catch(() => {});
+    } else {
+      setPendingAttApprovalCount(0);
+    }
+    if (user.role === 'admin' || user.role === 'manager') {
+      apiFetch<{ pending_count?: number }>('/api/leave-requests/pending-count')
+        .then((res) => setPendingLeaveCount(res.pending_count || 0))
+        .catch(() => {});
+      apiFetch<{
+        effective?: {
+          company_name?: string;
+          company_address?: string;
+          contractor_pf_code?: string;
+          contractor_esic_code?: string;
+          labour_license_no?: string;
+          iocl_vendor_code?: string;
+        };
+      }>('/api/statutory-config')
+        .then((res) => {
+          if (res.effective) setReportCompanyHeader(res.effective);
+        })
+        .catch(() => {});
+    }
+  }, [user]);
+
+  async function handleLogout() {
+    const signedOutName = user?.full_name || '';
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Proceed with client logout regardless
+    }
+    setAuthToken(null);
+    clearGoogleDriveAccessToken();
+    setUser(null);
+    setPortalRecentWork(null);
+    setDismissedPortalWorkCard(false);
+    setAlertCount(0);
+    setPendingAttApprovalCount(0);
+    setPendingLeaveCount(0);
+    setMobileMenuOpen(false);
+    setSignedOutNotice(
+      signedOutName
+        ? `${signedOutName}, you have been safely signed out of ${COMPANY_BRAND.companyName} — ${COMPANY_BRAND.appTitle}.`
+        : `You have been safely signed out of ${COMPANY_BRAND.companyName} — ${COMPANY_BRAND.appTitle}.`
+    );
+  }
+
+  if (booting) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex flex-col items-center justify-center px-6">
+        <CompanyBrandLockup variant="loading" />
+        <div className="mt-6 flex items-center gap-2 text-xs text-slate-500">
+          <Loader2 className="w-4 h-4 animate-spin text-[#0B4EA2]" />
+          <span>Loading workspace...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <AuthScreen
+        needsAdminSetup={needsAdminSetup}
+        signedOutNotice={signedOutNotice}
+        onClearSignedOutNotice={() => setSignedOutNotice('')}
+        onAuthenticated={(u) => {
+          setSignedOutNotice('');
+          setUser(u);
+        }}
+        onAdminSetupComplete={() => setNeedsAdminSetup(false)}
+      />
+    );
+  }
+
+  const userIsHr = isHrUser(user);
+  const userIsSupervisor = isSupervisorUser(user);
+  const allowedNav = NAV_ITEMS.filter((item) => {
+    if (!item.roles.includes(user.role)) return false;
+    if (userIsSupervisor) {
+      if (item.id === 'supervisor-dashboard' || item.id === 'notifications') return true;
+      if (item.id === 'attendance') return Boolean(user.permissions?.can_submit_attendance);
+      if (item.id === 'manpower') return Boolean(user.permissions?.can_view_workers);
+      if (item.id === 'materials') return Boolean(user.permissions?.can_view_materials);
+      if (item.id === 'painting' || item.id === 'scaffolding') return Boolean(user.permissions?.can_submit_work_progress);
+      if (item.id === 'worker-documents' || item.id === 'measurements') return Boolean(user.permissions?.can_upload_site_docs);
+      return false;
+    }
+    if (item.id === 'supervisor-dashboard') return false;
+    if (userIsHr && !HR_ALLOWED_MODULE_IDS.has(item.id)) return false;
+    return true;
+  });
+  const groups = Array.from(new Set(allowedNav.map((i) => i.group)));
+  const currentNav = allowedNav.find((i) => i.id === activeModule) || allowedNav[0];
+
+  function navigateTo(moduleId: string) {
+    if (allowedNav.some((n) => n.id === moduleId)) {
+      setActiveModule(moduleId);
+      setMobileMenuOpen(false);
+      if (moduleId !== 'dashboard' && moduleId !== 'notifications') {
+        void apiFetch('/api/work/state', {
+          method: 'POST',
+          body: { last_module: moduleId },
+        }).catch(() => {});
+      }
+    }
+  }
+
+  function renderActiveView() {
+    switch (currentNav.id) {
+      case 'dashboard':
+        return <DashboardReports user={user!} mode="dashboard" onNavigate={navigateTo} />;
+      case 'supervisor-dashboard':
+        return <SupervisorDashboardModule user={user!} onNavigate={navigateTo} />;
+      case 'reports':
+        return <DashboardReports user={user!} mode="reports" onNavigate={navigateTo} />;
+      case 'locations':
+        return <LocationsModule user={user!} />;
+      case 'contracts':
+        return <ContractsModule user={user!} />;
+      case 'painting':
+        return <PaintingModule isAdmin={user!.role === 'admin'} />;
+      case 'scaffolding':
+        return <ScaffoldingModule isAdmin={user!.role === 'admin'} />;
+      case 'materials':
+        return <MaterialsModule isAdmin={user!.role === 'admin'} user={user!} />;
+      case 'manpower':
+        return <ManpowerModule user={user!} />;
+      case 'supervisors':
+        return user!.role === 'admin' ? <SupervisorManagementModule /> : null;
+      case 'bank-accounts':
+        return !userIsSupervisor && (user!.role === 'admin' || user!.role === 'manager') ? (
+          <WorkerBankAccountsModule user={user!} />
+        ) : null;
+      case 'staff-registrations':
+        return <StaffRegistrationsModule user={user!} />;
+      case 'attendance':
+        return <AttendanceModule user={user!} onNavigate={navigateTo} />;
+      case 'attendance-approval':
+        return user!.role === 'admin' ? (
+          <AttendanceApprovalModule
+            user={user!}
+            onNavigate={navigateTo}
+            onCountsChanged={setPendingAttApprovalCount}
+          />
+        ) : null;
+      case 'leave-management':
+        return user!.role === 'admin' || user!.role === 'manager' ? (
+          <LeaveManagementModule user={user!} onPendingCountChanged={setPendingLeaveCount} />
+        ) : null;
+      case 'labour-payments':
+        return <LabourPaymentsModule />;
+      case 'payroll':
+        return <PayrollModule user={user!} onNavigate={navigateTo} />;
+      case 'site-financials':
+        return <SiteFinancialsModule user={user!} />;
+      case 'ration-rent':
+        return <ExpensesModule user={user!} onlyRationRent />;
+      case 'expenses':
+        return <ExpensesModule user={user!} onlyRationRent={false} />;
+      case 'bank-statements':
+        return <BankStatementsModule user={user!} />;
+      case 'ra-bills':
+        return <RaBillsModule user={user!} />;
+      case 'document-folders':
+        return user!.role === 'admin' ? <DocumentFolderManagerModule /> : null;
+      case 'iocl-forms':
+        return <IoclFormsModule user={user!} />;
+      case 'ration-files':
+        return <RationFilesModule user={user!} />;
+      case 'hr-documents':
+        return <HrDocumentsModule user={user!} />;
+      case 'worker-documents':
+        return <WorkerDocumentsModule user={user!} />;
+      case 'measurements':
+        return <MeasurementsModule user={user!} />;
+      case 'pdf-tools':
+        return <PdfToolsModule />;
+      case 'email-center':
+        return <EmailSystemModule user={user!} />;
+      case 'users':
+        return user!.role === 'admin' ? <UsersModule /> : null;
+      case 'archived-files':
+        return user!.role === 'admin' ? <ArchivedFilesModule /> : null;
+      case 'audit-backup':
+        return user!.role === 'admin' ? <AuditBackupModule /> : null;
+      case 'system-health':
+        return user!.role === 'admin' ? <SystemHealthModule /> : null;
+      case 'staff-portal':
+        return <StaffPortalModule user={user!} />;
+      case 'notifications':
+        return <NotificationsModule onNavigate={navigateTo} />;
+      default:
+        return null;
+    }
+  }
+
+  const roleTitle = getRoleLabel(user.role, user.sub_role);
+
+  return (
+    <div className="min-h-screen bg-[#F8FAFC] flex">
+      {/* Mobile Sidebar Backdrop */}
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-slate-900/40 lg:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
+      {/* Left Enterprise Sidebar */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-50 w-64 bg-white border-r border-slate-200 flex flex-col transition-transform duration-200 lg:translate-x-0 lg:static lg:z-auto ${
+          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div className="h-1 flex shrink-0">
+          <div className="w-2/3 bg-[#0B4EA2]" />
+          <div className="w-1/3 bg-[#D32F2F]" />
+        </div>
+        <div className="px-4 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0 bg-white">
+          <CompanyBrandLockup variant="sidebar" />
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(false)}
+            className="lg:hidden p-1 text-slate-500 hover:text-slate-900 shrink-0"
+            aria-label="Close navigation"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
+          {groups.map((grp) => (
+            <div key={grp}>
+              <div className="px-2.5 mb-1.5 text-[11px] font-semibold text-slate-400 tracking-wide">
+                {grp}
+              </div>
+              <div className="space-y-0.5">
+                {allowedNav
+                  .filter((item) => item.group === grp)
+                  .map((item) => {
+                    const active = currentNav.id === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => navigateTo(item.id)}
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 text-sm rounded-md transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-[#0B4EA2] text-white font-medium shadow-xs'
+                            : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 truncate">
+                          {item.icon}
+                          <span className="truncate">{item.label}</span>
+                        </span>
+                        {item.id === 'notifications' && alertCount > 0 && (
+                          <span
+                            className={`text-xs font-mono tabular-nums ${
+                              active ? 'text-white/90' : 'text-amber-700 font-semibold'
+                            }`}
+                          >
+                            {alertCount}
+                          </span>
+                        )}
+                        {item.id === 'attendance-approval' && pendingAttApprovalCount > 0 && (
+                          <span
+                            className={`text-xs font-mono tabular-nums ${
+                              active ? 'text-white/90' : 'text-[#D32F2F] font-semibold'
+                            }`}
+                          >
+                            {pendingAttApprovalCount}
+                          </span>
+                        )}
+                        {item.id === 'leave-management' && pendingLeaveCount > 0 && (
+                          <span
+                            className={`text-xs font-mono tabular-nums ${
+                              active ? 'text-white/90' : 'text-amber-700 font-semibold'
+                            }`}
+                          >
+                            {pendingLeaveCount}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+              </div>
+            </div>
+          ))}
+        </nav>
+
+        <div className="p-4 border-t border-slate-200 bg-slate-50/70 shrink-0">
+          <div className="text-sm font-semibold text-slate-900 truncate">{user.full_name}</div>
+          <div className="text-xs text-slate-500 truncate mt-0.5">
+            {roleTitle} · {user.email}
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 pt-2.5 border-t border-slate-200 text-xs">
+            {user.role === 'admin' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setOwnerModalOpen(true)}
+                  className="inline-flex items-center gap-1 text-[#0B4EA2] hover:text-[#083B7D] font-medium whitespace-nowrap"
+                >
+                  <UserCog className="w-3.5 h-3.5" />
+                  Owner &amp; Gmail
+                </button>
+                <span className="text-slate-300" aria-hidden="true">
+                  ·
+                </span>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => setPasswordModalOpen(true)}
+              className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 font-medium whitespace-nowrap"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              Password
+            </button>
+            <span className="text-slate-300" aria-hidden="true">
+              ·
+            </span>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1 text-red-700 hover:text-red-800 font-medium whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Clean top bar */}
+        <header className="h-14 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-30 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden p-1.5 -ml-1 text-slate-600 hover:text-slate-900 rounded"
+              aria-label="Open menu"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="lg:hidden min-w-0">
+              <CompanyBrandLockup variant="header-mobile" showTagline={false} />
+            </div>
+            <div className="hidden lg:flex items-center gap-2 text-sm text-slate-500 truncate">
+              <span className="font-semibold text-[#0B4EA2]">{COMPANY_BRAND.companyName}</span>
+              <span className="text-slate-300" aria-hidden="true">
+                ·
+              </span>
+              <span>{currentNav.group}</span>
+              <span aria-hidden="true">/</span>
+              <span className="font-semibold text-slate-900 truncate">{currentNav.label}</span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            {/* Clean Auto-Save Status Indicator (Saving, Saved, Offline, Sync Pending, Save Failed) */}
+            <div className="flex items-center gap-2 text-xs">
+              {!cloudStatus.isOnline || cloudStatus.saveState === 'offline' ? (
+                <span
+                  title="You are offline. Eligible changes are safely queued for automatic sync when connection returns."
+                  className="inline-flex items-center gap-1.5 text-amber-700 font-medium whitespace-nowrap"
+                >
+                  <WifiOff className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">
+                    {cloudStatus.pendingOfflineCount > 0
+                      ? `Offline · ${cloudStatus.pendingOfflineCount} Pending`
+                      : 'Offline'}
+                  </span>
+                </span>
+              ) : cloudStatus.saveState === 'saving' || cloudStatus.hydrating || cloudStatus.syncing ? (
+                <span className="inline-flex items-center gap-1.5 text-[#0B4EA2] font-medium whitespace-nowrap">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span className="hidden sm:inline">{cloudStatus.saveLabel || 'Saving...'}</span>
+                </span>
+              ) : cloudStatus.saveState === 'pending' || cloudStatus.pendingOfflineCount > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => void flushOfflineQueue(getAuthToken)}
+                  title="Click to sync queued changes immediately"
+                  className="inline-flex items-center gap-1.5 text-amber-700 hover:text-amber-800 font-medium whitespace-nowrap"
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">
+                    Sync Pending{cloudStatus.pendingOfflineCount > 0 ? ` (${cloudStatus.pendingOfflineCount})` : ''}
+                  </span>
+                </button>
+              ) : cloudStatus.saveState === 'failed' ? (
+                <button
+                  type="button"
+                  onClick={() => void retryLastFailedSave()}
+                  title={cloudStatus.lastError || 'Retry failed database save'}
+                  className="inline-flex items-center gap-1.5 text-red-700 hover:text-red-800 font-medium whitespace-nowrap"
+                >
+                  <AlertCircle className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Save Failed · Retry</span>
+                </button>
+              ) : cloudStatus.saveState === 'saved' ? (
+                <span
+                  title={
+                    cloudStatus.lastSavedAt
+                      ? `Last database commit confirmed at ${cloudStatus.lastSavedAt}`
+                      : 'Database save confirmed'
+                  }
+                  className="inline-flex items-center gap-1.5 text-emerald-700 font-medium whitespace-nowrap"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">
+                    {cloudStatus.lastSavedAt ? `Saved Successfully · ${cloudStatus.lastSavedAt}` : cloudStatus.saveLabel || 'Saved Successfully'}
+                  </span>
+                </span>
+              ) : null}
+            </div>
+
+            <PWAInstallButton variant="header" />
+            <button
+              type="button"
+              onClick={() => navigateTo('notifications')}
+              className="text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap shrink-0"
+            >
+              Alerts ({alertCount})
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 hover:border-[#D32F2F]/40 hover:text-[#D32F2F] rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              Logout
+            </button>
+          </div>
+        </header>
+
+        <main key={`${user.id}-${dataRefreshVersion}`} className="flex-1 p-4 sm:p-6 lg:p-8 pb-20 lg:pb-8 max-w-[1440px] w-full mx-auto">
+          {cloudStatus.lastRecoveryBanner && (
+            <div className="mb-4 px-4 py-3 bg-emerald-50 border border-emerald-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-900">
+              <div className="flex items-center gap-2 font-medium">
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>{cloudStatus.lastRecoveryBanner}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => clearRecoveryBanner()}
+                className="text-emerald-700 hover:text-emerald-900 font-semibold"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {currentNav.id !== 'dashboard' &&
+            !dismissedPortalWorkCard &&
+            portalRecentWork &&
+            (portalRecentWork.recent_work.length > 0 ||
+              (portalRecentWork.last_module &&
+                portalRecentWork.last_module !== currentNav.id &&
+                allowedNav.some((n) => n.id === portalRecentWork.last_module))) &&
+            (currentNav.id === 'staff-portal' ||
+              currentNav.id === 'supervisor-dashboard' ||
+              (userIsHr && currentNav.id === 'hr-documents')) && (
+              <div className="mb-6 bg-white border border-slate-200 rounded-lg overflow-hidden shadow-xs">
+                <div className="px-4 py-3 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <History className="w-4 h-4 text-[#0B4EA2]" />
+                    <span className="text-xs font-semibold text-slate-900">Your Last Saved Work</span>
+                    <span className="text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                      Auto-Saved · {portalRecentWork.storage_status?.total_verified_backups ?? 0} Verified Backups
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {portalRecentWork.last_module &&
+                      portalRecentWork.last_module !== currentNav.id &&
+                      allowedNav.some((n) => n.id === portalRecentWork.last_module) && (
+                        <button
+                          type="button"
+                          onClick={() => navigateTo(portalRecentWork.last_module!)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-[#0B4EA2] hover:bg-[#093E82] rounded"
+                        >
+                          Resume:{' '}
+                          {allowedNav.find((n) => n.id === portalRecentWork.last_module)?.label ||
+                            portalRecentWork.last_module}
+                          <ArrowRight className="w-3 h-3" />
+                        </button>
+                      )}
+                    <button
+                      type="button"
+                      onClick={() => setDismissedPortalWorkCard(true)}
+                      className="text-xs text-slate-500 hover:text-slate-800 px-1.5 py-0.5"
+                      aria-label="Hide recent work"
+                    >
+                      Hide
+                    </button>
+                  </div>
+                </div>
+                {portalRecentWork.recent_work.length > 0 && (
+                  <div className="divide-y divide-slate-100">
+                    {portalRecentWork.recent_work.slice(0, 4).map((item) => {
+                      const canOpen = allowedNav.some((n) => n.id === item.module_id);
+                      return (
+                        <div
+                          key={item.id}
+                          className="px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0 flex items-center gap-2">
+                            <span className="font-semibold text-[#0B4EA2] bg-[#0B4EA2]/8 px-2 py-0.5 rounded text-[11px] shrink-0">
+                              {item.module_label}
+                            </span>
+                            <span className="text-slate-700 truncate">
+                              {item.details || `${item.action} · ${item.entity}`}
+                            </span>
+                          </div>
+                          {canOpen && item.module_id !== currentNav.id && (
+                            <button
+                              type="button"
+                              onClick={() => navigateTo(item.module_id)}
+                              className="inline-flex items-center gap-1 text-[#0B4EA2] hover:text-[#093E82] font-medium shrink-0"
+                            >
+                              Open <ArrowRight className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          {renderActiveView()}
+        </main>
+
+        <footer className="border-t border-slate-200 bg-white px-4 sm:px-6 py-3 pb-20 lg:pb-3 shrink-0">
+          <div className="max-w-[1440px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
+            <div className="flex items-center gap-2">
+              <CompanyLogoMark size={20} />
+              <span className="font-semibold text-slate-800">{COMPANY_BRAND.companyName}</span>
+              <span className="text-slate-300" aria-hidden="true">
+                ·
+              </span>
+              <span>{COMPANY_BRAND.appTitle}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="font-medium text-[#D32F2F]">{COMPANY_BRAND.tagline}</span>
+              <span className="text-slate-300 hidden sm:inline" aria-hidden="true">
+                ·
+              </span>
+              <span className="hidden sm:inline">IOCL Contracting &amp; Compliance Operations</span>
+            </div>
+          </div>
+        </footer>
+      </div>
+
+      {/* Android / Mobile App Bottom Navigation Bar */}
+      <nav
+        aria-label="Mobile quick navigation"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 shadow-[0_-2px_10px_rgba(15,23,42,0.06)] safe-area-bottom"
+      >
+        <div className="grid grid-cols-5 h-14">
+          {allowedNav.slice(0, 4).map((item) => {
+            const active = currentNav.id === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => navigateTo(item.id)}
+                className={`flex flex-col items-center justify-center gap-0.5 px-1 text-[10px] font-medium transition-colors ${
+                  active ? 'text-[#0B4EA2] font-semibold' : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                <span className={active ? 'text-[#0B4EA2]' : 'text-slate-400'}>{item.icon}</span>
+                <span className="truncate max-w-full leading-tight">
+                  {item.label.split(' ')[0]}
+                </span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            className="flex flex-col items-center justify-center gap-0.5 px-1 text-[10px] font-medium text-slate-500 hover:text-slate-800"
+          >
+            <Menu className="w-4 h-4 text-slate-400" />
+            <span className="leading-tight">More</span>
+          </button>
+        </div>
+      </nav>
+
+      <OfflineIndicator />
+
+      <ChangePasswordModal open={passwordModalOpen} onClose={() => setPasswordModalOpen(false)} />
+      {user.role === 'admin' && (
+        <OwnerProfileModal
+          open={ownerModalOpen}
+          user={user}
+          onClose={() => setOwnerModalOpen(false)}
+          onUserUpdated={(updated) => setUser(updated)}
+        />
+      )}
+    </div>
+  );
+}

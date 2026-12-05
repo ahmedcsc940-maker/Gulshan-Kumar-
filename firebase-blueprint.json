@@ -1,0 +1,380 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated Firebase user profile mapped to SiteLedger CMD role.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 150
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "manager", "staff"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "AdminRegistry": {
+      "title": "AdminRegistry",
+      "description": "Explicit Admin UID allowlist document for Firestore RBAC.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "grantedBy", "createdAt"]
+    },
+    "CmdRecord": {
+      "title": "CmdRecord",
+      "description": "Permanent cloud record mirroring an individual Contract Management Dashboard database row with native map fields and soft-delete protection.",
+      "type": "object",
+      "properties": {
+        "tableName": {
+          "type": "string",
+          "enum": [
+            "users",
+            "locations",
+            "location_managers",
+            "contracts",
+            "painting_works",
+            "scaffolding_records",
+            "workers",
+            "worker_bank_accounts",
+            "worker_bank_account_audit",
+            "staff_registrations",
+            "attendance",
+            "attendance_audit",
+            "labour_payments",
+            "worker_deductions",
+            "statutory_configs",
+            "payroll_runs",
+            "payroll_items",
+            "payroll_adjustments",
+            "iocl_form_submissions",
+            "worker_correction_requests",
+            "worker_leave_requests",
+            "materials",
+            "expenses",
+            "bank_uploads",
+            "bank_transactions",
+            "ra_bills",
+            "customer_receipts",
+            "hr_documents",
+            "hr_bulk_batches",
+            "worker_documents",
+            "measurement_files",
+            "ration_files",
+            "email_settings",
+            "email_logs",
+            "email_signatures",
+            "email_contacts",
+            "admin_folders",
+            "admin_folder_files",
+            "supervisor_profiles",
+            "material_items",
+            "material_stock_transactions",
+            "files",
+            "activity_logs",
+            "user_work_state"
+          ]
+        },
+        "recordId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fields": {
+          "type": "object",
+          "description": "Native Firestore map of row column values."
+        },
+        "isDeleted": {
+          "type": "boolean"
+        },
+        "deletedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "deletedReason": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "syncedByEmail": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["tableName", "recordId", "ownerId", "fields", "isDeleted", "syncedByEmail", "createdAt", "updatedAt"]
+    },
+    "CmdFileChunk": {
+      "title": "CmdFileChunk",
+      "description": "Chunked base64 cloud persistence for uploaded PDFs, KYC proofs, and measurement documents.",
+      "type": "object",
+      "properties": {
+        "fileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "storageName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "originalName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "chunkIndex": {
+          "type": "integer"
+        },
+        "totalChunks": {
+          "type": "integer"
+        },
+        "chunkData": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 700000
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["fileId", "storageName", "originalName", "mimeType", "chunkIndex", "totalChunks", "chunkData", "ownerId", "createdAt", "updatedAt"]
+    },
+    "DailyBackup": {
+      "title": "DailyBackup",
+      "description": "Automatic daily verified cloud backup metadata retained for at least 30 days.",
+      "type": "object",
+      "properties": {
+        "backupDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdByEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "totalRecords": {
+          "type": "integer"
+        },
+        "totalShards": {
+          "type": "integer"
+        },
+        "tableCounts": {
+          "type": "object",
+          "description": "Map of table names to row counts."
+        },
+        "financialTotals": {
+          "type": "object",
+          "description": "Map of verified INR financial totals."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Active", "Archived"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["backupDate", "label", "ownerId", "createdByEmail", "totalRecords", "totalShards", "tableCounts", "financialTotals", "status", "createdAt", "updatedAt"]
+    },
+    "DailyBackupShard": {
+      "title": "DailyBackupShard",
+      "description": "Sharded batch of native record maps belonging to a DailyBackup parent document.",
+      "type": "object",
+      "properties": {
+        "backupDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "shardIndex": {
+          "type": "integer"
+        },
+        "totalShards": {
+          "type": "integer"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "records": {
+          "type": "array",
+          "description": "Bounded list (max 80) of table record objects."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["backupDate", "shardIndex", "totalShards", "ownerId", "records", "createdAt", "updatedAt"]
+    },
+    "SyncMeta": {
+      "title": "SyncMeta",
+      "description": "Global synchronization heartbeat and last-backup metadata.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "lastSyncedByEmail": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "totalRecords": {
+          "type": "integer"
+        },
+        "lastDailyBackupDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "liveRevision": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "lastSyncedByEmail", "totalRecords", "lastDailyBackupDate", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private Firebase Auth user profile and role binding."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRegistry" },
+      "description": "Admin UID registry for elevated Firestore rules authorization."
+    },
+    "/cmd_records/{recordKey}": {
+      "schema": { "$ref": "#/entities/CmdRecord" },
+      "description": "Permanent per-row cloud mirror of all 33 Contract Management Dashboard business tables."
+    },
+    "/cmd_file_chunks/{chunkKey}": {
+      "schema": { "$ref": "#/entities/CmdFileChunk" },
+      "description": "Chunked cloud backup of uploaded PDFs and KYC documents."
+    },
+    "/daily_backups/{backupId}": {
+      "schema": { "$ref": "#/entities/DailyBackup" },
+      "description": "Automatic daily verified cloud backups retained for at least 30 days (owner-scoped or Admin; hard delete disabled)."
+    },
+    "/daily_backups/{backupId}/shards/{shardId}": {
+      "schema": { "$ref": "#/entities/DailyBackupShard" },
+      "description": "Record shard batches stored under each daily backup parent document (hard delete disabled)."
+    },
+    "/cmd_meta/{docId}": {
+      "schema": { "$ref": "#/entities/SyncMeta" },
+      "description": "Cloud sync metadata and daily backup tracking."
+    }
+  }
+}

@@ -1,0 +1,484 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import multer from 'multer';
+import { checkpointDatabase, db, UPLOADS_BACKUP_DIR, UPLOADS_DIR } from './db.ts';
+import { canAccessLocation, isSupervisorUser, logActivity, type AuthUser } from './auth.ts';
+
+const MIME_BY_EXT: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.csv': 'text/csv',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.txt': 'text/plain',
+  '.rtf': 'application/rtf',
+  '.zip': 'application/zip',
+};
+
+export const ALLOWED_EXTENSIONS: Record<string, string[]> = {
+  receipt: ['.pdf', '.jpg', '.jpeg', '.png', '.webp'],
+  expense_pdf: ['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.csv', '.xls', '.xlsx'],
+  bank_statement: ['.pdf', '.xls', '.xlsx', '.csv'],
+  hr_document: ['.pdf', '.jpg', '.jpeg', '.png', '.xls', '.xlsx'],
+  worker_document: ['.pdf', '.jpg', '.jpeg', '.png', '.webp'],
+  measurement: ['.xls', '.xlsx'],
+  ra_bill: ['.pdf', '.jpg', '.jpeg', '.png', '.xls', '.xlsx'],
+  registration_doc: ['.pdf', '.jpg', '.jpeg', '.png', '.webp'],
+  iocl_template: ['.pdf', '.xls', '.xlsx', '.doc', '.docx', '.csv'],
+  ration_file: ['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.xls', '.xlsx', '.csv'],
+  email_attachment: [
+    '.pdf',
+    '.jpg',
+    '.jpeg',
+    '.png',
+    '.webp',
+    '.xls',
+    '.xlsx',
+    '.csv',
+    '.doc',
+    '.docx',
+    '.ppt',
+    '.pptx',
+    '.txt',
+    '.zip',
+  ],
+  edited_pdf: ['.pdf'],
+  admin_folder_doc: [
+    '.pdf',
+    '.jpg',
+    '.jpeg',
+    '.png',
+    '.webp',
+    '.xls',
+    '.xlsx',
+    '.csv',
+    '.doc',
+    '.docx',
+    '.txt',
+    '.ppt',
+    '.pptx',
+    '.rtf',
+  ],
+  material_doc: ['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.xls', '.xlsx', '.csv'],
+};
+
+export const memoryUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 25 * 1024 * 1024, // 25 MB per file
+    files: 25,
+  },
+});
+
+export interface SavedFileRecord {
+  id: string;
+  storage_name: string;
+  original_name: string;
+  mime_type: string;
+  size_bytes: number;
+  module: string;
+  location_id: number | null;
+  contract_id: number | null;
+  location_label: string;
+  work_order_number: string;
+  worker_id: number | null;
+  uploaded_by: number;
+  uploaded_at: string;
+  is_deleted: number;
+  deleted_by: number | null;
+  deleted_at: string | null;
+  delete_reason: string;
+}
+
+export function sanitizeOriginalFilename(name: string): string {
+  return path
+    .basename(name || 'upload.bin')
+    .replace(/[^a-zA-Z0-9._ -]/g, '_')
+    .slice(0, 180);
+}
+
+export function savePrivateFile(params: {
+  file: Express.Multer.File;
+  module: keyof typeof ALLOWED_EXTENSIONS;
+  uploadedBy: number;
+  locationId?: number | null;
+  contractId?: number | null;
+  locationLabel?: string;
+  workOrderNumber?: string;
+  workerId?: number | null;
+}): SavedFileRecord {
+  const {
+    file,
+    module,
+    uploadedBy,
+    locationId = null,
+    contractId = null,
+    locationLabel = '',
+    workOrderNumber = '',
+    workerId = null,
+  } = params;
+  const safeOriginal = sanitizeOriginalFilename(file.originalname);
+  const ext = path.extname(safeOriginal).toLowerCase();
+  const allowed = ALLOWED_EXTENSIONS[module];
+
+  if (!allowed || !allowed.includes(ext)) {
+    throw new Error(`File type "${ext || 'unknown'}" not permitted. Allowed: ${allowed.join(', ')}`);
+  }
+
+  if (!file.buffer || file.buffer.length === 0) {
+    throw new Error('Uploaded file is empty (0 bytes) and cannot be saved.');
+  }
+
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  fs.mkdirSync(UPLOADS_BACKUP_DIR, { recursive: true });
+
+  const fileId = crypto.randomUUID();
+  const storageName = `${fileId}${ext}`;
+  const targetPath = path.resolve(UPLOADS_DIR, storageName);
+
+  // Strict path confinement check
+  if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
+    throw new Error('Invalid file storage path');
+  }
+
+  fs.writeFileSync(targetPath, file.buffer, { mode: 0o600 });
+
+  // Immediately mirror an immutable backup copy into uploads_backup so no uploaded file is ever lost
+  try {
+    const mirrorPath = path.resolve(UPLOADS_BACKUP_DIR, storageName);
+    if (mirrorPath.startsWith(UPLOADS_BACKUP_DIR + path.sep)) {
+      fs.writeFileSync(mirrorPath, file.buffer, { mode: 0o600 });
+    }
+  } catch {
+    // Non-fatal if mirror write has transient issue; hourly sweep will mirror it
+  }
+
+  const resolvedMime =
+    file.mimetype && file.mimetype !== 'application/octet-stream'
+      ? file.mimetype
+      : MIME_BY_EXT[ext] || 'application/octet-stream';
+
+  db.prepare(
+    `INSERT INTO files (id, storage_name, original_name, mime_type, size_bytes, module, location_id, contract_id, location_label, work_order_number, worker_id, uploaded_by, is_deleted)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
+  ).run(
+    fileId,
+    storageName,
+    safeOriginal,
+    resolvedMime,
+    file.buffer.length,
+    module,
+    locationId,
+    contractId,
+    String(locationLabel || '').trim().slice(0, 160),
+    String(workOrderNumber || '').trim().slice(0, 160),
+    workerId,
+    uploadedBy
+  );
+
+  checkpointDatabase();
+  return db.prepare(`SELECT * FROM files WHERE id = ?`).get(fileId) as SavedFileRecord;
+}
+
+export function resolveAuthorizedFile(
+  fileId: string,
+  user: AuthUser,
+  allowDeletedForAdmin = false
+): { record: SavedFileRecord; diskPath: string } | { error: string; status: number } {
+  const record = db.prepare(`SELECT * FROM files WHERE id = ?`).get(fileId) as SavedFileRecord | undefined;
+  if (!record) {
+    return { error: 'File not found', status: 404 };
+  }
+
+  if (record.is_deleted && !(user.role === 'admin' && allowDeletedForAdmin)) {
+    return { error: 'This file has been archived/removed. Contact Administrator for recovery.', status: 410 };
+  }
+
+  // Enforce strict RBAC on private file downloads
+  if (user.role === 'admin') {
+    // Admin has full access
+  } else if (record.module === 'admin_folder_doc') {
+    return { error: 'Access denied: Admin Document & Folder Manager files are restricted to Administrators.', status: 403 };
+  } else if (user.role === 'manager') {
+    if (record.module === 'iocl_template' && !record.location_id) {
+      // Shared approved IOCL templates are accessible to Staff
+    } else if (record.module === 'email_attachment') {
+      if (record.uploaded_by !== user.id) {
+        const userEmail = (user.email || '').trim().toLowerCase();
+        const linkedEmails = db
+          .prepare(
+            `SELECT sender_id, recipient_emails, cc_emails, recipient_user_ids_json, cc_user_ids_json
+             FROM email_logs
+             WHERE is_deleted = 0 AND attachments_json LIKE ?`
+          )
+          .all(`%${record.id}%`) as Array<{
+          sender_id: number;
+          recipient_emails: string;
+          cc_emails: string;
+          recipient_user_ids_json: string;
+          cc_user_ids_json: string;
+        }>;
+        const canViewAttachment = linkedEmails.some((row) => {
+          if (row.sender_id === user.id) return true;
+          const toList = (row.recipient_emails || '').toLowerCase().split(/[,;]+/).map((s) => s.trim());
+          const ccList = (row.cc_emails || '').toLowerCase().split(/[,;]+/).map((s) => s.trim());
+          if (userEmail && (toList.includes(userEmail) || ccList.includes(userEmail))) return true;
+          try {
+            const toIds = JSON.parse(row.recipient_user_ids_json || '[]');
+            const ccIds = JSON.parse(row.cc_user_ids_json || '[]');
+            if (Array.isArray(toIds) && toIds.includes(user.id)) return true;
+            if (Array.isArray(ccIds) && ccIds.includes(user.id)) return true;
+          } catch {
+            // ignore
+          }
+          return false;
+        });
+        if (!canViewAttachment) {
+          return { error: 'You do not have access to this email attachment', status: 403 };
+        }
+      }
+    } else if (record.worker_id) {
+      if (isSupervisorUser(user) && record.module === 'worker_document') {
+        return { error: 'Access denied: Supervisors cannot download private worker KYC or bank passbook documents.', status: 403 };
+      }
+      const worker = db
+        .prepare(`SELECT location_id FROM workers WHERE id = ?`)
+        .get(record.worker_id) as { location_id: number } | undefined;
+      if (!worker || !canAccessLocation(user, worker.location_id)) {
+        return { error: 'You do not have access to this worker document', status: 403 };
+      }
+    } else if (record.location_id) {
+      if (!canAccessLocation(user, record.location_id)) {
+        return { error: 'You do not have access to files for this location', status: 403 };
+      }
+    } else if (record.uploaded_by !== user.id) {
+      return { error: 'Access denied to this file', status: 403 };
+    }
+  } else if (user.role === 'staff') {
+    if (record.module !== 'worker_document' || !user.worker_id || record.worker_id !== user.worker_id) {
+      return { error: 'Worker accounts can only access their own personal documents', status: 403 };
+    }
+  }
+
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  const diskPath = path.resolve(UPLOADS_DIR, record.storage_name);
+  if (!diskPath.startsWith(UPLOADS_DIR + path.sep)) {
+    return { error: 'Invalid file storage path', status: 400 };
+  }
+  if (!fs.existsSync(diskPath)) {
+    // Auto-heal from immutable uploads_backup vault if main copy is ever missing
+    const backupPath = path.resolve(UPLOADS_BACKUP_DIR, path.basename(record.storage_name));
+    if (backupPath.startsWith(UPLOADS_BACKUP_DIR + path.sep) && fs.existsSync(backupPath)) {
+      try {
+        fs.copyFileSync(backupPath, diskPath);
+      } catch {
+        // fall through to 404
+      }
+    }
+  }
+  if (!fs.existsSync(diskPath)) {
+    return { error: 'File content missing from private storage', status: 404 };
+  }
+
+  return { record, diskPath };
+}
+
+export function softDeletePrivateFile(params: {
+  fileId: string;
+  user: AuthUser;
+  reason: string;
+}): { ok: true } | { error: string; status: number } {
+  const { fileId, user, reason } = params;
+
+  // Strict Data Protection Policy: No file can be deleted without explicit Admin permission
+  if (user.role !== 'admin') {
+    return {
+      error: 'Permission denied: Only Admin can delete files. No file or record can be deleted without Admin permission.',
+      status: 403,
+    };
+  }
+
+  const cleanReason = String(reason || '').trim();
+  if (cleanReason.length < 3) {
+    return { error: 'A brief deletion reason (at least 3 characters) is required for audit compliance', status: 400 };
+  }
+
+  const authCheck = resolveAuthorizedFile(fileId, user, false);
+  if ('error' in authCheck) {
+    return authCheck;
+  }
+
+  const { record } = authCheck;
+
+  db.transaction(() => {
+    db.prepare(
+      `UPDATE files SET is_deleted = 1, deleted_by = ?, deleted_at = datetime('now'), delete_reason = ? WHERE id = ?`
+    ).run(user.id, cleanReason, fileId);
+
+    // Sync soft-delete flags on pure document attachments ONLY — NEVER hide imported bank_uploads/transactions or expenses!
+    db.prepare(`UPDATE hr_documents SET is_deleted = 1 WHERE file_id = ?`).run(fileId);
+    db.prepare(`UPDATE worker_documents SET is_deleted = 1 WHERE file_id = ?`).run(fileId);
+    db.prepare(`UPDATE measurement_files SET is_deleted = 1 WHERE file_id = ?`).run(fileId);
+    db.prepare(`UPDATE ration_files SET is_deleted = 1 WHERE file_id = ?`).run(fileId);
+    try {
+      db.prepare(`UPDATE admin_folder_files SET is_deleted = 1, deleted_by = ?, deleted_at = datetime('now'), delete_reason = ? WHERE file_id = ?`).run(user.id, cleanReason, fileId);
+    } catch {
+      // ignore if table not yet initialized
+    }
+  })();
+
+  checkpointDatabase();
+  logActivity(
+    user,
+    'FILE_SOFT_DELETED',
+    'Files',
+    fileId,
+    `Soft-deleted ${record.original_name} (${record.module}). Reason: ${cleanReason}`
+  );
+  return { ok: true };
+}
+
+export function recoverPrivateFile(fileId: string, adminUser: AuthUser): { ok: true } | { error: string; status: number } {
+  const record = db.prepare(`SELECT * FROM files WHERE id = ?`).get(fileId) as SavedFileRecord | undefined;
+  if (!record) {
+    return { error: 'File record not found', status: 404 };
+  }
+
+  db.transaction(() => {
+    db.prepare(`UPDATE files SET is_deleted = 0, deleted_by = NULL, deleted_at = NULL, delete_reason = '' WHERE id = ?`).run(
+      fileId
+    );
+    db.prepare(`UPDATE hr_documents SET is_deleted = 0 WHERE file_id = ?`).run(fileId);
+    db.prepare(`UPDATE worker_documents SET is_deleted = 0 WHERE file_id = ?`).run(fileId);
+    db.prepare(`UPDATE measurement_files SET is_deleted = 0 WHERE file_id = ?`).run(fileId);
+    db.prepare(`UPDATE ration_files SET is_deleted = 0 WHERE file_id = ?`).run(fileId);
+    try {
+      db.prepare(`UPDATE admin_folder_files SET is_deleted = 0, deleted_by = NULL, deleted_at = NULL, delete_reason = '' WHERE file_id = ?`).run(fileId);
+    } catch {
+      // ignore
+    }
+  })();
+
+  logActivity(adminUser, 'FILE_RECOVERED', 'Files', fileId, `Admin recovered archived file ${record.original_name}`);
+  return { ok: true };
+}
+
+export function isPdfBuffer(buf: Buffer | undefined): boolean {
+  if (!buf || buf.length < 5) return false;
+  return buf.subarray(0, 5).toString('ascii') === '%PDF-';
+}
+
+/**
+ * Safely saves an edited PDF revision for an existing file record:
+ * - Never overwrites or deletes the original PDF bytes on disk.
+ * - Preserves a recoverable archived snapshot of the previous version in `files`.
+ * - Atomically points the active file record to the newly written edited PDF.
+ */
+export function saveEditedPdfRevision(params: {
+  fileId: string;
+  file: Express.Multer.File;
+  user: AuthUser;
+  note?: string;
+}): { record: SavedFileRecord; archivedPreviousId: string } | { error: string; status: number } {
+  const { fileId, file, user, note = '' } = params;
+  if (!isPdfBuffer(file.buffer)) {
+    return { error: 'Uploaded file is not a valid PDF document', status: 400 };
+  }
+
+  const authCheck = resolveAuthorizedFile(fileId, user, false);
+  if ('error' in authCheck) {
+    return authCheck;
+  }
+
+  const { record } = authCheck;
+  const isPdf =
+    record.mime_type === 'application/pdf' || record.original_name.toLowerCase().endsWith('.pdf');
+  if (!isPdf) {
+    return { error: 'Only PDF documents can be revised in the PDF Editor', status: 400 };
+  }
+
+  if (user.role === 'staff' && record.uploaded_by !== user.id) {
+    return { error: 'You can only save revisions for PDF documents you uploaded yourself', status: 403 };
+  }
+
+  const newStorageId = crypto.randomUUID();
+  const newStorageName = `${newStorageId}.pdf`;
+  const targetPath = path.resolve(UPLOADS_DIR, newStorageName);
+  if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
+    return { error: 'Invalid file storage path', status: 400 };
+  }
+
+  fs.writeFileSync(targetPath, file.buffer, { mode: 0o600 });
+  try {
+    const mirrorPath = path.resolve(UPLOADS_BACKUP_DIR, newStorageName);
+    if (mirrorPath.startsWith(UPLOADS_BACKUP_DIR + path.sep)) {
+      fs.writeFileSync(mirrorPath, file.buffer, { mode: 0o600 });
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  const archivedPreviousId = crypto.randomUUID();
+  const safeNewName = sanitizeOriginalFilename(
+    file.originalname && file.originalname.toLowerCase().endsWith('.pdf')
+      ? file.originalname
+      : record.original_name
+  );
+  const cleanNote = String(note || '').trim().slice(0, 200);
+  const archiveReason = cleanNote
+    ? `Previous PDF version preserved before edit: ${cleanNote}`
+    : `Previous PDF version preserved before edit by ${user.full_name}`;
+
+  const updatedRecord = db.transaction(() => {
+    // Preserve previous original file safely in Archived Files vault
+    db.prepare(
+      `INSERT INTO files
+       (id, storage_name, original_name, mime_type, size_bytes, module, location_id, worker_id, uploaded_by, uploaded_at, is_deleted, deleted_by, deleted_at, delete_reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, datetime('now'), ?)`
+    ).run(
+      archivedPreviousId,
+      record.storage_name,
+      `[Original Before Edit] ${record.original_name}`,
+      record.mime_type || 'application/pdf',
+      record.size_bytes,
+      record.module,
+      record.location_id,
+      record.worker_id,
+      record.uploaded_by,
+      record.uploaded_at,
+      user.id,
+      archiveReason
+    );
+
+    // Point active file ID to the newly written edited PDF file
+    db.prepare(
+      `UPDATE files
+       SET storage_name = ?,
+           original_name = ?,
+           mime_type = 'application/pdf',
+           size_bytes = ?
+       WHERE id = ?`
+    ).run(newStorageName, safeNewName, file.size, fileId);
+
+    return db.prepare(`SELECT * FROM files WHERE id = ?`).get(fileId) as SavedFileRecord;
+  })();
+
+  logActivity(
+    user,
+    'PDF_EDITED_REVISION',
+    'PDF Editor',
+    fileId,
+    `Saved edited PDF revision for ${safeNewName} (original version preserved as archive #${archivedPreviousId.slice(0, 8)})${cleanNote ? ` — ${cleanNote}` : ''}`
+  );
+
+  return { record: updatedRecord, archivedPreviousId };
+}
+

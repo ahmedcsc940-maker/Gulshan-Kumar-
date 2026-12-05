@@ -1,0 +1,389 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 1: Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== GLOBAL PRIMITIVES ====================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerifiedEmail() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidBackupDate(d) {
+      return d is string && d.size() == 10 && d.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Token-only bootstrap admin check (ZERO get()/exists() — safe inside allow list)
+    function isBootstrapAdmin() {
+      return isVerifiedEmail() && (
+        request.auth.token.email == 'siddiquealiahmed123@gmail.com' ||
+        request.auth.token.email == 'ahmedcsc940@gmail.com'
+      );
+    }
+
+    // Full Admin check (for single-doc get/create/update/delete; never used inside allow list)
+    function isAdmin() {
+      return isBootstrapAdmin() || (
+        isVerifiedEmail() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isAllowedTable(t) {
+      return t is string && t in [
+        'users',
+        'locations',
+        'location_managers',
+        'contracts',
+        'painting_works',
+        'scaffolding_records',
+        'workers',
+        'worker_bank_accounts',
+        'worker_bank_account_audit',
+        'staff_registrations',
+        'attendance',
+        'attendance_audit',
+        'labour_payments',
+        'worker_deductions',
+        'statutory_configs',
+        'payroll_runs',
+        'payroll_items',
+        'payroll_adjustments',
+        'iocl_form_submissions',
+        'worker_correction_requests',
+        'worker_leave_requests',
+        'materials',
+        'expenses',
+        'bank_uploads',
+        'bank_transactions',
+        'ra_bills',
+        'customer_receipts',
+        'hr_documents',
+        'hr_bulk_batches',
+        'worker_documents',
+        'measurement_files',
+        'ration_files',
+        'email_settings',
+        'email_logs',
+        'email_signatures',
+        'email_contacts',
+        'admin_folders',
+        'admin_folder_files',
+        'supervisor_profiles',
+        'material_items',
+        'material_stock_transactions',
+        'files',
+        'activity_logs',
+        'user_work_state'
+      ];
+    }
+
+    // ==================== VALIDATION BLUEPRINTS (PILLAR 2) ====================
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() <= 150
+        && data.role is string && data.role in ['admin', 'manager', 'staff']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRegistry(data) {
+      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCmdRecord(data) {
+      return data.keys().hasAll(['tableName', 'recordId', 'ownerId', 'fields', 'isDeleted', 'syncedByEmail', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tableName', 'recordId', 'ownerId', 'fields', 'isDeleted', 'deletedAt', 'deletedReason', 'syncedByEmail', 'createdAt', 'updatedAt'])
+        && isAllowedTable(data.tableName)
+        && isValidId(data.recordId)
+        && isValidId(data.ownerId)
+        && data.fields is map
+        && data.isDeleted is bool
+        && (!('deletedAt' in data) || (data.deletedAt is string && data.deletedAt.size() <= 64))
+        && (!('deletedReason' in data) || (data.deletedReason is string && data.deletedReason.size() <= 500))
+        && data.syncedByEmail is string && data.syncedByEmail.size() >= 3 && data.syncedByEmail.size() <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCmdFileChunk(data) {
+      return data.keys().hasAll(['fileId', 'storageName', 'originalName', 'mimeType', 'chunkIndex', 'totalChunks', 'chunkData', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['fileId', 'storageName', 'originalName', 'mimeType', 'chunkIndex', 'totalChunks', 'chunkData', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.fileId)
+        && data.storageName is string && data.storageName.size() >= 1 && data.storageName.size() <= 255
+        && data.originalName is string && data.originalName.size() >= 1 && data.originalName.size() <= 255
+        && data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 128
+        && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex <= 500
+        && data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 500
+        && data.chunkData is string && data.chunkData.size() >= 1 && data.chunkData.size() <= 700000
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDailyBackup(data) {
+      return data.keys().hasAll(['backupDate', 'label', 'ownerId', 'createdByEmail', 'totalRecords', 'totalShards', 'tableCounts', 'financialTotals', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['backupDate', 'label', 'ownerId', 'createdByEmail', 'totalRecords', 'totalShards', 'tableCounts', 'financialTotals', 'status', 'createdAt', 'updatedAt'])
+        && isValidBackupDate(data.backupDate)
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 120
+        && isValidId(data.ownerId)
+        && data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 200
+        && data.totalRecords is int && data.totalRecords >= 0
+        && data.totalShards is int && data.totalShards >= 0 && data.totalShards <= 2000
+        && data.tableCounts is map
+        && data.financialTotals is map
+        && data.status is string && data.status in ['Active', 'Archived']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBackupShard(data) {
+      return data.keys().hasAll(['backupDate', 'shardIndex', 'totalShards', 'ownerId', 'records', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['backupDate', 'shardIndex', 'totalShards', 'ownerId', 'records', 'createdAt', 'updatedAt'])
+        && isValidBackupDate(data.backupDate)
+        && data.shardIndex is int && data.shardIndex >= 0 && data.shardIndex <= 2000
+        && data.totalShards is int && data.totalShards >= 1 && data.totalShards <= 2000
+        && isValidId(data.ownerId)
+        && data.records is list && data.records.size() <= 80
+        && (data.records.size() == 0 || data.records[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSyncMeta(data) {
+      return data.keys().hasAll(['ownerId', 'lastSyncedByEmail', 'totalRecords', 'lastDailyBackupDate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'lastSyncedByEmail', 'totalRecords', 'lastDailyBackupDate', 'liveRevision', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.lastSyncedByEmail is string && data.lastSyncedByEmail.size() >= 3 && data.lastSyncedByEmail.size() <= 200
+        && data.totalRecords is int && data.totalRecords >= 0
+        && data.lastDailyBackupDate is string && data.lastDailyBackupDate.size() <= 10
+        && (!('liveRevision' in data) || (data.liveRevision is string && data.liveRevision.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ==================== COLLECTION RULES ====================
+
+    // Connection probe document (read-only health check)
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow list, create, update, delete: if false;
+    }
+
+    // User Profiles (PII isolated to owner or Admin)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrapAdmin() || (isVerifiedEmail() && resource.data.uid == request.auth.uid);
+
+      allow create: if isVerifiedEmail()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(userId) && incoming().role == 'staff' && incoming().email == request.auth.token.email)
+        );
+
+      allow update: if isVerifiedEmail()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'updatedAt'])) ||
+          (isOwner(userId) && incoming().role == existing().role && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+        );
+
+      allow delete: if false;
+    }
+
+    // Admin Registry (strictly Admin-managed)
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrapAdmin();
+
+      allow create: if isVerifiedEmail()
+        && isValidId(userId)
+        && isValidAdminRegistry(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && isAdmin();
+
+      allow update: if false;
+      allow delete: if isValidId(userId) && isBootstrapAdmin();
+    }
+
+    // Permanent CMD Cloud Records (per-row non-destructive upsert; hard delete permanently disabled)
+    match /cmd_records/{recordKey} {
+      allow get: if isValidId(recordKey) && (isAdmin() || (isVerifiedEmail() && existing().ownerId == request.auth.uid));
+      allow list: if isBootstrapAdmin() || (isVerifiedEmail() && resource.data.ownerId == request.auth.uid);
+
+      allow create: if isVerifiedEmail()
+        && isValidId(recordKey)
+        && isValidCmdRecord(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedEmail()
+        && isValidId(recordKey)
+        && isValidCmdRecord(incoming())
+        && incoming().tableName == existing().tableName
+        && incoming().recordId == existing().recordId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['fields', 'isDeleted', 'deletedAt', 'deletedReason', 'syncedByEmail', 'updatedAt'])) ||
+          (existing().ownerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['fields', 'isDeleted', 'deletedAt', 'deletedReason', 'syncedByEmail', 'updatedAt']))
+        );
+
+      // Permanent anti-deletion lock: records use soft-delete (isDeleted: true) and are never hard-deleted
+      allow delete: if false;
+    }
+
+    // Uploaded File Chunks (binary persistence for PDFs & KYC docs; hard delete disabled)
+    match /cmd_file_chunks/{chunkKey} {
+      allow get: if isValidId(chunkKey) && (isAdmin() || (isVerifiedEmail() && existing().ownerId == request.auth.uid));
+      allow list: if isBootstrapAdmin() || (isVerifiedEmail() && resource.data.ownerId == request.auth.uid);
+
+      allow create: if isVerifiedEmail()
+        && isValidId(chunkKey)
+        && isValidCmdFileChunk(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedEmail()
+        && isValidId(chunkKey)
+        && isValidCmdFileChunk(incoming())
+        && incoming().fileId == existing().fileId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isAdmin() || existing().ownerId == request.auth.uid)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['chunkData', 'totalChunks', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // Automatic Daily Cloud Backups (30-day retention; owner-scoped or Admin; hard delete disabled)
+    match /daily_backups/{backupId} {
+      allow get: if isValidId(backupId) && (isAdmin() || (isVerifiedEmail() && existing().ownerId == request.auth.uid));
+      allow list: if isBootstrapAdmin() || (isVerifiedEmail() && resource.data.ownerId == request.auth.uid);
+
+      allow create: if isVerifiedEmail()
+        && isValidId(backupId)
+        && isValidDailyBackup(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedEmail()
+        && isValidId(backupId)
+        && isValidDailyBackup(incoming())
+        && incoming().backupDate == existing().backupDate
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'totalRecords', 'totalShards', 'tableCounts', 'financialTotals', 'status', 'updatedAt'])) ||
+          (existing().status != 'Archived' && existing().ownerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'totalRecords', 'totalShards', 'tableCounts', 'financialTotals', 'updatedAt']))
+        );
+
+      allow delete: if false;
+
+      // Master Gate Subcollection: Shards bound to parent DailyBackup
+      match /shards/{shardId} {
+        allow get: if isValidId(backupId) && isValidId(shardId)
+          && exists(/databases/$(database)/documents/daily_backups/$(backupId))
+          && (isAdmin() || (isVerifiedEmail() && get(/databases/$(database)/documents/daily_backups/$(backupId)).data.ownerId == request.auth.uid));
+        allow list: if isBootstrapAdmin() || (isVerifiedEmail() && resource.data.ownerId == request.auth.uid);
+
+        allow create: if isVerifiedEmail()
+          && isValidId(backupId)
+          && isValidId(shardId)
+          && isValidBackupShard(incoming())
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/daily_backups/$(backupId))
+          && (isAdmin() || getAfter(/databases/$(database)/documents/daily_backups/$(backupId)).data.ownerId == request.auth.uid);
+
+        allow update: if isVerifiedEmail()
+          && isValidId(backupId)
+          && isValidId(shardId)
+          && isValidBackupShard(incoming())
+          && incoming().backupDate == existing().backupDate
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/daily_backups/$(backupId))
+          && (isAdmin() || get(/databases/$(database)/documents/daily_backups/$(backupId)).data.ownerId == request.auth.uid)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['records', 'totalShards', 'updatedAt']);
+
+        allow delete: if false;
+      }
+    }
+
+    // Cloud Sync Heartbeat Metadata (hard delete disabled)
+    match /cmd_meta/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || (isVerifiedEmail() && existing().ownerId == request.auth.uid));
+      allow list: if isBootstrapAdmin() || (isVerifiedEmail() && resource.data.ownerId == request.auth.uid);
+
+      allow create: if isVerifiedEmail()
+        && isValidId(docId)
+        && isValidSyncMeta(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedEmail()
+        && isValidId(docId)
+        && isValidSyncMeta(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isAdmin() || existing().ownerId == request.auth.uid)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['lastSyncedByEmail', 'totalRecords', 'lastDailyBackupDate', 'liveRevision', 'updatedAt']);
+
+      allow delete: if false;
+    }
+  }
+}
