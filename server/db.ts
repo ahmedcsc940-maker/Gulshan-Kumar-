@@ -1835,7 +1835,7 @@ export function initDatabase(): void {
       location_id INTEGER,
       contract_id INTEGER,
       expense_date TEXT NOT NULL,
-      category TEXT NOT NULL CHECK (category IN ('Fuel', 'Transport', 'Food', 'Ration', 'Room Rent', 'Materials', 'Labour', 'Scaffolding', 'Painting', 'Other')),
+      category TEXT NOT NULL CHECK (length(trim(category)) > 0),
       vendor_name TEXT DEFAULT '',
       spent_by TEXT DEFAULT '',
       description TEXT NOT NULL,
@@ -2342,15 +2342,16 @@ export function initDatabase(): void {
 
   migrateTableCheckConstraint(
     'expenses',
-    'PdfOcr',
+    'length(trim(category)) > 0',
     `CREATE TABLE expenses (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       voucher_number TEXT DEFAULT '',
       location_id INTEGER,
       contract_id INTEGER,
       expense_date TEXT NOT NULL,
-      category TEXT NOT NULL CHECK (category IN ('Fuel', 'Transport', 'Food', 'Ration', 'Room Rent', 'Materials', 'Labour', 'Scaffolding', 'Painting', 'Other')),
+      category TEXT NOT NULL CHECK (length(trim(category)) > 0),
       vendor_name TEXT DEFAULT '',
+      spent_by TEXT DEFAULT '',
       description TEXT NOT NULL,
       amount REAL NOT NULL DEFAULT 0,
       payment_mode TEXT NOT NULL DEFAULT 'Cash',
@@ -2368,6 +2369,12 @@ export function initDatabase(): void {
       created_by INTEGER,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT,
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      deleted_by INTEGER,
+      deleted_at TEXT,
+      delete_reason TEXT DEFAULT '',
+      updated_by INTEGER,
+      row_version INTEGER NOT NULL DEFAULT 1,
       FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE SET NULL,
       FOREIGN KEY (contract_id) REFERENCES contracts(id) ON DELETE SET NULL,
       FOREIGN KEY (receipt_file_id) REFERENCES files(id) ON DELETE SET NULL,
@@ -2375,6 +2382,10 @@ export function initDatabase(): void {
       FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
     )`
   );
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date);
+    CREATE INDEX IF NOT EXISTS idx_expenses_location ON expenses(location_id);
+  `);
 
   migrateTableCheckConstraint(
     'ra_bills',
@@ -3163,6 +3174,18 @@ export function initDatabase(): void {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at);
+
+    CREATE TABLE IF NOT EXISTS expense_saved_options (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      option_type TEXT NOT NULL CHECK (option_type IN ('category', 'spent_by')),
+      label TEXT NOT NULL,
+      usage_count INTEGER NOT NULL DEFAULT 1,
+      last_used_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (option_type, label COLLATE NOCASE)
+    );
+    CREATE INDEX IF NOT EXISTS idx_expense_saved_options_type ON expense_saved_options(option_type, last_used_at DESC);
 
     CREATE TABLE IF NOT EXISTS backup_manifest (
       backup_id TEXT PRIMARY KEY,

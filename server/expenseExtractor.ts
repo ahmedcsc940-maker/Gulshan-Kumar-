@@ -5,6 +5,7 @@ import { extractText } from 'unpdf';
 import { db } from './db.ts';
 
 export const EXPENSE_CATEGORIES = [
+  'Site Expenses',
   'Fuel',
   'Transport',
   'Food',
@@ -73,6 +74,7 @@ function classifyCategory(text: string): ExpenseCategory {
   if (/\b(scaffold|pipe|clamp|coupler|plank|ledger|jack|jalli)\b/.test(lower)) return 'Scaffolding';
   if (/\b(cement|sand|steel|hardware|bolt|nut|wire|ppe|helmet|gloves|safety|material|store)\b/.test(lower)) return 'Materials';
   if (/\b(wage|labour|labor|helper|fitter|muster|salary|contractor)\b/.test(lower)) return 'Labour';
+  if (/\b(site\s*exp|site\s*misc|petty\s*cash|site\s*office|site\s*maintenance)\b/.test(lower)) return 'Site Expenses';
   return 'Other';
 }
 
@@ -441,7 +443,7 @@ export async function extractExpensesFromFile(params: {
 Return strict JSON matching the schema.
 Rules:
 - Use YYYY-MM-DD for expense_date.
-- Classify category into one of: Fuel, Transport, Food, Ration, Room Rent, Materials, Labour, Scaffolding, Painting, Other.
+- Classify category into one of: Site Expenses, Fuel, Transport, Food, Ration, Room Rent, Materials, Labour, Scaffolding, Painting, Other.
 - If the document is a single bill/invoice with subtotal + GST + grand total, return one row for the final payable invoice amount rather than duplicating sub-lines, unless it is clearly a multi-bill expense register or voucher sheet.
 - Set confidence to 'high' only when date, description, and INR amount are completely legible; otherwise 'medium' or 'low'.`,
             },

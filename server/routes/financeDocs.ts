@@ -54,7 +54,8 @@ import {
 
 export const financeDocsRouter = Router();
 
-const VALID_EXPENSE_CATEGORIES = [
+const DEFAULT_EXPENSE_CATEGORIES = [
+  'Site Expenses',
   'Fuel',
   'Transport',
   'Food',
@@ -66,6 +67,141 @@ const VALID_EXPENSE_CATEGORIES = [
   'Painting',
   'Other',
 ];
+
+function normalizeExpenseCategory(raw: unknown): string {
+  const cleaned = String(raw || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 60);
+  if (!cleaned) return '';
+  const matchedDefault = DEFAULT_EXPENSE_CATEGORIES.find(
+    (c) => c.toLowerCase() === cleaned.toLowerCase()
+  );
+  return matchedDefault || cleaned;
+}
+
+function normalizeSpentByName(raw: unknown): string {
+  return String(raw || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+}
+
+function rememberExpenseOption(optionType: 'category' | 'spent_by', label: string, userId?: number | null): void {
+  const clean = optionType === 'category' ? normalizeExpenseCategory(label) : normalizeSpentByName(label);
+  if (!clean) return;
+  if (
+    optionType === 'category' &&
+    DEFAULT_EXPENSE_CATEGORIES.some((c) => c.toLowerCase() === clean.toLowerCase())
+  ) {
+    return;
+  }
+  try {
+    db.prepare(
+      `INSERT INTO expense_saved_options (option_type, label, usage_count, last_used_at, created_by)
+       VALUES (?, ?, 1, datetime('now'), ?)
+       ON CONFLICT(option_type, label) DO UPDATE SET
+         usage_count = usage_count + 1,
+         last_used_at = datetime('now')`
+    ).run(optionType, clean, userId ?? null);
+  } catch {
+    // Non-fatal helper
+  }
+}
+
+function getExpenseMetaPayload() {
+  const savedRows = db
+    .prepare(
+      `SELECT id, option_type, label, usage_count, last_used_at
+       FROM expense_saved_options
+       ORDER BY last_used_at DESC, usage_count DESC, label ASC`
+    )
+    .all() as Array<{
+    id: number;
+    option_type: 'category' | 'spent_by';
+    label: string;
+    usage_count: number;
+    last_used_at: string;
+  }>;
+
+  const historicalCats = db
+    .prepare(
+      `SELECT DISTINCT TRIM(category) as category
+       FROM expenses
+       WHERE is_deleted = 0 AND TRIM(COALESCE(category, '')) != ''`
+    )
+    .all() as Array<{ category: string }>;
+
+  const historicalSpenders = db
+    .prepare(
+      `SELECT TRIM(spent_by) as spent_by, MAX(id) as latest_id
+       FROM expenses
+       WHERE is_deleted = 0 AND TRIM(COALESCE(spent_by, '')) != ''
+       GROUP BY LOWER(TRIM(spent_by))
+       ORDER BY latest_id DESC`
+    )
+    .all() as Array<{ spent_by: string; latest_id: number }>;
+
+  const activeUsers = db
+    .prepare(`SELECT full_name FROM users WHERE is_active = 1 AND TRIM(COALESCE(full_name, '')) != '' ORDER BY full_name ASC`)
+    .all() as Array<{ full_name: string }>;
+
+  const seenCat = new Set<string>(DEFAULT_EXPENSE_CATEGORIES.map((c) => c.toLowerCase()));
+  const customCategories: string[] = [];
+  for (const r of savedRows) {
+    if (r.option_type !== 'category') continue;
+    const key = r.label.trim().toLowerCase();
+    if (!key || seenCat.has(key)) continue;
+    seenCat.add(key);
+    customCategories.push(r.label.trim());
+  }
+  for (const r of historicalCats) {
+    const key = r.category.trim().toLowerCase();
+    if (!key || seenCat.has(key)) continue;
+    seenCat.add(key);
+    customCategories.push(r.category.trim());
+  }
+
+  const seenSpender = new Set<string>();
+  const spentByNames: string[] = [];
+  const pushSpender = (raw: string) => {
+    const clean = normalizeSpentByName(raw);
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seenSpender.has(key)) return;
+    seenSpender.add(key);
+    spentByNames.push(clean);
+  };
+
+  for (const r of savedRows) {
+    if (r.option_type === 'spent_by') pushSpender(r.label);
+  }
+  for (const r of historicalSpenders) {
+    pushSpender(r.spent_by);
+  }
+  for (const u of activeUsers) {
+    pushSpender(u.full_name);
+  }
+
+  return {
+    default_categories: DEFAULT_EXPENSE_CATEGORIES,
+    custom_categories: customCategories,
+    categories: [...DEFAULT_EXPENSE_CATEGORIES, ...customCategories],
+    spent_by_names: spentByNames,
+    saved_spent_by: savedRows
+      .filter((r) => r.option_type === 'spent_by')
+      .map((r) => ({ id: r.id, label: r.label, usage_count: r.usage_count })),
+    saved_custom_categories: savedRows
+      .filter(
+        (r) =>
+          r.option_type === 'category' &&
+          !DEFAULT_EXPENSE_CATEGORIES.some((d) => d.toLowerCase() === r.label.trim().toLowerCase())
+      )
+      .map((r) => ({ id: r.id, label: r.label, usage_count: r.usage_count })),
+  };
+}
 
 const MANDATORY_WORKER_DOCS = ['Aadhaar', 'PAN', 'Bank Passbook', 'Photograph'];
 
@@ -247,6 +383,38 @@ function generateNextVoucherNumber(): string {
   return `${prefix}${String(row.c + 1).padStart(4, '0')}`;
 }
 
+financeDocsRouter.get('/expenses/meta', requireAuth, requireRole('admin', 'manager'), (_req: AuthedRequest, res) => {
+  res.json(getExpenseMetaPayload());
+});
+
+financeDocsRouter.post('/expenses/meta', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
+  const optionType = req.body?.option_type === 'category' ? 'category' : req.body?.option_type === 'spent_by' ? 'spent_by' : null;
+  if (!optionType) {
+    res.status(400).json({ error: 'option_type must be category or spent_by' });
+    return;
+  }
+  const cleanLabel =
+    optionType === 'category'
+      ? normalizeExpenseCategory(req.body?.label)
+      : normalizeSpentByName(req.body?.label);
+  if (!cleanLabel) {
+    res.status(400).json({ error: 'Please enter a valid name' });
+    return;
+  }
+  rememberExpenseOption(optionType, cleanLabel, req.user!.id);
+  res.status(201).json({ ok: true, label: cleanLabel, ...getExpenseMetaPayload() });
+});
+
+financeDocsRouter.delete('/expenses/meta/:id', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isFinite(id) || id <= 0) {
+    res.status(400).json({ error: 'Invalid saved option ID' });
+    return;
+  }
+  db.prepare(`DELETE FROM expense_saved_options WHERE id = ?`).run(id);
+  res.json({ ok: true, ...getExpenseMetaPayload() });
+});
+
 financeDocsRouter.get('/expenses', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
   const scope = locationScopeSql(req, 'e.location_id');
   const params: unknown[] = [...scope.params];
@@ -254,9 +422,9 @@ financeDocsRouter.get('/expenses', requireAuth, requireRole('admin', 'manager'),
 
   if (req.query.only_ration_rent === '1') {
     where += ` AND e.category IN ('Ration', 'Room Rent')`;
-  } else if (req.query.category && VALID_EXPENSE_CATEGORIES.includes(String(req.query.category))) {
-    where += ' AND e.category = ?';
-    params.push(String(req.query.category));
+  } else if (req.query.category && normalizeExpenseCategory(req.query.category)) {
+    where += ' AND LOWER(e.category) = LOWER(?)';
+    params.push(normalizeExpenseCategory(req.query.category));
   }
   if (req.query.location_id) {
     where += ' AND e.location_id = ?';
@@ -320,7 +488,8 @@ financeDocsRouter.post(
       source = 'Manual',
     } = req.body ?? {};
 
-    if (!expense_date || !VALID_EXPENSE_CATEGORIES.includes(String(category)) || !description || !amount || Number(amount) <= 0) {
+    const cleanCategory = normalizeExpenseCategory(category);
+    if (!expense_date || !cleanCategory || !description || !amount || Number(amount) <= 0) {
       res.status(400).json({ error: 'Date, valid category, description, and positive amount are required' });
       return;
     }
@@ -346,7 +515,7 @@ financeDocsRouter.post(
       const initialStatus = req.user!.role === 'admin' ? 'Approved' : 'Pending';
       const validSource = source === 'RationRoomRent' ? 'RationRoomRent' : 'Manual';
       const voucherNumber = generateNextVoucherNumber();
-      const spentByClean = String(spent_by || '').trim().slice(0, 120) || req.user!.full_name || '';
+      const spentByClean = normalizeSpentByName(spent_by) || normalizeSpentByName(req.user!.full_name);
 
       // deduct_from_salary is hard-enforced to 0 (Ration & Room Rent are ALWAYS Company Expenses)
       const info = db
@@ -360,7 +529,7 @@ financeDocsRouter.post(
           locId,
           contract_id ? Number(contract_id) : null,
           String(expense_date),
-          String(category),
+          cleanCategory,
           String(vendor_name || '').trim().slice(0, 160),
           spentByClean,
           String(description).trim(),
@@ -374,12 +543,15 @@ financeDocsRouter.post(
           req.user!.id
         );
 
+      rememberExpenseOption('spent_by', spentByClean, req.user!.id);
+      rememberExpenseOption('category', cleanCategory, req.user!.id);
+
       logActivity(
         req.user,
         'EXPENSE_CREATED',
         validSource === 'RationRoomRent' ? 'Ration & Room Rent' : 'Expenses',
         info.lastInsertRowid,
-        `${voucherNumber} ${category}: INR ${amount} · Spent by: ${spentByClean || req.user!.full_name} (${initialStatus})`
+        `${voucherNumber} ${cleanCategory}: INR ${amount} · Spent by: ${spentByClean || req.user!.full_name} (${initialStatus})`
       );
       res.status(201).json({ id: info.lastInsertRowid, voucher_number: voucherNumber, status: initialStatus });
     } catch (err: unknown) {
@@ -440,9 +612,11 @@ financeDocsRouter.put('/expenses/:id', requireAuth, requireRole('admin', 'manage
   const targetLocId = mergeNullableId(body.location_id, existing.location_id, 'location_id', clearFields);
   const targetContractId = mergeNullableId(body.contract_id, existing.contract_id, 'contract_id', clearFields);
   const nextDate = mergeText(body.expense_date, existing.expense_date, 'expense_date', clearFields, { required: true });
-  const nextCategory = mergeEnum(body.category, existing.category, VALID_EXPENSE_CATEGORIES, existing.category);
+  const nextCategory = normalizeExpenseCategory(body.category) || existing.category;
   const nextVendor = mergeText(body.vendor_name, existing.vendor_name, 'vendor_name', clearFields);
-  const nextSpentBy = mergeText(body.spent_by, existing.spent_by || '', 'spent_by', clearFields).slice(0, 120);
+  const nextSpentBy = normalizeSpentByName(
+    mergeText(body.spent_by, existing.spent_by || '', 'spent_by', clearFields)
+  );
   const nextDesc = mergeText(body.description, existing.description, 'description', clearFields, { required: true });
   const nextAmount = mergeNumber(body.amount, existing.amount, 'amount', new Set(), { min: 0.01, round2: true });
   const nextPaymentMode = mergeText(body.payment_mode, existing.payment_mode, 'payment_mode', clearFields, { required: true }) || 'Cash';
@@ -511,6 +685,8 @@ financeDocsRouter.put('/expenses/:id', requireAuth, requireRole('admin', 'manage
     return;
   }
 
+  rememberExpenseOption('spent_by', nextSpentBy, req.user!.id);
+  rememberExpenseOption('category', nextCategory, req.user!.id);
   logActivity(req.user, 'EXPENSE_UPDATED', 'Expenses', id, `Updated ${existing.voucher_number || `#${id}`} (${nextCategory}, INR ${nextAmount})`);
   res.json({ ok: true, row_version: currentVersion + 1 });
 });
@@ -643,7 +819,7 @@ financeDocsRouter.post('/expenses/commit-extracted', requireAuth, requireRole('a
       const rowLocId = r.location_id ? Number(r.location_id) : defaultLocId;
       if (req.user!.role === 'manager' && (!rowLocId || !canAccessLocation(req.user!, rowLocId))) continue;
 
-      const category = VALID_EXPENSE_CATEGORIES.includes(String(r.category)) ? String(r.category) : 'Other';
+      const category = normalizeExpenseCategory(r.category) || 'Other';
       const vendorName = String(r.vendor_name || '').trim();
       const fp = buildExpenseFingerprint({
         locationId: rowLocId,
@@ -663,7 +839,9 @@ financeDocsRouter.post('/expenses/commit-extracted', requireAuth, requireRole('a
 
       const voucherNumber = String(r.voucher_number || '').trim() || generateNextVoucherNumber();
       const rowConId = r.contract_id ? Number(r.contract_id) : contract_id ? Number(contract_id) : null;
-      const rowSpentBy = String(r.spent_by || req.body?.spent_by || req.user!.full_name || '').trim().slice(0, 120);
+      const rowSpentBy = normalizeSpentByName(r.spent_by || req.body?.spent_by || req.user!.full_name || '');
+      rememberExpenseOption('spent_by', rowSpentBy, req.user!.id);
+      rememberExpenseOption('category', category, req.user!.id);
       db.prepare(
         `INSERT INTO expenses (
           voucher_number, location_id, contract_id, expense_date, category, vendor_name, spent_by, description, amount,
@@ -914,7 +1092,7 @@ financeDocsRouter.post('/bank-statements/commit', requireAuth, requireRole('admi
         r.balance !== null && r.balance !== undefined && r.balance !== '' ? Number(r.balance) : null,
         Math.abs(Number(r.amount) || 0),
         txType,
-        VALID_EXPENSE_CATEGORIES.includes(String(r.suggested_category)) ? String(r.suggested_category) : 'Other',
+        normalizeExpenseCategory(r.suggested_category) || 'Other',
         String(r.classification_tag || '').trim(),
         ['high', 'medium', 'low'].includes(r.confidence) ? r.confidence : 'medium',
         0,
@@ -1012,9 +1190,7 @@ financeDocsRouter.patch('/bank-statements/transactions/:id/allocate', requireAut
       return;
     }
   }
-  const finalCategory = VALID_EXPENSE_CATEGORIES.includes(String(suggested_category))
-    ? String(suggested_category)
-    : tx.suggested_category;
+  const finalCategory = normalizeExpenseCategory(suggested_category) || tx.suggested_category;
 
   db.prepare(
     `UPDATE bank_transactions SET location_id = ?, contract_id = ?, suggested_category = ? WHERE id = ?`
@@ -1061,9 +1237,7 @@ financeDocsRouter.patch('/bank-statements/transactions/:id', requireAuth, requir
     return;
   }
 
-  const finalCategory = VALID_EXPENSE_CATEGORIES.includes(String(suggested_category))
-    ? String(suggested_category)
-    : tx.suggested_category;
+  const finalCategory = normalizeExpenseCategory(suggested_category) || tx.suggested_category;
   const finalLocationId = location_id ? Number(location_id) : tx.location_id;
   const finalContractId = contract_id ? Number(contract_id) : tx.contract_id;
 

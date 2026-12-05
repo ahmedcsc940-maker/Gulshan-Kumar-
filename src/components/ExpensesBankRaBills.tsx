@@ -51,6 +51,7 @@ interface ConOpt {
 }
 
 const EXPENSE_CATEGORIES = [
+  'Site Expenses',
   'Fuel',
   'Transport',
   'Food',
@@ -62,6 +63,21 @@ const EXPENSE_CATEGORIES = [
   'Painting',
   'Other',
 ];
+
+interface SavedOptionItem {
+  id: number;
+  label: string;
+  usage_count: number;
+}
+
+interface ExpenseMetaResponse {
+  default_categories: string[];
+  custom_categories: string[];
+  categories: string[];
+  spent_by_names: string[];
+  saved_spent_by: SavedOptionItem[];
+  saved_custom_categories: SavedOptionItem[];
+}
 
 // ==================== DAILY EXPENSES & RATION / ROOM RENT ====================
 
@@ -148,11 +164,23 @@ export function ExpensesModule({
     rows: ExtractedOcrRow[];
   } | null>(null);
 
+  const [expenseMeta, setExpenseMeta] = useState<ExpenseMetaResponse>({
+    default_categories: EXPENSE_CATEGORIES,
+    custom_categories: [],
+    categories: EXPENSE_CATEGORIES,
+    spent_by_names: [],
+    saved_spent_by: [],
+    saved_custom_categories: [],
+  });
+  const [showAddCategory, setShowAddCategory] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [savingOption, setSavingOption] = useState(false);
+
   const [form, setForm] = useState({
     location_id: '',
     contract_id: '',
     expense_date: TODAY_ISO(),
-    category: onlyRationRent ? 'Ration' : 'Fuel',
+    category: onlyRationRent ? 'Ration' : 'Site Expenses',
     vendor_name: '',
     spent_by: user.full_name || '',
     description: '',
@@ -192,14 +220,16 @@ export function ExpensesModule({
       if (filterMonth) qs.set('month', filterMonth);
       if (!onlyRationRent && filterCat) qs.set('category', filterCat);
 
-      const [eRes, lRes, cRes] = await Promise.all([
+      const [eRes, lRes, cRes, metaRes] = await Promise.all([
         apiFetch<{ expenses: ExpenseRow[] }>(`/api/expenses?${qs.toString()}`),
         apiFetch<{ locations: LocOpt[] }>('/api/locations'),
         apiFetch<{ contracts: ConOpt[] }>('/api/contracts'),
+        apiFetch<ExpenseMetaResponse>('/api/expenses/meta').catch(() => null),
       ]);
       setExpenses(eRes.expenses || []);
       setLocations(lRes.locations || []);
       setContracts(cRes.contracts || []);
+      if (metaRes) setExpenseMeta(metaRes);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load expenses');
     } finally {
@@ -215,17 +245,73 @@ export function ExpensesModule({
     (c) => !form.location_id || c.location_id === Number(form.location_id)
   );
 
+  async function handleSaveCustomOption(optionType: 'category' | 'spent_by', rawLabel: string) {
+    const label = rawLabel.trim();
+    if (!label || savingOption) return;
+    setSavingOption(true);
+    setFormError('');
+    try {
+      const res = await apiFetch<ExpenseMetaResponse & { ok: boolean; label: string }>('/api/expenses/meta', {
+        method: 'POST',
+        body: { option_type: optionType, label },
+      });
+      setExpenseMeta({
+        default_categories: res.default_categories || EXPENSE_CATEGORIES,
+        custom_categories: res.custom_categories || [],
+        categories: res.categories || EXPENSE_CATEGORIES,
+        spent_by_names: res.spent_by_names || [],
+        saved_spent_by: res.saved_spent_by || [],
+        saved_custom_categories: res.saved_custom_categories || [],
+      });
+      if (optionType === 'category') {
+        setForm((prev) => ({ ...prev, category: res.label || label }));
+        setNewCategoryName('');
+        setShowAddCategory(false);
+      } else {
+        setForm((prev) => ({ ...prev, spent_by: res.label || label }));
+      }
+    } catch (err: unknown) {
+      setFormError(err instanceof Error ? err.message : 'Failed to save option');
+    } finally {
+      setSavingOption(false);
+    }
+  }
+
+  async function handleDeleteSavedOption(id: number) {
+    if (savingOption) return;
+    setSavingOption(true);
+    try {
+      const res = await apiFetch<ExpenseMetaResponse & { ok: boolean }>(`/api/expenses/meta/${id}`, {
+        method: 'DELETE',
+      });
+      setExpenseMeta({
+        default_categories: res.default_categories || EXPENSE_CATEGORIES,
+        custom_categories: res.custom_categories || [],
+        categories: res.categories || EXPENSE_CATEGORIES,
+        spent_by_names: res.spent_by_names || [],
+        saved_spent_by: res.saved_spent_by || [],
+        saved_custom_categories: res.saved_custom_categories || [],
+      });
+    } catch (err: unknown) {
+      setFormError(err instanceof Error ? err.message : 'Failed to remove saved item');
+    } finally {
+      setSavingOption(false);
+    }
+  }
+
   function openCreate() {
     setEditing(null);
     setFormError('');
+    setShowAddCategory(false);
+    setNewCategoryName('');
     setPendingSubmitKey(`exp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`);
     setForm({
       location_id: locations[0] ? String(locations[0].id) : '',
       contract_id: '',
       expense_date: TODAY_ISO(),
-      category: onlyRationRent ? 'Ration' : 'Fuel',
+      category: onlyRationRent ? 'Ration' : 'Site Expenses',
       vendor_name: '',
-      spent_by: user.full_name || '',
+      spent_by: expenseMeta.saved_spent_by[0]?.label || user.full_name || '',
       description: '',
       amount: '',
       payment_mode: 'Cash',
@@ -456,14 +542,37 @@ export function ExpensesModule({
     }
   }
 
-  const spentBySuggestions = Array.from(
+  const availableCategories = Array.from(
     new Set(
       [
-        user.full_name || '',
-        ...expenses.map((e) => (e.spent_by || e.created_by_name || '').trim()),
+        ...EXPENSE_CATEGORIES,
+        ...(expenseMeta.categories || []),
+        ...expenses.map((e) => (e.category || '').trim()),
+        form.category?.trim() || '',
       ].filter(Boolean)
     )
-  ).sort((a, b) => a.localeCompare(b));
+  );
+
+  const spentBySuggestions = (() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    const push = (val: string) => {
+      const clean = val.trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      list.push(clean);
+    };
+    for (const n of expenseMeta.spent_by_names || []) push(n);
+    for (const e of expenses) push(e.spent_by || e.created_by_name || '');
+    if (user.full_name) push(user.full_name);
+    return list;
+  })();
+
+  const savedSpentByIdByLower = new Map(
+    (expenseMeta.saved_spent_by || []).map((item) => [item.label.trim().toLowerCase(), item.id])
+  );
 
   const visibleExpenses = filterSpentBy.trim()
     ? expenses.filter((e) => {
@@ -629,21 +738,25 @@ export function ExpensesModule({
             className="px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-md"
           >
             <option value="">All Categories</option>
-            {EXPENSE_CATEGORIES.map((c) => (
+            {availableCategories.map((c) => (
               <option key={c} value={c}>
                 {c}
               </option>
             ))}
           </select>
         )}
-        <input
-          type="text"
-          list="expense-spent-by-list"
+        <select
           value={filterSpentBy}
           onChange={(e) => setFilterSpentBy(e.target.value)}
-          placeholder="Filter by Spent By..."
-          className="px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-md w-48"
-        />
+          className="px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-md min-w-[190px]"
+        >
+          <option value="">All Spenders (Spent By)</option>
+          {spentBySuggestions.map((name) => (
+            <option key={name} value={name}>
+              {name}
+            </option>
+          ))}
+        </select>
         {(filterLoc || filterMonth || filterCat || filterSpentBy) && (
           <button
             type="button"
@@ -874,18 +987,85 @@ export function ExpensesModule({
               />
             </div>
             <div>
-              <label className={labelCls}>Category</label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-xs font-medium text-slate-700">Category</label>
+                {!onlyRationRent && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAddCategory((v) => !v)}
+                    className="text-[11px] font-medium text-[#0B4EA2] hover:underline"
+                  >
+                    {showAddCategory ? 'Close' : '+ Add Category'}
+                  </button>
+                )}
+              </div>
               <select
                 value={form.category}
                 onChange={(e) => setForm({ ...form, category: e.target.value })}
                 className={inputCls}
               >
-                {(onlyRationRent ? ['Ration', 'Room Rent'] : EXPENSE_CATEGORIES).map((c) => (
+                {(onlyRationRent ? ['Ration', 'Room Rent'] : availableCategories).map((c) => (
                   <option key={c} value={c}>
                     {c}
                   </option>
                 ))}
               </select>
+              {!onlyRationRent && showAddCategory && (
+                <div className="mt-2 p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={newCategoryName}
+                      onChange={(e) => setNewCategoryName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleSaveCustomOption('category', newCategoryName);
+                        }
+                      }}
+                      placeholder="New category (e.g. Safety, Tools)..."
+                      className="flex-1 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[#0B4EA2]/25 focus:border-[#0B4EA2]"
+                    />
+                    <button
+                      type="button"
+                      disabled={savingOption || !newCategoryName.trim()}
+                      onClick={() => handleSaveCustomOption('category', newCategoryName)}
+                      className="px-2.5 py-1.5 text-xs font-medium text-white bg-[#0B4EA2] hover:bg-[#083D82] rounded-md disabled:opacity-50"
+                    >
+                      Save
+                    </button>
+                  </div>
+                  {expenseMeta.saved_custom_categories.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1 border-t border-slate-200">
+                      {expenseMeta.saved_custom_categories.map((cat) => (
+                        <span
+                          key={cat.id}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] bg-white border border-slate-200 rounded text-slate-700"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setForm({ ...form, category: cat.label });
+                              setShowAddCategory(false);
+                            }}
+                            className="hover:text-[#0B4EA2]"
+                          >
+                            {cat.label}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSavedOption(cat.id)}
+                            title="Remove custom category"
+                            className="text-slate-400 hover:text-red-600"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
@@ -926,15 +1106,101 @@ export function ExpensesModule({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className={labelCls}>Spent By (Kisne Kharcha Kiya) *</label>
-              <input
-                type="text"
-                required
-                list="expense-spent-by-list"
-                value={form.spent_by}
-                onChange={(e) => setForm({ ...form, spent_by: e.target.value })}
-                placeholder="e.g. Gulshan Kumar / Rajesh Supervisor"
-                className={inputCls}
-              />
+              <div className="relative">
+                <input
+                  type="text"
+                  required
+                  list="expense-spent-by-list"
+                  value={form.spent_by}
+                  onChange={(e) => setForm({ ...form, spent_by: e.target.value })}
+                  placeholder="Select saved name below or type new..."
+                  className={`${inputCls} pr-8`}
+                />
+                {form.spent_by && (
+                  <button
+                    type="button"
+                    onClick={() => setForm({ ...form, spent_by: '' })}
+                    title="Clear name"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              {spentBySuggestions.length > 0 && (
+                <div className="mt-1.5">
+                  <div className="text-[11px] text-slate-500 mb-1">
+                    Saved Names (1-tap select — dubara likhne ki zaroorat nahi):
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                    {spentBySuggestions
+                      .filter(
+                        (name) =>
+                          !form.spent_by.trim() ||
+                          spentBySuggestions.some(
+                            (s) => s.toLowerCase() === form.spent_by.trim().toLowerCase()
+                          ) ||
+                          name.toLowerCase().includes(form.spent_by.trim().toLowerCase())
+                      )
+                      .map((name) => {
+                        const isSelected =
+                          form.spent_by.trim().toLowerCase() === name.toLowerCase();
+                        const savedId = savedSpentByIdByLower.get(name.toLowerCase());
+                        return (
+                          <span
+                            key={name}
+                            className={`inline-flex items-center gap-1 rounded border text-xs transition-colors ${
+                              isSelected
+                                ? 'bg-[#0B4EA2] text-white border-[#0B4EA2]'
+                                : 'bg-slate-50 hover:bg-blue-50 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setForm({ ...form, spent_by: name })}
+                              className="px-2 py-0.5 font-medium"
+                            >
+                              {name}
+                            </button>
+                            {savedId && (
+                              <button
+                                type="button"
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  handleDeleteSavedOption(savedId);
+                                }}
+                                title="Remove from saved list"
+                                className={`pr-1.5 ${
+                                  isSelected
+                                    ? 'text-blue-100 hover:text-white'
+                                    : 'text-slate-400 hover:text-red-600'
+                                }`}
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            )}
+                          </span>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
+              {form.spent_by.trim() &&
+                !spentBySuggestions.some(
+                  (s) => s.toLowerCase() === form.spent_by.trim().toLowerCase()
+                ) && (
+                  <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-emerald-700">
+                    <span>New name — save hote hi next time ke liye list mein add ho jayega.</span>
+                    <button
+                      type="button"
+                      disabled={savingOption}
+                      onClick={() => handleSaveCustomOption('spent_by', form.spent_by)}
+                      className="font-semibold text-[#0B4EA2] hover:underline shrink-0"
+                    >
+                      + Save Name
+                    </button>
+                  </div>
+                )}
             </div>
             <div>
               <label className={labelCls}>Vendor / Payee (Optional)</label>
@@ -1241,7 +1507,7 @@ export function ExpensesModule({
                               }}
                               className="px-1.5 py-1 border border-slate-300 rounded text-xs bg-white"
                             >
-                              {EXPENSE_CATEGORIES.map((c) => (
+                              {availableCategories.map((c) => (
                                 <option key={c} value={c}>
                                   {c}
                                 </option>
