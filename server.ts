@@ -29,6 +29,7 @@ import { supervisorsRouter } from './server/routes/supervisors.ts';
 import { materialStockRouter } from './server/routes/materialStock.ts';
 import { leaveRequestsRouter } from './server/routes/leaveRequests.ts';
 import { driveBackupsRouter } from './server/routes/driveBackups.ts';
+import { androidApkRouter, serveAndroidAssetLinks } from './server/routes/androidApk.ts';
 import { cleanupAllPdfTemp, initPdfTempCleanup, pdfToolsRouter } from './server/routes/pdfTools.ts';
 import { idempotencyMiddleware } from './server/idempotency.ts';
 
@@ -126,7 +127,13 @@ async function startServer() {
   app.use('/api', materialStockRouter);
   app.use('/api', leaveRequestsRouter);
   app.use('/api', driveBackupsRouter);
+  app.use('/api', androidApkRouter);
   app.use('/api', cloudSyncRouter);
+
+  app.get('/.well-known/assetlinks.json', async (req, res) => {
+    await ensureContainerHydratedFromCloudSql();
+    serveAndroidAssetLinks(req, res);
+  });
 
   const PDF_TOOL_SLUGS = [
     'pdf-editor',
@@ -190,7 +197,7 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

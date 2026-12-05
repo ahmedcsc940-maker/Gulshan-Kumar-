@@ -31,6 +31,8 @@ const EXTRA_RESTORE_TABLES = [
   'backup_runs',
   'system_health_events',
   'sessions',
+  'android_app_releases',
+  'android_assetlinks_config',
 ];
 const ALL_SYNC_TABLES = Array.from(new Set([...BACKUP_DATA_TABLES, ...EXTRA_RESTORE_TABLES]));
 
@@ -212,7 +214,7 @@ async function syncUploadedFilesToCloudSql(): Promise<number> {
       .prepare(
         `SELECT id, storage_name, original_name, mime_type, size_bytes
          FROM files
-         WHERE size_bytes <= 20971520`
+         WHERE size_bytes <= 26214400`
       )
       .all() as Array<{
       id: string;
@@ -238,7 +240,7 @@ async function syncUploadedFilesToCloudSql(): Promise<number> {
       if (!chosenPath) continue;
 
       const buf = fs.readFileSync(chosenPath);
-      if (buf.length === 0 || buf.length > 20 * 1024 * 1024) continue;
+      if (buf.length === 0 || buf.length > 25 * 1024 * 1024) continue;
       const hash = sha256Hex(buf);
       syncedTotal++;
 

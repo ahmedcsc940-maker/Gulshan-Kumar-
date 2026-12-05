@@ -698,7 +698,7 @@ export default function App() {
               ) : null}
             </div>
 
-            <PWAInstallButton variant="header" />
+            <PWAInstallButton variant="header" isAdmin={user.role === 'admin'} />
             <button
               type="button"
               onClick={() => navigateTo('notifications')}
