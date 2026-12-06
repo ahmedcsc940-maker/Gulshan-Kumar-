@@ -709,96 +709,50 @@ export function requireRole(...roles: UserRole[]) {
   };
 }
 
-export function getManagerLocationIds(managerId: number): number[] {
-  const rows = db
-    .prepare(
-      `SELECT id FROM locations WHERE manager_id = ?
-       UNION
-       SELECT location_id as id FROM location_managers WHERE manager_id = ?`
-    )
-    .all(managerId, managerId) as { id: number }[];
-  const set = new Set<number>(rows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0));
-  try {
-    const laRows = db
-      .prepare(
-        `SELECT location_id as id FROM location_assignments
-         WHERE user_id = ? AND is_active = 1 AND (end_date = '' OR end_date >= date('now'))`
-      )
-      .all(managerId) as { id: number }[];
-    for (const r of laRows) {
-      const n = Number(r.id);
-      if (Number.isFinite(n) && n > 0) set.add(n);
-    }
-  } catch {
-    // ignore if table not initialized yet
-  }
-  try {
-    const woLocRows = db
-      .prepare(
-        `SELECT DISTINCT location_id as id FROM work_order_assignments
-         WHERE user_id = ? AND is_active = 1 AND (end_date = '' OR end_date >= date('now'))`
-      )
-      .all(managerId) as { id: number }[];
-    for (const r of woLocRows) {
-      const n = Number(r.id);
-      if (Number.isFinite(n) && n > 0) set.add(n);
-    }
-  } catch {
-    // ignore if table not initialized yet
-  }
-  try {
-    const sup = db
-      .prepare(
-        `SELECT location_id, assigned_location_ids_json FROM supervisor_profiles
-         WHERE user_id = ? AND COALESCE(is_deleted, 0) = 0 LIMIT 1`
-      )
-      .get(managerId) as { location_id: number | null; assigned_location_ids_json: string } | undefined;
-    if (sup) {
-      if (sup.location_id) set.add(Number(sup.location_id));
-      try {
-        const parsed = JSON.parse(sup.assigned_location_ids_json || '[]');
-        if (Array.isArray(parsed)) {
-          for (const id of parsed) {
-            const n = Number(id);
-            if (Number.isFinite(n) && n > 0) set.add(n);
-          }
-        }
-      } catch {
-        // ignore invalid json
-      }
-    }
-  } catch {
-    // ignore if table not initialized yet
-  }
-  return Array.from(set);
-}
-
 export function getUserWorkOrderIds(userId: number): number[] {
   try {
     const rows = db
       .prepare(
-        `SELECT DISTINCT contract_id as id FROM work_order_assignments
-         WHERE user_id = ? AND is_active = 1 AND (end_date = '' OR end_date >= date('now'))`
+        `SELECT DISTINCT wa.contract_id as id
+         FROM work_order_assignments wa
+         JOIN contracts c ON c.id = wa.contract_id
+         WHERE wa.user_id = ?
+           AND wa.is_active = 1
+           AND c.is_deleted = 0
+           AND (wa.end_date = '' OR wa.end_date >= date('now'))`
       )
       .all(userId) as { id: number }[];
     return rows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function getManagerLocationIds(managerId: number): number[] {
+  // Work-Order-Only assignment model: a Staff/HR/Supervisor's accessible locations
+  // are strictly derived from the Work Orders actively assigned to them.
+  try {
+    const woLocRows = db
+      .prepare(
+        `SELECT DISTINCT c.location_id as id
+         FROM work_order_assignments wa
+         JOIN contracts c ON c.id = wa.contract_id
+         JOIN locations l ON l.id = c.location_id
+         WHERE wa.user_id = ?
+           AND wa.is_active = 1
+           AND c.is_deleted = 0
+           AND l.is_deleted = 0
+           AND (wa.end_date = '' OR wa.end_date >= date('now'))`
+      )
+      .all(managerId) as { id: number }[];
+    return woLocRows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0);
   } catch {
     return [];
   }
 }
 
 export function getWorkOrderRestrictedLocationIds(userId: number): number[] {
-  try {
-    const rows = db
-      .prepare(
-        `SELECT DISTINCT location_id as id FROM work_order_assignments
-         WHERE user_id = ? AND is_active = 1 AND (end_date = '' OR end_date >= date('now'))`
-      )
-      .all(userId) as { id: number }[];
-    return rows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0);
-  } catch {
-    return [];
-  }
+  return getManagerLocationIds(userId);
 }
 
 export function canAccessLocation(user: AuthUser, locationId: number | null | undefined): boolean {
@@ -818,49 +772,30 @@ export function canAccessLocation(user: AuthUser, locationId: number | null | un
 }
 
 /**
- * Strictest-scope work order access check:
+ * Work-Order-Only access check:
  * - Admin: always allowed.
- * - If the user has work-order assignments for the contract's location, ONLY those explicitly assigned work orders are allowed
- *   (enforcing the more restrictive work-order permission even if the user also has a location-level assignment).
- * - Otherwise, falls back to location-level assignment.
+ * - Staff / HR / Supervisor: ONLY explicitly assigned active Work Orders are allowed.
+ *   Location-level assignments do not grant access to unassigned work orders or site-wide entries.
  */
 export function canAccessContract(
   user: AuthUser,
   contractId: number | null | undefined,
-  locationIdHint?: number | null
+  _locationIdHint?: number | null
 ): boolean {
   if (user.role === 'admin') return true;
   if (user.role !== 'manager') return false;
-
-  const allowedLocs = getManagerLocationIds(user.id);
-  const restrictedLocs = getWorkOrderRestrictedLocationIds(user.id);
-  const allowedWos = getUserWorkOrderIds(user.id);
-
-  if (!contractId) {
-    if (!locationIdHint) return false;
-    const locId = Number(locationIdHint);
-    if (!allowedLocs.includes(locId)) return false;
-    if (restrictedLocs.includes(locId)) return false;
-    return true;
-  }
+  if (!contractId) return false;
 
   const cid = Number(contractId);
-  let locId = locationIdHint ? Number(locationIdHint) : null;
-  if (!locId) {
-    const c = db.prepare(`SELECT location_id FROM contracts WHERE id = ?`).get(cid) as { location_id: number } | undefined;
-    if (!c) return false;
-    locId = Number(c.location_id);
-  }
-
-  if (!allowedLocs.includes(locId)) return false;
-  if (restrictedLocs.includes(locId)) {
-    return allowedWos.includes(cid);
-  }
-  return true;
+  if (!Number.isFinite(cid) || cid <= 0) return false;
+  const allowedWos = getUserWorkOrderIds(user.id);
+  return allowedWos.includes(cid);
 }
 
 /**
- * Generates parameterized SQL WHERE clause enforcing both location and strictest work-order scoping.
+ * Generates parameterized SQL WHERE clause enforcing strict Work-Order-Only scoping.
+ * - When contractCol is present, strictly filters to assigned Work Orders.
+ * - When contractCol is null (location-only tables), filters to locations derived from assigned Work Orders.
  */
 export function buildScopeFilterSql(
   user: AuthUser,
@@ -869,42 +804,20 @@ export function buildScopeFilterSql(
   paramsOut: unknown[]
 ): string {
   if (user.role === 'admin') return '1 = 1';
-  const locIds = getManagerLocationIds(user.id);
-  if (locIds.length === 0) return '1 = 0';
 
-  const locPlaceholders = locIds.map(() => '?').join(',');
-  paramsOut.push(...locIds);
-
-  if (!contractCol) {
-    return `${locCol} IN (${locPlaceholders})`;
-  }
-
-  const restrictedLocs = getWorkOrderRestrictedLocationIds(user.id);
-  const allowedWos = getUserWorkOrderIds(user.id);
-
-  if (restrictedLocs.length === 0) {
-    return `${locCol} IN (${locPlaceholders})`;
-  }
-
-  // Locations with NO work-order restriction allow all records in those locations.
-  // Locations WITH work-order restrictions strictly require contractCol IN (allowedWos).
-  const unrestrictedLocs = locIds.filter((id) => !restrictedLocs.includes(id));
-  const clauses: string[] = [];
-
-  if (unrestrictedLocs.length > 0) {
-    const uPh = unrestrictedLocs.map(() => '?').join(',');
-    paramsOut.push(...unrestrictedLocs);
-    clauses.push(`${locCol} IN (${uPh})`);
-  }
-
-  if (allowedWos.length > 0) {
+  if (contractCol) {
+    const allowedWos = getUserWorkOrderIds(user.id);
+    if (allowedWos.length === 0) return '1 = 0';
     const wPh = allowedWos.map(() => '?').join(',');
     paramsOut.push(...allowedWos);
-    clauses.push(`${contractCol} IN (${wPh})`);
+    return `${contractCol} IN (${wPh})`;
   }
 
-  if (clauses.length === 0) return '1 = 0';
-  return `(${locCol} IN (${locPlaceholders}) AND (${clauses.join(' OR ')}))`;
+  const locIds = getManagerLocationIds(user.id);
+  if (locIds.length === 0) return '1 = 0';
+  const locPlaceholders = locIds.map(() => '?').join(',');
+  paramsOut.push(...locIds);
+  return `${locCol} IN (${locPlaceholders})`;
 }
 
 export function generateNextStaffCode(): string {

@@ -744,7 +744,9 @@ export function DailyCreditsPanel({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block font-semibold text-slate-700 mb-1">Location *</label>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Location {user.role !== 'admin' ? '(Auto-linked to WO)' : ''}
+              </label>
               <select
                 required={user.role !== 'admin'}
                 value={form.location_id}
@@ -758,14 +760,25 @@ export function DailyCreditsPanel({
               </select>
             </div>
             <div>
-              <label className="block font-semibold text-slate-700 mb-1">Work Order Number</label>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Work Order Number {user.role !== 'admin' ? '*' : ''}
+              </label>
               <select
+                required={user.role !== 'admin'}
                 value={form.contract_id}
-                onChange={(e) => setForm({ ...form, contract_id: e.target.value })}
+                onChange={(e) => {
+                  const cid = e.target.value;
+                  const matched = contracts.find((c) => String(c.id) === cid);
+                  setForm({
+                    ...form,
+                    contract_id: cid,
+                    location_id: matched ? String(matched.location_id) : form.location_id,
+                  });
+                }}
                 className="w-full px-3 py-2 border border-slate-300 rounded-md"
               >
-                <option value="">General / Optional WO</option>
-                {formContracts.map((c) => (
+                <option value="">{user.role !== 'admin' ? 'Select Assigned Work Order' : 'General / Optional WO'}</option>
+                {(form.location_id ? formContracts : contracts).map((c) => (
                   <option key={c.id} value={c.id}>{c.work_order_number} — {c.client_name}</option>
                 ))}
               </select>

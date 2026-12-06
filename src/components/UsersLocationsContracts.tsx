@@ -29,6 +29,7 @@ interface UserRow {
   can_view_full_bank_details?: number;
   worker_id: number | null;
   worker_name: string | null;
+  assigned_work_orders?: string | null;
   assigned_locations: string | null;
   created_at: string;
   updated_at?: string;
@@ -66,6 +67,13 @@ interface LocationOption {
   work_type: string;
 }
 
+interface ContractOption {
+  id: number;
+  work_order_number: string;
+  client_name: string;
+  location_name: string;
+}
+
 interface WorkerOption {
   id: number;
   name: string;
@@ -75,9 +83,9 @@ interface WorkerOption {
 
 export function UsersModule() {
   const [users, setUsers] = useState<UserRow[]>([]);
-  const [managerLocations, setManagerLocations] = useState<Array<{ location_id: number; manager_id: number }>>([]);
+  const [userWorkOrders, setUserWorkOrders] = useState<Array<{ contract_id: number; user_id: number }>>([]);
   const [recoveryLogs, setRecoveryLogs] = useState<RecoveryLogRow[]>([]);
-  const [locations, setLocations] = useState<LocationOption[]>([]);
+  const [contracts, setContracts] = useState<ContractOption[]>([]);
   const [workers, setWorkers] = useState<WorkerOption[]>([]);
   const [viewTab, setViewTab] = useState<'active' | 'recovery' | 'logs'>('active');
   const [search, setSearch] = useState('');
@@ -96,7 +104,7 @@ export function UsersModule() {
     sub_role: 'Site Admin / Site In-Charge',
     password: '',
     worker_id: '',
-    location_ids: [] as number[],
+    work_order_ids: [] as number[],
     is_active: true,
     can_view_full_bank_details: false,
   });
@@ -108,26 +116,26 @@ export function UsersModule() {
     new_password: '',
     role: 'manager' as UserRole,
     worker_id: '',
-    location_ids: [] as number[],
+    work_order_ids: [] as number[],
     reason: '',
   });
 
   async function loadAll() {
     setLoading(true);
     try {
-      const [uRes, lRes, wRes] = await Promise.all([
+      const [uRes, cRes, wRes] = await Promise.all([
         apiFetch<{
           users: UserRow[];
-          managerLocations: Array<{ location_id: number; manager_id: number }>;
+          userWorkOrders?: Array<{ contract_id: number; user_id: number }>;
           recoveryLogs?: RecoveryLogRow[];
         }>('/api/users'),
-        apiFetch<{ locations: LocationOption[] }>('/api/locations'),
+        apiFetch<{ contracts: ContractOption[] }>('/api/contracts'),
         apiFetch<{ workers: WorkerOption[] }>('/api/workers'),
       ]);
       setUsers(uRes.users || []);
-      setManagerLocations(uRes.managerLocations || []);
+      setUserWorkOrders(uRes.userWorkOrders || []);
       setRecoveryLogs(uRes.recoveryLogs || []);
-      setLocations(lRes.locations || []);
+      setContracts(cRes.contracts || []);
       setWorkers(wRes.workers || []);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load user accounts');
@@ -150,7 +158,7 @@ export function UsersModule() {
       sub_role: 'Site Admin / Site In-Charge',
       password: '',
       worker_id: '',
-      location_ids: [],
+      work_order_ids: [],
       is_active: true,
       can_view_full_bank_details: false,
     });
@@ -159,7 +167,7 @@ export function UsersModule() {
 
   function openEdit(u: UserRow) {
     setEditing(u);
-    const assigned = managerLocations.filter((m) => m.manager_id === u.id).map((m) => m.location_id);
+    const assigned = userWorkOrders.filter((w) => w.user_id === u.id).map((w) => w.contract_id);
     setForm({
       full_name: u.full_name,
       email: u.email,
@@ -168,7 +176,7 @@ export function UsersModule() {
       sub_role: u.sub_role || defaultSubRoleFor(u.role),
       password: '',
       worker_id: u.worker_id ? String(u.worker_id) : '',
-      location_ids: assigned,
+      work_order_ids: assigned,
       is_active: Boolean(u.is_active),
       can_view_full_bank_details: u.role === 'admin' ? true : Boolean(u.can_view_full_bank_details),
     });
@@ -176,32 +184,32 @@ export function UsersModule() {
   }
 
   function openRecoverModal(u: UserRow) {
-    const assigned = managerLocations.filter((m) => m.manager_id === u.id).map((m) => m.location_id);
+    const assigned = userWorkOrders.filter((w) => w.user_id === u.id).map((w) => w.contract_id);
     setRecoverTarget(u);
     setRecoverForm({
       new_password: '',
       role: u.role,
       worker_id: u.worker_id ? String(u.worker_id) : '',
-      location_ids: assigned,
+      work_order_ids: assigned,
       reason: '',
     });
   }
 
-  function toggleLocation(locId: number) {
+  function toggleWorkOrder(contractId: number) {
     setForm((prev) => ({
       ...prev,
-      location_ids: prev.location_ids.includes(locId)
-        ? prev.location_ids.filter((id) => id !== locId)
-        : [...prev.location_ids, locId],
+      work_order_ids: prev.work_order_ids.includes(contractId)
+        ? prev.work_order_ids.filter((id) => id !== contractId)
+        : [...prev.work_order_ids, contractId],
     }));
   }
 
-  function toggleRecoverLocation(locId: number) {
+  function toggleRecoverWorkOrder(contractId: number) {
     setRecoverForm((prev) => ({
       ...prev,
-      location_ids: prev.location_ids.includes(locId)
-        ? prev.location_ids.filter((id) => id !== locId)
-        : [...prev.location_ids, locId],
+      work_order_ids: prev.work_order_ids.includes(contractId)
+        ? prev.work_order_ids.filter((id) => id !== contractId)
+        : [...prev.work_order_ids, contractId],
     }));
   }
 
@@ -232,7 +240,7 @@ export function UsersModule() {
                 ? form.can_view_full_bank_details
                 : false,
             worker_id: nextWorkerId,
-            location_ids: form.role === 'manager' ? form.location_ids : [],
+            work_order_ids: form.role === 'manager' ? form.work_order_ids : [],
             clear_fields,
             ...(form.password ? { new_password: form.password } : {}),
           },
@@ -255,7 +263,7 @@ export function UsersModule() {
                 ? form.can_view_full_bank_details
                 : false,
             worker_id: form.role === 'staff' && form.worker_id ? Number(form.worker_id) : null,
-            location_ids: form.role === 'manager' ? form.location_ids : [],
+            work_order_ids: form.role === 'manager' ? form.work_order_ids : [],
           },
         });
         setSuccess(`Created ${getRoleLabel(form.role)} account for ${form.full_name}`);
@@ -282,7 +290,7 @@ export function UsersModule() {
         body: {
           role: recoverForm.role,
           worker_id: recoverForm.role === 'staff' && recoverForm.worker_id ? Number(recoverForm.worker_id) : null,
-          location_ids: recoverForm.role === 'manager' ? recoverForm.location_ids : [],
+          work_order_ids: recoverForm.role === 'manager' ? recoverForm.work_order_ids : [],
           reason: recoverForm.reason.trim() || undefined,
           ...(recoverForm.new_password ? { new_password: recoverForm.new_password } : {}),
         },
@@ -359,7 +367,7 @@ export function UsersModule() {
     <div className="space-y-5">
       <SectionHeader
         title="User Accounts & Old Account Recovery"
-        subtitle="Create, edit, deactivate, and recover Admin, Staff, HR, and Worker login accounts, assign locations, and link worker profiles."
+        subtitle="Create, edit, deactivate, and recover unlimited Admin, Staff, HR, Supervisor, and Worker accounts, and assign Work Orders."
         actions={
           <button type="button" onClick={openCreate} className={primaryBtnCls}>
             <Plus className="w-4 h-4" />
@@ -453,7 +461,7 @@ export function UsersModule() {
                   <th className="py-3 px-4">Full Name</th>
                   <th className="py-3 px-4">Email &amp; Mobile</th>
                   <th className="py-3 px-4">Role Portal</th>
-                  <th className="py-3 px-4">Assigned Locations / Worker Link</th>
+                  <th className="py-3 px-4">Assigned Work Orders / Worker Link</th>
                   <th className="py-3 px-4">Status</th>
                   <th className="py-3 px-4 text-right">Actions</th>
                 </tr>
@@ -471,8 +479,8 @@ export function UsersModule() {
                       {u.sub_role && <div className="text-xs text-[#0B4EA2]">{u.sub_role}</div>}
                     </td>
                     <td className="py-3 px-4 text-xs text-slate-600">
-                      {u.role === 'admin' && 'All Company Locations'}
-                      {u.role === 'manager' && (u.assigned_locations || 'No locations assigned yet')}
+                      {u.role === 'admin' && 'All Company Work Orders'}
+                      {u.role === 'manager' && (u.assigned_work_orders || 'No work orders assigned yet')}
                       {u.role === 'staff' && (u.worker_name ? `Worker: ${u.worker_name}` : 'Unlinked worker profile')}
                     </td>
                     <td className="py-3 px-4">
@@ -522,7 +530,7 @@ export function UsersModule() {
                   <th className="py-3 px-4">Full Name</th>
                   <th className="py-3 px-4">Email &amp; Mobile</th>
                   <th className="py-3 px-4">Previous Role</th>
-                  <th className="py-3 px-4">Locations / Worker Link</th>
+                  <th className="py-3 px-4">Assigned Work Orders / Worker Link</th>
                   <th className="py-3 px-4">Last Updated</th>
                   <th className="py-3 px-4 text-right">Recovery Action</th>
                 </tr>
@@ -540,8 +548,8 @@ export function UsersModule() {
                     </td>
                     <td className="py-3 px-4 text-slate-700 font-medium">{getRoleLabel(u.role)}</td>
                     <td className="py-3 px-4 text-xs text-slate-600">
-                      {u.role === 'admin' && 'All Company Locations'}
-                      {u.role === 'manager' && (u.assigned_locations || 'No locations assigned')}
+                      {u.role === 'admin' && 'All Company Work Orders'}
+                      {u.role === 'manager' && (u.assigned_work_orders || 'No work orders assigned')}
                       {u.role === 'staff' && (u.worker_name ? `Worker: ${u.worker_name}` : 'Unlinked worker profile')}
                     </td>
                     <td className="py-3 px-4 font-mono text-xs text-slate-500 whitespace-nowrap">
@@ -736,20 +744,24 @@ export function UsersModule() {
 
           {form.role === 'manager' && (
             <div>
-              <label className={labelCls}>Assign Locations to Staff</label>
-              {locations.length === 0 ? (
-                <p className="text-xs text-slate-500">Create locations first to assign them to this staff member.</p>
+              <div className="flex items-center justify-between mb-1">
+                <label className={labelCls}>Assign Work Orders (Unlimited — Many Work Orders Allowed)</label>
+                <span className="text-xs font-mono text-[#0B4EA2] font-semibold">{form.work_order_ids.length} selected</span>
+              </div>
+              {contracts.length === 0 ? (
+                <p className="text-xs text-slate-500">Create Work Orders in Contracts &amp; Work Orders first to assign them to this Staff / HR / Supervisor.</p>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-40 overflow-y-auto border border-slate-200 rounded-md p-3">
-                  {locations.map((loc) => (
-                    <label key={loc.id} className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                <div className="grid grid-cols-1 gap-1.5 max-h-44 overflow-y-auto border border-slate-200 rounded-md p-3">
+                  {contracts.map((c) => (
+                    <label key={c.id} className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer py-0.5">
                       <input
                         type="checkbox"
-                        checked={form.location_ids.includes(loc.id)}
-                        onChange={() => toggleLocation(loc.id)}
+                        checked={form.work_order_ids.includes(c.id)}
+                        onChange={() => toggleWorkOrder(c.id)}
                         className="rounded border-slate-300"
                       />
-                      <span className="truncate">{loc.name}</span>
+                      <span className="font-mono font-semibold text-slate-900">{c.work_order_number}</span>
+                      <span className="truncate text-slate-600">— {c.client_name} ({c.location_name})</span>
                     </label>
                   ))}
                 </div>
@@ -840,20 +852,21 @@ export function UsersModule() {
 
           {recoverForm.role === 'manager' && (
             <div>
-              <label className={labelCls}>Assigned Locations for Staff</label>
-              {locations.length === 0 ? (
-                <p className="text-xs text-slate-500">No project locations created yet.</p>
+              <label className={labelCls}>Assigned Work Orders (Unlimited)</label>
+              {contracts.length === 0 ? (
+                <p className="text-xs text-slate-500">No active Work Orders created yet.</p>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-36 overflow-y-auto border border-slate-200 rounded-md p-3">
-                  {locations.map((loc) => (
-                    <label key={loc.id} className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                <div className="grid grid-cols-1 gap-1.5 max-h-40 overflow-y-auto border border-slate-200 rounded-md p-3">
+                  {contracts.map((c) => (
+                    <label key={c.id} className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer py-0.5">
                       <input
                         type="checkbox"
-                        checked={recoverForm.location_ids.includes(loc.id)}
-                        onChange={() => toggleRecoverLocation(loc.id)}
+                        checked={recoverForm.work_order_ids.includes(c.id)}
+                        onChange={() => toggleRecoverWorkOrder(c.id)}
                         className="rounded border-slate-300"
                       />
-                      <span className="truncate">{loc.name}</span>
+                      <span className="font-mono font-semibold text-slate-900">{c.work_order_number}</span>
+                      <span className="truncate text-slate-600">— {c.client_name} ({c.location_name})</span>
                     </label>
                   ))}
                 </div>
@@ -923,7 +936,6 @@ interface LocationRow {
 export function LocationsModule({ user }: { user: AuthUser }) {
   const isAdmin = user.role === 'admin';
   const [locations, setLocations] = useState<LocationRow[]>([]);
-  const [managers, setManagers] = useState<Array<{ id: number; full_name: string; email: string; sub_role?: string }>>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -931,13 +943,10 @@ export function LocationsModule({ user }: { user: AuthUser }) {
   const [editing, setEditing] = useState<LocationRow | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<LocationRow | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [staffSearch, setStaffSearch] = useState('');
-  const [staffDropdownOpen, setStaffDropdownOpen] = useState(false);
   const [form, setForm] = useState({
     name: '',
     address: '',
     work_type: 'Multiple' as LocationRow['work_type'],
-    staff_ids: [] as number[],
   });
 
   async function loadLocations() {
@@ -945,10 +954,8 @@ export function LocationsModule({ user }: { user: AuthUser }) {
     try {
       const res = await apiFetch<{
         locations: LocationRow[];
-        managers: Array<{ id: number; full_name: string; email: string; sub_role?: string }>;
       }>('/api/locations');
       setLocations(res.locations || []);
-      setManagers(res.managers || []);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load locations');
     } finally {
@@ -962,71 +969,41 @@ export function LocationsModule({ user }: { user: AuthUser }) {
 
   function openCreate() {
     setEditing(null);
-    setStaffSearch('');
-    setStaffDropdownOpen(false);
-    setForm({ name: '', address: '', work_type: 'Multiple', staff_ids: [] });
+    setForm({ name: '', address: '', work_type: 'Multiple' });
     setModalOpen(true);
   }
 
   function openEdit(l: LocationRow) {
     setEditing(l);
-    setStaffSearch('');
-    setStaffDropdownOpen(false);
-    const existingIds =
-      l.assigned_staff && l.assigned_staff.length > 0
-        ? l.assigned_staff.map((s) => s.id)
-        : l.manager_id
-        ? [l.manager_id]
-        : [];
     setForm({
       name: l.name,
       address: l.address,
       work_type: l.work_type,
-      staff_ids: existingIds,
     });
     setModalOpen(true);
-  }
-
-  function toggleStaffAssignment(staffId: number) {
-    setForm((prev) => {
-      if (prev.staff_ids.includes(staffId)) {
-        return { ...prev, staff_ids: prev.staff_ids.filter((id) => id !== staffId) };
-      }
-      return { ...prev, staff_ids: [...prev.staff_ids, staffId] };
-    });
   }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError('');
     try {
-      const clear_fields: string[] = [];
-      if (editing) {
-        const hadStaff = (editing.assigned_staff && editing.assigned_staff.length > 0) || Boolean(editing.manager_id);
-        if (hadStaff && form.staff_ids.length === 0) {
-          clear_fields.push('staff_ids', 'manager_id');
-        }
-      }
       const payload = {
         name: form.name,
         address: form.address,
         work_type: form.work_type,
-        staff_ids: form.staff_ids,
-        manager_id: form.staff_ids[0] ?? null,
-        clear_fields,
       };
       if (editing) {
         await apiFetch(`/api/locations/${editing.id}`, {
           method: 'PUT',
           body: payload,
         });
-        setSuccess(`Updated location "${form.name}" (${form.staff_ids.length} Staff assigned)`);
+        setSuccess(`Updated location "${form.name}"`);
       } else {
         await apiFetch('/api/locations', {
           method: 'POST',
           body: payload,
         });
-        setSuccess(`Created location "${form.name}" (${form.staff_ids.length} Staff assigned)`);
+        setSuccess(`Created location "${form.name}"`);
       }
       setModalOpen(false);
       await loadLocations();
@@ -1060,8 +1037,8 @@ export function LocationsModule({ user }: { user: AuthUser }) {
         title="Location Management"
         subtitle={
           isAdmin
-            ? 'Manage unlimited project locations, work classifications, and assigned site staff.'
-            : 'Project locations assigned to your Staff account by the Administrator.'
+            ? 'Manage project sites and work classifications. Staff, HR, and Supervisors are assigned strictly Work Order–wise (not location-wise).'
+            : 'Project sites linked to your assigned Work Orders.'
         }
         actions={
           isAdmin && (
@@ -1083,8 +1060,8 @@ export function LocationsModule({ user }: { user: AuthUser }) {
           title="No project locations configured"
           description={
             isAdmin
-              ? 'Add your first site location to start registering contracts, workers, attendance, and expenses.'
-              : 'Ask your Administrator to assign project locations to your Staff account.'
+              ? 'Add your first site location to start registering work orders, workers, attendance, and expenses.'
+              : 'Ask your Administrator to assign Work Orders to your account.'
           }
           actionLabel={isAdmin ? 'Add First Location' : undefined}
           onAction={isAdmin ? openCreate : undefined}
@@ -1097,8 +1074,8 @@ export function LocationsModule({ user }: { user: AuthUser }) {
                 <th className="py-3 px-4">Location Name</th>
                 <th className="py-3 px-4">Address</th>
                 <th className="py-3 px-4">Work Type</th>
-                <th className="py-3 px-4">Assigned Staff (Unlimited)</th>
-                <th className="py-3 px-4 text-right">Contracts</th>
+                <th className="py-3 px-4">Active Team (via Work Orders)</th>
+                <th className="py-3 px-4 text-right">Work Orders</th>
                 <th className="py-3 px-4 text-right">Active Workers</th>
                 {isAdmin && <th className="py-3 px-4 text-right">Actions</th>}
               </tr>
@@ -1114,11 +1091,11 @@ export function LocationsModule({ user }: { user: AuthUser }) {
                       <div>
                         <div className="text-slate-900">{loc.assigned_staff.map((s) => s.full_name).join(' · ')}</div>
                         <div className="text-xs font-mono tabular-nums text-slate-500 mt-0.5">
-                          {loc.assigned_staff.length} Staff assigned
+                          {loc.assigned_staff.length} active via Work Orders
                         </div>
                       </div>
                     ) : (
-                      <span className="text-slate-400">Unassigned</span>
+                      <span className="text-xs text-slate-400">Assign team inside Work Orders</span>
                     )}
                   </td>
                   <td className="py-3 px-4 text-right font-mono tabular-nums">{loc.contract_count}</td>
@@ -1192,110 +1169,9 @@ export function LocationsModule({ user }: { user: AuthUser }) {
             </select>
           </div>
 
-          <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <label className="text-xs font-medium text-slate-700">
-                Assign Staff Members (Admin-Controlled, No Limit)
-              </label>
-              <span className="text-xs font-mono tabular-nums font-semibold text-[#0B4EA2]">
-                {form.staff_ids.length} selected
-              </span>
-            </div>
-            {managers.length === 0 ? (
-              <div className="p-3 text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-md">
-                No active Staff accounts available yet. You can save this location without assignment and assign Staff anytime later.
-              </div>
-            ) : (
-              <div className="space-y-2">
-                <button
-                  type="button"
-                  onClick={() => setStaffDropdownOpen((v) => !v)}
-                  className="w-full flex items-center justify-between gap-2 px-3 py-2 text-sm text-left bg-white border border-slate-300 rounded-md hover:border-[#0B4EA2] transition-colors"
-                >
-                  <span className="truncate text-slate-700">
-                    {form.staff_ids.length === 0
-                      ? 'Select Staff members (optional — leave empty for unassigned)...'
-                      : managers
-                          .filter((m) => form.staff_ids.includes(m.id))
-                          .map((m) => m.full_name)
-                          .join(', ')}
-                  </span>
-                  <span className="text-xs text-[#0B4EA2] font-medium shrink-0">
-                    {staffDropdownOpen ? 'Hide list' : 'Choose Staff'}
-                  </span>
-                </button>
-
-                {staffDropdownOpen && (
-                  <div className="border border-slate-200 rounded-md bg-white overflow-hidden">
-                    <div className="p-2 border-b border-slate-200 bg-slate-50 flex items-center gap-2">
-                      <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <input
-                        type="text"
-                        value={staffSearch}
-                        onChange={(e) => setStaffSearch(e.target.value)}
-                        placeholder="Search Staff by name, email, or role..."
-                        className="w-full text-xs bg-transparent focus:outline-none text-slate-800"
-                      />
-                      {form.staff_ids.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setForm((prev) => ({ ...prev, staff_ids: [] }))}
-                          className="text-xs text-red-700 hover:underline whitespace-nowrap shrink-0"
-                        >
-                          Clear all
-                        </button>
-                      )}
-                    </div>
-                    <div className="divide-y divide-slate-100 max-h-52 overflow-y-auto">
-                      {managers
-                        .filter((m) => {
-                          if (!staffSearch.trim()) return true;
-                          const q = staffSearch.toLowerCase();
-                          return (
-                            m.full_name.toLowerCase().includes(q) ||
-                            m.email.toLowerCase().includes(q) ||
-                            (m.sub_role || '').toLowerCase().includes(q)
-                          );
-                        })
-                        .map((m) => {
-                          const idx = form.staff_ids.indexOf(m.id);
-                          const checked = idx !== -1;
-                          return (
-                            <label
-                              key={m.id}
-                              className={`flex items-center justify-between gap-3 px-3 py-2 text-sm cursor-pointer ${
-                                checked ? 'bg-slate-50' : 'hover:bg-slate-50/70'
-                              }`}
-                            >
-                              <span className="flex items-center gap-2.5 min-w-0">
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() => toggleStaffAssignment(m.id)}
-                                  className="rounded border-slate-300 text-[#0B4EA2] focus:ring-[#0B4EA2]"
-                                />
-                                <span className="min-w-0">
-                                  <span className="block font-medium text-slate-900 truncate">{m.full_name}</span>
-                                  <span className="block text-xs text-slate-500 truncate">
-                                    {m.email}
-                                    {m.sub_role ? ` · ${m.sub_role}` : ''}
-                                  </span>
-                                </span>
-                              </span>
-                              {checked && (
-                                <span className="text-[11px] font-medium text-[#0B4EA2] whitespace-nowrap shrink-0">
-                                  {idx === 0 ? 'Primary' : 'Assigned'}
-                                </span>
-                              )}
-                            </label>
-                          );
-                        })}
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
+          <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-md p-2.5">
+            Note: Staff, HR, and Supervisors are assigned strictly <span className="font-semibold text-slate-700">Work Order–wise</span> in Contracts &amp; Work Orders or Permissions &amp; Assignments.
+          </p>
 
           <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
             <button type="button" onClick={() => setModalOpen(false)} className={secondaryBtnCls}>
@@ -1336,12 +1212,14 @@ interface ContractRow {
   status: string;
   total_billed: number;
   total_received: number;
+  assigned_team?: Array<{ id: number; full_name: string; email: string; designation: string; sub_role?: string }>;
 }
 
 export function ContractsModule({ user }: { user: AuthUser }) {
   const isAdmin = user.role === 'admin';
   const [contracts, setContracts] = useState<ContractRow[]>([]);
   const [locations, setLocations] = useState<LocationOption[]>([]);
+  const [managers, setManagers] = useState<Array<{ id: number; full_name: string; email: string; sub_role?: string }>>([]);
   const [filterLoc, setFilterLoc] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -1350,6 +1228,7 @@ export function ContractsModule({ user }: { user: AuthUser }) {
   const [editing, setEditing] = useState<ContractRow | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ContractRow | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [teamSearch, setTeamSearch] = useState('');
   const [form, setForm] = useState({
     location_id: '',
     work_order_number: '',
@@ -1359,16 +1238,21 @@ export function ContractsModule({ user }: { user: AuthUser }) {
     end_date: TODAY_ISO(),
     description: '',
     status: 'Active',
+    assigned_user_ids: [] as number[],
   });
 
   async function loadAll() {
     setLoading(true);
     try {
       const [cRes, lRes] = await Promise.all([
-        apiFetch<{ contracts: ContractRow[] }>(`/api/contracts${filterLoc ? `?location_id=${filterLoc}` : ''}`),
+        apiFetch<{
+          contracts: ContractRow[];
+          managers?: Array<{ id: number; full_name: string; email: string; sub_role?: string }>;
+        }>(`/api/contracts${filterLoc ? `?location_id=${filterLoc}` : ''}`),
         apiFetch<{ locations: LocationOption[] }>('/api/locations'),
       ]);
       setContracts(cRes.contracts || []);
+      setManagers(cRes.managers || []);
       setLocations(lRes.locations || []);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load contracts');
@@ -1383,6 +1267,7 @@ export function ContractsModule({ user }: { user: AuthUser }) {
 
   function openCreate() {
     setEditing(null);
+    setTeamSearch('');
     setForm({
       location_id: locations[0] ? String(locations[0].id) : '',
       work_order_number: '',
@@ -1392,12 +1277,14 @@ export function ContractsModule({ user }: { user: AuthUser }) {
       end_date: TODAY_ISO(),
       description: '',
       status: 'Active',
+      assigned_user_ids: [],
     });
     setModalOpen(true);
   }
 
   function openEdit(c: ContractRow) {
     setEditing(c);
+    setTeamSearch('');
     setForm({
       location_id: String(c.location_id),
       work_order_number: c.work_order_number,
@@ -1407,8 +1294,18 @@ export function ContractsModule({ user }: { user: AuthUser }) {
       end_date: c.end_date,
       description: c.description || '',
       status: c.status,
+      assigned_user_ids: (c.assigned_team || []).map((m) => m.id),
     });
     setModalOpen(true);
+  }
+
+  function toggleTeamMember(userId: number) {
+    setForm((prev) => ({
+      ...prev,
+      assigned_user_ids: prev.assigned_user_ids.includes(userId)
+        ? prev.assigned_user_ids.filter((id) => id !== userId)
+        : [...prev.assigned_user_ids, userId],
+    }));
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -1422,6 +1319,7 @@ export function ContractsModule({ user }: { user: AuthUser }) {
         ...form,
         location_id: Number(form.location_id),
         contract_value: form.contract_value === '' && editing ? editing.contract_value : Number(form.contract_value) || 0,
+        assigned_user_ids: isAdmin ? form.assigned_user_ids : undefined,
         clear_fields,
       };
       if (editing) {
@@ -1461,7 +1359,7 @@ export function ContractsModule({ user }: { user: AuthUser }) {
     <div className="space-y-5">
       <SectionHeader
         title="Contracts & Work Orders"
-        subtitle="Track unlimited work orders, client contracts, schedules, statuses, and RA billing realizations."
+        subtitle="Track unlimited work orders, assign unlimited Staff, HR & Supervisors per Work Order, and monitor RA billing realizations."
         actions={
           <div className="flex items-center gap-2">
             <select
@@ -1492,7 +1390,7 @@ export function ContractsModule({ user }: { user: AuthUser }) {
       ) : contracts.length === 0 ? (
         <EmptyState
           title="No contracts or work orders yet"
-          description="Create a contract linked to a project location to track work progress, measurements, expenses, and RA bills."
+          description="Create a work order linked to a project location and assign unlimited Staff, HR, and Supervisors."
           actionLabel="Add First Work Order"
           onAction={openCreate}
         />
@@ -1504,6 +1402,7 @@ export function ContractsModule({ user }: { user: AuthUser }) {
                 <th className="py-3 px-4">Work Order #</th>
                 <th className="py-3 px-4">Client / Company</th>
                 <th className="py-3 px-4">Location</th>
+                <th className="py-3 px-4">Assigned Team (Unlimited)</th>
                 <th className="py-3 px-4">Duration</th>
                 {isAdmin && <th className="py-3 px-4 text-right">Contract Value</th>}
                 {isAdmin && <th className="py-3 px-4 text-right">Received / Balance</th>}
@@ -1520,6 +1419,20 @@ export function ContractsModule({ user }: { user: AuthUser }) {
                     {c.description && <div className="text-xs text-slate-500 line-clamp-1">{c.description}</div>}
                   </td>
                   <td className="py-3 px-4 text-slate-600">{c.location_name}</td>
+                  <td className="py-3 px-4 text-xs text-slate-700 max-w-xs">
+                    {c.assigned_team && c.assigned_team.length > 0 ? (
+                      <div>
+                        <div className="text-slate-900 font-medium">
+                          {c.assigned_team.map((m) => `${m.full_name} (${m.designation})`).join(' · ')}
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                          {c.assigned_team.length} member(s) assigned
+                        </div>
+                      </div>
+                    ) : (
+                      <span className="text-slate-400">Unassigned</span>
+                    )}
+                  </td>
                   <td className="py-3 px-4 font-mono text-xs text-slate-600 whitespace-nowrap">
                     {c.start_date} to {c.end_date}
                   </td>
@@ -1670,13 +1583,88 @@ export function ContractsModule({ user }: { user: AuthUser }) {
           <div>
             <label className={labelCls}>Scope &amp; Description</label>
             <textarea
-              rows={3}
+              rows={2}
               value={form.description}
               onChange={(e) => setForm({ ...form, description: e.target.value })}
               placeholder="Industrial epoxy painting, scaffolding erection, manpower supply..."
               className={inputCls}
             />
           </div>
+
+          {isAdmin && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-semibold text-slate-700">
+                  Assign Staff, HR &amp; Supervisors (Unlimited)
+                </label>
+                <span className="text-xs font-mono font-semibold text-[#0B4EA2]">
+                  {form.assigned_user_ids.length} selected
+                </span>
+              </div>
+              {managers.length === 0 ? (
+                <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-md p-2.5">
+                  No active Staff, HR, or Supervisor accounts yet. You can create accounts in User Accounts and assign them anytime.
+                </p>
+              ) : (
+                <div className="border border-slate-200 rounded-md overflow-hidden">
+                  <div className="p-2 border-b border-slate-200 bg-slate-50 flex items-center gap-2">
+                    <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <input
+                      type="text"
+                      value={teamSearch}
+                      onChange={(e) => setTeamSearch(e.target.value)}
+                      placeholder="Search Staff, HR, or Supervisor..."
+                      className="w-full text-xs bg-transparent focus:outline-none text-slate-800"
+                    />
+                    {form.assigned_user_ids.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setForm((prev) => ({ ...prev, assigned_user_ids: [] }))}
+                        className="text-xs text-red-700 hover:underline whitespace-nowrap shrink-0"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <div className="divide-y divide-slate-100 max-h-40 overflow-y-auto">
+                    {managers
+                      .filter((m) => {
+                        if (!teamSearch.trim()) return true;
+                        const q = teamSearch.toLowerCase();
+                        return (
+                          m.full_name.toLowerCase().includes(q) ||
+                          m.email.toLowerCase().includes(q) ||
+                          (m.sub_role || '').toLowerCase().includes(q)
+                        );
+                      })
+                      .map((m) => {
+                        const checked = form.assigned_user_ids.includes(m.id);
+                        return (
+                          <label
+                            key={m.id}
+                            className={`flex items-center justify-between gap-2 px-3 py-2 text-xs cursor-pointer ${
+                              checked ? 'bg-blue-50/60' : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleTeamMember(m.id)}
+                                className="rounded border-slate-300 text-[#0B4EA2]"
+                              />
+                              <span className="truncate font-medium text-slate-900">{m.full_name}</span>
+                              <span className="truncate text-slate-500">({m.sub_role || 'Staff'})</span>
+                            </span>
+                            {checked && <span className="text-[11px] font-semibold text-[#0B4EA2] shrink-0">Assigned</span>}
+                          </label>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
             <button type="button" onClick={() => setModalOpen(false)} className={secondaryBtnCls}>

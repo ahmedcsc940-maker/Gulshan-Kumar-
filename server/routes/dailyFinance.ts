@@ -153,16 +153,22 @@ dailyFinanceRouter.post(
       return;
     }
 
-    const locId = location_id ? Number(location_id) : null;
+    let locId = location_id ? Number(location_id) : null;
     const conId = contract_id ? Number(contract_id) : null;
-
-    if (req.user!.role !== 'admin') {
-      if (!locId || !canAccessLocation(req.user!, locId)) {
-        res.status(403).json({ error: 'You must select an assigned location for daily credit entries' });
+    if (conId) {
+      const woRow = db
+        .prepare(`SELECT location_id FROM contracts WHERE id = ? AND is_deleted = 0`)
+        .get(conId) as { location_id: number } | undefined;
+      if (!woRow) {
+        res.status(404).json({ error: 'Selected work order not found' });
         return;
       }
-      if (!canAccessContract(req.user!, conId, locId)) {
-        res.status(403).json({ error: 'You are restricted to your assigned work orders for this location' });
+      locId = woRow.location_id;
+    }
+
+    if (req.user!.role !== 'admin') {
+      if (!conId || !canAccessContract(req.user!, conId, locId)) {
+        res.status(403).json({ error: 'You must select one of your assigned Work Orders for daily credit entries' });
         return;
       }
     }
@@ -292,8 +298,14 @@ dailyFinanceRouter.put(
 
     const body = (req.body ?? {}) as Record<string, unknown>;
     const nextDate = String(body.credit_date || existing.credit_date).trim();
-    const nextLocId = body.location_id !== undefined ? (body.location_id ? Number(body.location_id) : null) : existing.location_id;
+    let nextLocId = body.location_id !== undefined ? (body.location_id ? Number(body.location_id) : null) : existing.location_id;
     const nextConId = body.contract_id !== undefined ? (body.contract_id ? Number(body.contract_id) : null) : existing.contract_id;
+    if (nextConId) {
+      const woRow = db
+        .prepare(`SELECT location_id FROM contracts WHERE id = ? AND is_deleted = 0`)
+        .get(nextConId) as { location_id: number } | undefined;
+      if (woRow) nextLocId = woRow.location_id;
+    }
     const nextFrom = String(body.received_from ?? existing.received_from).trim().slice(0, 160);
     const nextCat = String(body.category ?? existing.category).trim().slice(0, 60);
     const nextDesc = String(body.description ?? existing.description).trim().slice(0, 500);
@@ -306,8 +318,8 @@ dailyFinanceRouter.put(
       res.status(400).json({ error: 'Date, Received From, Category, and positive amount are required' });
       return;
     }
-    if (req.user!.role !== 'admin' && (!nextLocId || !canAccessContract(req.user!, nextConId, nextLocId))) {
-      res.status(403).json({ error: 'Not authorized for target location or work order' });
+    if (req.user!.role !== 'admin' && (!nextConId || !canAccessContract(req.user!, nextConId, nextLocId))) {
+      res.status(403).json({ error: 'Not authorized for target work order' });
       return;
     }
 

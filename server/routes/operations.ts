@@ -79,11 +79,12 @@ operationsRouter.get('/locations', requireAuth, (req: AuthedRequest, res) => {
 
   const assignedLinks = db
     .prepare(
-      `SELECT lm.location_id, u.id, u.full_name, u.email, u.sub_role
-       FROM location_managers lm
-       JOIN users u ON u.id = lm.manager_id
-       WHERE u.is_active = 1
-       ORDER BY lm.assigned_at ASC, u.full_name ASC`
+      `SELECT DISTINCT c.location_id, u.id, u.full_name, u.email, u.sub_role
+       FROM work_order_assignments wa
+       JOIN contracts c ON c.id = wa.contract_id
+       JOIN users u ON u.id = wa.user_id
+       WHERE wa.is_active = 1 AND c.is_deleted = 0 AND u.is_active = 1
+       ORDER BY u.full_name ASC`
     )
     .all() as Array<{ location_id: number; id: number; full_name: string; email: string; sub_role: string }>;
 
@@ -99,8 +100,7 @@ operationsRouter.get('/locations', requireAuth, (req: AuthedRequest, res) => {
     return {
       ...loc,
       assigned_staff: assigned,
-      manager_name:
-        assigned.length > 0 ? assigned.map((s) => s.full_name).join(', ') : loc.manager_name || null,
+      manager_name: assigned.length > 0 ? assigned.map((s) => s.full_name).join(', ') : null,
     };
   });
 
@@ -114,25 +114,45 @@ operationsRouter.get('/locations', requireAuth, (req: AuthedRequest, res) => {
   res.json({ locations, managers });
 });
 
-function parseLocationStaffIds(body: Record<string, unknown>): { staffIds: number[]; error?: string } {
-  let rawList: unknown[] = [];
-  if (Array.isArray(body.staff_ids)) {
-    rawList = body.staff_ids;
-  } else if (body.manager_id) {
-    rawList = [body.manager_id];
-  }
-  const uniqueIds = Array.from(
-    new Set(rawList.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0))
+function syncContractTeamAssignments(
+  contractId: number,
+  locationId: number,
+  userIds: unknown[],
+  assignedBy: number | null
+): number {
+  const validUserIds = Array.from(
+    new Set(userIds.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0))
   );
-  for (const uid of uniqueIds) {
-    const u = db
-      .prepare(`SELECT id, role, is_active FROM users WHERE id = ?`)
-      .get(uid) as { id: number; role: string; is_active: number } | undefined;
-    if (!u || u.role !== 'manager' || !u.is_active) {
-      return { staffIds: [], error: 'All assigned site members must be active Staff accounts.' };
-    }
+  if (validUserIds.length === 0) {
+    db.prepare(`UPDATE work_order_assignments SET is_active = 0, updated_at = datetime('now') WHERE contract_id = ?`).run(contractId);
+    return 0;
   }
-  return { staffIds: uniqueIds };
+  const ph = validUserIds.map(() => '?').join(',');
+  db.prepare(
+    `UPDATE work_order_assignments SET is_active = 0, updated_at = datetime('now')
+     WHERE contract_id = ? AND user_id NOT IN (${ph})`
+  ).run(contractId, ...validUserIds);
+
+  const getUser = db.prepare(`SELECT id, role, sub_role, is_active FROM users WHERE id = ?`);
+  const upsertWo = db.prepare(
+    `INSERT INTO work_order_assignments (contract_id, location_id, user_id, designation, responsibilities, start_date, is_active, assigned_by)
+     VALUES (?, ?, ?, ?, ?, date('now'), 1, ?)
+     ON CONFLICT(contract_id, user_id) DO UPDATE SET
+       location_id = excluded.location_id,
+       designation = excluded.designation,
+       is_active = 1,
+       updated_at = datetime('now')`
+  );
+  let count = 0;
+  for (const uid of validUserIds) {
+    const u = getUser.get(uid) as { id: number; role: string; sub_role: string; is_active: number } | undefined;
+    if (!u || u.role !== 'manager' || !u.is_active) continue;
+    const sr = u.sub_role || '';
+    const desig = /\bsupervisor\b/i.test(sr) ? 'Supervisor' : /\bhr\b|human\s*resource/i.test(sr) ? 'HR' : 'Staff';
+    upsertWo.run(contractId, locationId, uid, desig, sr || desig, assignedBy);
+    count++;
+  }
+  return count;
 }
 
 operationsRouter.post('/locations', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
@@ -142,44 +162,20 @@ operationsRouter.post('/locations', requireAuth, requireRole('admin'), (req: Aut
     return;
   }
 
-  const parsedStaff = parseLocationStaffIds(req.body ?? {});
-  if (parsedStaff.error) {
-    res.status(400).json({ error: parsedStaff.error });
-    return;
-  }
-  const primaryManagerId = parsedStaff.staffIds[0] ?? null;
-
-  const locId = db.transaction(() => {
-    const info = db
-      .prepare(
-        `INSERT INTO locations (name, address, work_type, manager_id, created_by)
-         VALUES (?, ?, ?, ?, ?)`
-      )
-      .run(String(name).trim(), String(address).trim(), work_type, primaryManagerId, req.user!.id);
-    const id = Number(info.lastInsertRowid);
-    const insertStaff = db.prepare(`INSERT OR IGNORE INTO location_managers (location_id, manager_id) VALUES (?, ?)`);
-    const getSubRole = db.prepare(`SELECT sub_role FROM users WHERE id = ?`);
-    const upsertAssign = db.prepare(
-      `INSERT INTO location_assignments (location_id, user_id, designation, responsibilities, start_date, is_active, assigned_by)
-       VALUES (?, ?, ?, ?, date('now'), 1, ?)
-       ON CONFLICT(location_id, user_id) DO UPDATE SET is_active = 1, updated_at = datetime('now')`
-    );
-    for (const staffId of parsedStaff.staffIds) {
-      insertStaff.run(id, staffId);
-      const u = getSubRole.get(staffId) as { sub_role?: string } | undefined;
-      const sr = u?.sub_role || '';
-      const desig = /\bsupervisor\b/i.test(sr) ? 'Supervisor' : /\bhr\b|human\s*resource/i.test(sr) ? 'HR' : 'Staff';
-      upsertAssign.run(id, staffId, desig, sr, req.user!.id);
-    }
-    return id;
-  })();
+  const info = db
+    .prepare(
+      `INSERT INTO locations (name, address, work_type, manager_id, created_by)
+       VALUES (?, ?, ?, NULL, ?)`
+    )
+    .run(String(name).trim(), String(address).trim(), work_type, req.user!.id);
+  const locId = Number(info.lastInsertRowid);
 
   logActivity(
     req.user,
     'LOCATION_CREATED',
     'Locations',
     locId,
-    `Created location "${name}" (${work_type}) with ${parsedStaff.staffIds.length} assigned Staff`
+    `Created location "${name}" (${work_type})`
   );
   res.status(201).json({ id: locId });
 });
@@ -211,66 +207,14 @@ operationsRouter.put('/locations/:id', requireAuth, requireRole('admin'), (req: 
     return;
   }
 
-  const staffUpdateRequested =
-    Object.prototype.hasOwnProperty.call(body, 'staff_ids') ||
-    Object.prototype.hasOwnProperty.call(body, 'manager_id') ||
-    clearFields.has('staff_ids');
+  db.prepare(
+    `UPDATE locations
+     SET name = ?, address = ?, work_type = ?, is_active = ?,
+         updated_by = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(nextName, nextAddress, nextWorkType, nextIsActive, req.user!.id, locId);
 
-  let nextStaffIds: number[] | null = null;
-  let nextPrimaryManagerId = existing.manager_id;
-  if (staffUpdateRequested) {
-    const parsedStaff = parseLocationStaffIds(body);
-    if (parsedStaff.error) {
-      res.status(400).json({ error: parsedStaff.error });
-      return;
-    }
-    nextStaffIds = parsedStaff.staffIds;
-    nextPrimaryManagerId = parsedStaff.staffIds[0] ?? null;
-  }
-
-  db.transaction(() => {
-    db.prepare(
-      `UPDATE locations
-       SET name = ?, address = ?, work_type = ?, manager_id = ?, is_active = ?,
-           updated_by = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(nextName, nextAddress, nextWorkType, nextPrimaryManagerId, nextIsActive, req.user!.id, locId);
-
-    if (nextStaffIds !== null) {
-      db.prepare(`DELETE FROM location_managers WHERE location_id = ?`).run(locId);
-      if (nextStaffIds.length === 0) {
-        db.prepare(`UPDATE location_assignments SET is_active = 0, updated_at = datetime('now') WHERE location_id = ?`).run(locId);
-      } else {
-        const ph = nextStaffIds.map(() => '?').join(',');
-        db.prepare(
-          `UPDATE location_assignments SET is_active = 0, updated_at = datetime('now')
-           WHERE location_id = ? AND user_id NOT IN (${ph})`
-        ).run(locId, ...nextStaffIds);
-      }
-      const insertStaff = db.prepare(`INSERT OR IGNORE INTO location_managers (location_id, manager_id) VALUES (?, ?)`);
-      const getSubRole = db.prepare(`SELECT sub_role FROM users WHERE id = ?`);
-      const upsertAssign = db.prepare(
-        `INSERT INTO location_assignments (location_id, user_id, designation, responsibilities, start_date, is_active, assigned_by)
-         VALUES (?, ?, ?, ?, date('now'), 1, ?)
-         ON CONFLICT(location_id, user_id) DO UPDATE SET is_active = 1, updated_at = datetime('now')`
-      );
-      for (const staffId of nextStaffIds) {
-        insertStaff.run(locId, staffId);
-        const u = getSubRole.get(staffId) as { sub_role?: string } | undefined;
-        const sr = u?.sub_role || '';
-        const desig = /\bsupervisor\b/i.test(sr) ? 'Supervisor' : /\bhr\b|human\s*resource/i.test(sr) ? 'HR' : 'Staff';
-        upsertAssign.run(locId, staffId, desig, sr, req.user!.id);
-      }
-    }
-  })();
-
-  logActivity(
-    req.user,
-    'LOCATION_UPDATED',
-    'Locations',
-    locId,
-    `Updated location "${nextName}"${nextStaffIds !== null ? ` (${nextStaffIds.length} Staff assigned)` : ''}`
-  );
+  logActivity(req.user, 'LOCATION_UPDATED', 'Locations', locId, `Updated location "${nextName}"`);
   res.json({ ok: true });
 });
 
@@ -323,7 +267,7 @@ operationsRouter.get(
     }
 
     const isAdmin = req.user!.role === 'admin';
-    const contracts = db
+    const rawContracts = db
       .prepare(
         `SELECT c.id, c.location_id, c.work_order_number, c.client_name,
                 ${isAdmin ? 'c.contract_value,' : '0 as contract_value,'}
@@ -340,15 +284,61 @@ operationsRouter.get(
          WHERE c.is_deleted = 0 AND l.is_deleted = 0 AND ${scopeClause}${filter}
          ORDER BY c.created_at DESC`
       )
-      .all(...params);
+      .all(...params) as Array<Record<string, unknown> & { id: number }>;
 
-    res.json({ contracts });
+    const teamRows = db
+      .prepare(
+        `SELECT wa.contract_id, u.id, u.full_name, u.email, wa.designation, u.sub_role
+         FROM work_order_assignments wa
+         JOIN users u ON u.id = wa.user_id
+         WHERE wa.is_active = 1 AND u.is_active = 1
+         ORDER BY wa.designation ASC, u.full_name ASC`
+      )
+      .all() as Array<{ contract_id: number; id: number; full_name: string; email: string; designation: string; sub_role: string }>;
+
+    const teamByContract = new Map<
+      number,
+      Array<{ id: number; full_name: string; email: string; designation: string; sub_role: string }>
+    >();
+    for (const row of teamRows) {
+      const list = teamByContract.get(row.contract_id) || [];
+      list.push({
+        id: row.id,
+        full_name: row.full_name,
+        email: row.email,
+        designation: row.designation || 'Staff',
+        sub_role: row.sub_role || '',
+      });
+      teamByContract.set(row.contract_id, list);
+    }
+
+    const contracts = rawContracts.map((c) => ({
+      ...c,
+      assigned_team: teamByContract.get(c.id) || [],
+    }));
+
+    const managers = isAdmin
+      ? db
+          .prepare(`SELECT id, full_name, email, sub_role FROM users WHERE role = 'manager' AND is_active = 1 ORDER BY full_name`)
+          .all()
+      : [];
+
+    res.json({ contracts, managers });
   }
 );
 
 operationsRouter.post('/contracts', requireAuth, requireRole('admin', 'manager'), requirePermission('work_orders_manage'), (req: AuthedRequest, res) => {
-  const { location_id, work_order_number, client_name, contract_value = 0, start_date, end_date, description = '', status = 'Active' } =
-    req.body ?? {};
+  const {
+    location_id,
+    work_order_number,
+    client_name,
+    contract_value = 0,
+    start_date,
+    end_date,
+    description = '',
+    status = 'Active',
+    assigned_user_ids,
+  } = req.body ?? {};
   if (!location_id || !work_order_number || !client_name || !start_date || !end_date) {
     res.status(400).json({ error: 'Location, work order number, client name, start date, and end date are required' });
     return;
@@ -359,24 +349,32 @@ operationsRouter.post('/contracts', requireAuth, requireRole('admin', 'manager')
   }
 
   try {
-    const info = db
-      .prepare(
-        `INSERT INTO contracts (location_id, work_order_number, client_name, contract_value, start_date, end_date, description, status, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        Number(location_id),
-        String(work_order_number).trim(),
-        String(client_name).trim(),
-        Number(contract_value) || 0,
-        String(start_date),
-        String(end_date),
-        String(description).trim(),
-        status,
-        req.user!.id
-      );
-    logActivity(req.user, 'CONTRACT_CREATED', 'Contracts', info.lastInsertRowid, `WO ${work_order_number} (${client_name})`);
-    res.status(201).json({ id: info.lastInsertRowid });
+    const locIdNum = Number(location_id);
+    const createdId = db.transaction(() => {
+      const info = db
+        .prepare(
+          `INSERT INTO contracts (location_id, work_order_number, client_name, contract_value, start_date, end_date, description, status, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          locIdNum,
+          String(work_order_number).trim(),
+          String(client_name).trim(),
+          Number(contract_value) || 0,
+          String(start_date),
+          String(end_date),
+          String(description).trim(),
+          status,
+          req.user!.id
+        );
+      const cid = Number(info.lastInsertRowid);
+      if (req.user!.role === 'admin' && Array.isArray(assigned_user_ids)) {
+        syncContractTeamAssignments(cid, locIdNum, assigned_user_ids, req.user!.id);
+      }
+      return cid;
+    })();
+    logActivity(req.user, 'CONTRACT_CREATED', 'Contracts', createdId, `WO ${work_order_number} (${client_name})`);
+    res.status(201).json({ id: createdId });
   } catch (err: unknown) {
     if (err instanceof Error && err.message.includes('UNIQUE')) {
       res.status(409).json({ error: 'Work order number already exists' });
@@ -453,6 +451,18 @@ operationsRouter.put('/contracts/:id', requireAuth, requireRole('admin', 'manage
         req.user!.id,
         id
       );
+
+      // Keep location_id synchronized on existing work order assignments if contract moved locations
+      if (targetLocationId !== existing.location_id) {
+        db.prepare(`UPDATE work_order_assignments SET location_id = ?, updated_at = datetime('now') WHERE contract_id = ?`).run(
+          targetLocationId,
+          id
+        );
+      }
+
+      if (req.user!.role === 'admin' && Array.isArray(body.assigned_user_ids)) {
+        syncContractTeamAssignments(id, targetLocationId, body.assigned_user_ids, req.user!.id);
+      }
     })();
     logActivity(req.user, 'CONTRACT_UPDATED', 'Contracts', id, `Updated WO ${nextWo}`);
     res.json({ ok: true });

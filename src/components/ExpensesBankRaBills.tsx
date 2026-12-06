@@ -1310,14 +1310,14 @@ export function ExpensesModule({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className={labelCls}>Location {!isAdmin ? '(Required)' : ''}</label>
+              <label className={labelCls}>Location {!isAdmin ? '(Auto-linked to WO)' : ''}</label>
               <select
                 required={!isAdmin}
                 value={form.location_id}
                 onChange={(e) => setForm({ ...form, location_id: e.target.value, contract_id: '' })}
                 className={inputCls}
               >
-                <option value="">{isAdmin ? '-- Company General --' : '-- Select Assigned Location --'}</option>
+                <option value="">{isAdmin ? '-- Company General --' : '-- Select Site --'}</option>
                 {locations.map((l) => (
                   <option key={l.id} value={l.id}>
                     {l.name}
@@ -1326,14 +1326,23 @@ export function ExpensesModule({
               </select>
             </div>
             <div>
-              <label className={labelCls}>Contract (Optional)</label>
+              <label className={labelCls}>Work Order {!isAdmin ? '(Required)' : '(Optional)'}</label>
               <select
+                required={!isAdmin}
                 value={form.contract_id}
-                onChange={(e) => setForm({ ...form, contract_id: e.target.value })}
+                onChange={(e) => {
+                  const cid = e.target.value;
+                  const matched = contracts.find((c) => String(c.id) === cid);
+                  setForm({
+                    ...form,
+                    contract_id: cid,
+                    location_id: matched ? String(matched.location_id) : form.location_id,
+                  });
+                }}
                 className={inputCls}
               >
-                <option value="">-- Site-Level Expense --</option>
-                {filteredContracts.map((c) => (
+                <option value="">{isAdmin ? '-- Site-Level Expense --' : '-- Select Assigned Work Order --'}</option>
+                {(form.location_id ? filteredContracts : contracts).map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.work_order_number}
                   </option>

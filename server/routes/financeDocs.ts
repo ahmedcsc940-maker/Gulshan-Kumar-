@@ -709,15 +709,21 @@ financeDocsRouter.post(
       return;
     }
 
-    const locId = location_id ? Number(location_id) : null;
+    let locId = location_id ? Number(location_id) : null;
     const conId = contract_id ? Number(contract_id) : null;
-    if (req.user!.role === 'manager') {
-      if (!locId || !canAccessLocation(req.user!, locId)) {
-        res.status(403).json({ error: 'You must select an assigned location for expenses' });
+    if (conId) {
+      const woRow = db
+        .prepare(`SELECT location_id FROM contracts WHERE id = ? AND is_deleted = 0`)
+        .get(conId) as { location_id: number } | undefined;
+      if (!woRow) {
+        res.status(404).json({ error: 'Selected work order not found' });
         return;
       }
-      if (!canAccessContract(req.user!, conId, locId)) {
-        res.status(403).json({ error: 'You are restricted to your assigned work orders for this location' });
+      locId = woRow.location_id;
+    }
+    if (req.user!.role === 'manager') {
+      if (!conId || !canAccessContract(req.user!, conId, locId)) {
+        res.status(403).json({ error: 'You must select one of your assigned Work Orders for expenses' });
         return;
       }
     }
@@ -872,8 +878,14 @@ financeDocsRouter.put(
     }
 
     const clearFields = parseClearFields(body);
-    const targetLocId = mergeNullableId(body.location_id, existing.location_id, 'location_id', clearFields);
+    let targetLocId = mergeNullableId(body.location_id, existing.location_id, 'location_id', clearFields);
     const targetContractId = mergeNullableId(body.contract_id, existing.contract_id, 'contract_id', clearFields);
+    if (targetContractId) {
+      const woRow = db
+        .prepare(`SELECT location_id FROM contracts WHERE id = ? AND is_deleted = 0`)
+        .get(targetContractId) as { location_id: number } | undefined;
+      if (woRow) targetLocId = woRow.location_id;
+    }
     const nextDate = mergeText(body.expense_date, existing.expense_date, 'expense_date', clearFields, { required: true });
     const nextCategory = normalizeExpenseCategory(body.category) || existing.category;
     const nextVendor = mergeText(body.vendor_name, existing.vendor_name, 'vendor_name', clearFields);
@@ -889,8 +901,8 @@ financeDocsRouter.put(
       res.status(400).json({ error: 'Date, valid category, description, and positive amount are required' });
       return;
     }
-    if (req.user!.role === 'manager' && (!targetLocId || !canAccessContract(req.user!, targetContractId, targetLocId))) {
-      res.status(403).json({ error: 'You can only assign expenses to your assigned sites and work orders' });
+    if (req.user!.role === 'manager' && (!targetContractId || !canAccessContract(req.user!, targetContractId, targetLocId))) {
+      res.status(403).json({ error: 'You can only assign expenses to your assigned Work Orders' });
       return;
     }
 

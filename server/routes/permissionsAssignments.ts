@@ -18,9 +18,9 @@ import {
 
 export const permissionsAssignmentsRouter = Router();
 
-// All endpoints in this router are strictly Admin-only.
-// Staff, HR, and Supervisors can NEVER call or bypass these routes.
-permissionsAssignmentsRouter.use(requireAuth, requireRole('admin'));
+// All endpoints in this router live under /admin/* and are strictly Admin-only.
+// Scoped to '/admin' so sibling /api routers (such as dailyFinanceRouter) are never intercepted.
+permissionsAssignmentsRouter.use('/admin', requireAuth, requireRole('admin'));
 
 function inferDesignation(subRole: string): 'Staff' | 'HR' | 'Supervisor' {
   const s = (subRole || '').toLowerCase();
@@ -594,6 +594,183 @@ permissionsAssignmentsRouter.post('/admin/work-order-assignments', (req: AuthedR
   );
 
   res.status(201).json({ id: assignmentId, ok: true });
+});
+
+// Bulk Work Order assignment:
+// - mode='by_work_order': assign unlimited Staff, HR, and Supervisors to 1 Work Order
+// - mode='by_user': assign unlimited Work Orders to 1 Staff, HR, or Supervisor
+permissionsAssignmentsRouter.post('/admin/work-order-assignments/bulk', (req: AuthedRequest, res) => {
+  const {
+    mode,
+    contract_id,
+    user_id,
+    user_ids = [],
+    contract_ids = [],
+    responsibilities = '',
+    start_date = '',
+    end_date = '',
+    replace_existing = false,
+  } = req.body ?? {};
+
+  const cleanResp = String(responsibilities || '').trim().slice(0, 500);
+  const cleanEnd = String(end_date || '').trim();
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  if (mode === 'by_work_order') {
+    const cid = Number(contract_id);
+    if (!cid) {
+      res.status(400).json({ error: 'Work Order is required' });
+      return;
+    }
+    const contract = db
+      .prepare(`SELECT id, location_id, work_order_number, start_date FROM contracts WHERE id = ? AND is_deleted = 0`)
+      .get(cid) as { id: number; location_id: number; work_order_number: string; start_date: string } | undefined;
+    if (!contract) {
+      res.status(404).json({ error: 'Work Order not found' });
+      return;
+    }
+
+    const uniqueUserIds = Array.from(
+      new Set(
+        (Array.isArray(user_ids) ? user_ids : [])
+          .map((v) => Number(v))
+          .filter((n) => Number.isInteger(n) && n > 0)
+      )
+    );
+    if (!replace_existing && uniqueUserIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one Staff, HR, or Supervisor to assign' });
+      return;
+    }
+
+    const cleanStart = String(start_date || contract.start_date || todayIso).trim();
+    const savedCount = db.transaction(() => {
+      if (replace_existing) {
+        if (uniqueUserIds.length === 0) {
+          db.prepare(`DELETE FROM work_order_assignments WHERE contract_id = ?`).run(cid);
+        } else {
+          const ph = uniqueUserIds.map(() => '?').join(',');
+          db.prepare(`DELETE FROM work_order_assignments WHERE contract_id = ? AND user_id NOT IN (${ph})`).run(
+            cid,
+            ...uniqueUserIds
+          );
+        }
+      }
+
+      const getUser = db.prepare(`SELECT id, role, sub_role FROM users WHERE id = ?`);
+      const upsert = db.prepare(
+        `INSERT INTO work_order_assignments
+          (contract_id, location_id, user_id, designation, responsibilities, start_date, end_date, is_active, assigned_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+         ON CONFLICT(contract_id, user_id) DO UPDATE SET
+           location_id = excluded.location_id,
+           designation = excluded.designation,
+           responsibilities = CASE WHEN excluded.responsibilities != '' THEN excluded.responsibilities ELSE work_order_assignments.responsibilities END,
+           start_date = excluded.start_date,
+           end_date = excluded.end_date,
+           is_active = 1,
+           assigned_by = excluded.assigned_by,
+           updated_at = datetime('now')`
+      );
+      let count = 0;
+      for (const uid of uniqueUserIds) {
+        const u = getUser.get(uid) as { id: number; role: string; sub_role: string } | undefined;
+        if (!u || u.role !== 'manager') continue;
+        const desig = inferDesignation(u.sub_role || '');
+        upsert.run(cid, contract.location_id, uid, desig, cleanResp || u.sub_role || '', cleanStart, cleanEnd, req.user!.id);
+        count++;
+      }
+      return count;
+    })();
+
+    logActivity(
+      req.user,
+      'WORK_ORDER_BULK_ASSIGNED',
+      'Permissions',
+      cid,
+      `Assigned ${savedCount} team member(s) to Work Order ${contract.work_order_number}`
+    );
+    res.status(201).json({ ok: true, assigned_count: savedCount });
+    return;
+  }
+
+  if (mode === 'by_user') {
+    const uid = Number(user_id);
+    if (!uid) {
+      res.status(400).json({ error: 'Staff / HR / Supervisor user is required' });
+      return;
+    }
+    const targetUser = db
+      .prepare(`SELECT id, full_name, role, sub_role FROM users WHERE id = ?`)
+      .get(uid) as { id: number; full_name: string; role: string; sub_role: string } | undefined;
+    if (!targetUser || targetUser.role !== 'manager') {
+      res.status(400).json({ error: 'Only Staff, HR, or Supervisor accounts can be assigned to work orders' });
+      return;
+    }
+
+    const uniqueContractIds = Array.from(
+      new Set(
+        (Array.isArray(contract_ids) ? contract_ids : [])
+          .map((v) => Number(v))
+          .filter((n) => Number.isInteger(n) && n > 0)
+      )
+    );
+    if (!replace_existing && uniqueContractIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one Work Order to assign' });
+      return;
+    }
+
+    const desig = inferDesignation(targetUser.sub_role || '');
+    const savedCount = db.transaction(() => {
+      if (replace_existing) {
+        if (uniqueContractIds.length === 0) {
+          db.prepare(`DELETE FROM work_order_assignments WHERE user_id = ?`).run(uid);
+        } else {
+          const ph = uniqueContractIds.map(() => '?').join(',');
+          db.prepare(`DELETE FROM work_order_assignments WHERE user_id = ? AND contract_id NOT IN (${ph})`).run(
+            uid,
+            ...uniqueContractIds
+          );
+        }
+      }
+
+      const getContract = db.prepare(`SELECT id, location_id, start_date FROM contracts WHERE id = ? AND is_deleted = 0`);
+      const upsert = db.prepare(
+        `INSERT INTO work_order_assignments
+          (contract_id, location_id, user_id, designation, responsibilities, start_date, end_date, is_active, assigned_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+         ON CONFLICT(contract_id, user_id) DO UPDATE SET
+           location_id = excluded.location_id,
+           designation = excluded.designation,
+           responsibilities = CASE WHEN excluded.responsibilities != '' THEN excluded.responsibilities ELSE work_order_assignments.responsibilities END,
+           start_date = excluded.start_date,
+           end_date = excluded.end_date,
+           is_active = 1,
+           assigned_by = excluded.assigned_by,
+           updated_at = datetime('now')`
+      );
+      let count = 0;
+      for (const cid of uniqueContractIds) {
+        const c = getContract.get(cid) as { id: number; location_id: number; start_date: string } | undefined;
+        if (!c) continue;
+        const cleanStart = String(start_date || c.start_date || todayIso).trim();
+        upsert.run(cid, c.location_id, uid, desig, cleanResp || targetUser.sub_role || '', cleanStart, cleanEnd, req.user!.id);
+        count++;
+      }
+      return count;
+    })();
+
+    logActivity(
+      req.user,
+      'USER_WORK_ORDERS_BULK_ASSIGNED',
+      'Permissions',
+      uid,
+      `Assigned ${savedCount} Work Order(s) to ${targetUser.full_name} (${desig})`
+    );
+    res.status(201).json({ ok: true, assigned_count: savedCount });
+    return;
+  }
+
+  res.status(400).json({ error: 'Invalid bulk assignment mode. Use "by_work_order" or "by_user".' });
 });
 
 permissionsAssignmentsRouter.put('/admin/work-order-assignments/:id', (req: AuthedRequest, res) => {
