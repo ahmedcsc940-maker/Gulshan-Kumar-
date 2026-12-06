@@ -1,13 +1,31 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { Router, type Request, type Response } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import { UPLOADS_BACKUP_DIR, UPLOADS_DIR, db } from '../db.ts';
 import { logActivity, requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { persistNowToCloudSql } from '../cloudSqlPersistence.ts';
 
 export const androidApkRouter = Router();
+
+const MAX_APK_BYTES = 100 * 1024 * 1024; // 100 MB max APK
+const TMP_APK_DIR = path.resolve(UPLOADS_DIR, '.tmp-apk');
+
+interface AndroidApkReleaseRow {
+  id: number;
+  version_name: string;
+  release_notes: string;
+  original_name: string;
+  storage_name: string;
+  file_id: string;
+  size_bytes: number;
+  sha256: string;
+  uploaded_by: string;
+  is_active: number;
+  download_count: number;
+  created_at: string;
+}
 
 let tablesReady = false;
 function ensureAndroidApkTables() {
@@ -24,6 +42,7 @@ function ensureAndroidApkTables() {
       sha256 TEXT NOT NULL,
       uploaded_by TEXT NOT NULL DEFAULT 'admin',
       is_active INTEGER NOT NULL DEFAULT 1,
+      download_count INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -35,46 +54,101 @@ function ensureAndroidApkTables() {
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
   `);
+
+  // Safe migration for pre-existing databases created before download_count was added
+  const cols = db.prepare(`PRAGMA table_info(android_app_releases)`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'download_count')) {
+    db.exec(`ALTER TABLE android_app_releases ADD COLUMN download_count INTEGER NOT NULL DEFAULT 0`);
+  }
+
   tablesReady = true;
 }
 
 const apkUpload = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      try {
+        fs.mkdirSync(TMP_APK_DIR, { recursive: true });
+        cb(null, TMP_APK_DIR);
+      } catch (err) {
+        cb(err as Error, TMP_APK_DIR);
+      }
+    },
+    filename: (_req, _file, cb) => {
+      cb(null, `upload-${crypto.randomUUID()}.tmp`);
+    },
+  }),
   limits: {
-    fileSize: 25 * 1024 * 1024, // 25 MB max APK
+    fileSize: MAX_APK_BYTES,
     files: 1,
   },
 });
 
-function isValidApkBuffer(buf: Buffer): boolean {
-  // Android APK files are ZIP archives starting with PK\x03\x04
-  return buf.length >= 64 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
+function handleApkSingleUpload(req: Request, res: Response, next: NextFunction) {
+  apkUpload.single('file')(req, res, (err: unknown) => {
+    if (!err) {
+      next();
+      return;
+    }
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({ error: 'APK file is too large. Maximum supported size is 100 MB.' });
+        return;
+      }
+      res.status(400).json({ error: `Upload error: ${err.message}` });
+      return;
+    }
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to receive APK file.' });
+  });
 }
 
-function getLatestActiveRelease() {
+function safeUnlink(filePath: string | null | undefined) {
+  if (!filePath) return;
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+function isValidApkFile(filePath: string): { valid: boolean; sizeBytes: number } {
+  const stat = fs.statSync(filePath);
+  if (!stat.isFile() || stat.size < 64) {
+    return { valid: false, sizeBytes: stat.size };
+  }
+  const header = Buffer.alloc(4);
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const bytesRead = fs.readSync(fd, header, 0, 4, 0);
+    // Android APK files are ZIP archives starting with PK\x03\x04
+    const valid = bytesRead === 4 && header[0] === 0x50 && header[1] === 0x4b && header[2] === 0x03 && header[3] === 0x04;
+    return { valid, sizeBytes: stat.size };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function computeFileSha256(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+function getLatestActiveRelease(): AndroidApkReleaseRow | undefined {
   ensureAndroidApkTables();
   return db
     .prepare(
-      `SELECT id, version_name, release_notes, original_name, storage_name, file_id, size_bytes, sha256, uploaded_by, created_at
+      `SELECT id, version_name, release_notes, original_name, storage_name, file_id, size_bytes, sha256, uploaded_by, is_active, download_count, created_at
        FROM android_app_releases
        WHERE is_active = 1
        ORDER BY id DESC
        LIMIT 1`
     )
-    .get() as
-    | {
-        id: number;
-        version_name: string;
-        release_notes: string;
-        original_name: string;
-        storage_name: string;
-        file_id: string;
-        size_bytes: number;
-        sha256: string;
-        uploaded_by: string;
-        created_at: string;
-      }
-    | undefined;
+    .get() as AndroidApkReleaseRow | undefined;
 }
 
 function resolveApkFilePath(storageName: string): string | null {
@@ -89,6 +163,20 @@ function resolveApkFilePath(storageName: string): string | null {
     return mirrorPath;
   }
   return null;
+}
+
+function deleteConfinedApkFiles(storageName: string) {
+  const cleanName = path.basename(storageName).replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (!cleanName) return;
+  const activePath = path.resolve(UPLOADS_DIR, cleanName);
+  const mirrorPath = path.resolve(UPLOADS_BACKUP_DIR, cleanName);
+  if (activePath.startsWith(UPLOADS_DIR + path.sep)) safeUnlink(activePath);
+  if (mirrorPath.startsWith(UPLOADS_BACKUP_DIR + path.sep)) safeUnlink(mirrorPath);
+}
+
+function sanitizeDownloadFilename(versionName: string): string {
+  const safeVersion = versionName.replace(/[^a-zA-Z0-9._-]/g, '_') || '1.0.0';
+  return `GK-CMS-v${safeVersion}.apk`;
 }
 
 /**
@@ -123,7 +211,7 @@ export function serveAndroidAssetLinks(_req: Request, res: Response) {
   ]);
 }
 
-// 1. Public metadata endpoint: checks whether an official Android APK release is published & downloadable
+// 1. Public metadata endpoint: checks whether an official Android APK release is published & downloadable for all staff
 androidApkRouter.get('/public/android-apk/info', (_req: Request, res: Response) => {
   const release = getLatestActiveRelease();
   const assetCfg = db
@@ -151,6 +239,8 @@ androidApkRouter.get('/public/android-apk/info', (_req: Request, res: Response) 
           original_name: release.original_name,
           size_bytes: release.size_bytes,
           sha256: release.sha256,
+          uploaded_by: release.uploaded_by,
+          download_count: release.download_count || 0,
           created_at: release.created_at,
           download_url: '/api/public/android-apk/download',
         }
@@ -160,7 +250,7 @@ androidApkRouter.get('/public/android-apk/info', (_req: Request, res: Response) 
   });
 });
 
-// 2. Public direct APK binary download
+// 2. Public direct APK binary download for ALL Staff, HR, Supervisors, Workers & Login page
 androidApkRouter.get('/public/android-apk/download', (_req: Request, res: Response) => {
   const release = getLatestActiveRelease();
   if (!release) {
@@ -173,98 +263,248 @@ androidApkRouter.get('/public/android-apk/download', (_req: Request, res: Respon
     return;
   }
 
-  const safeVersion = release.version_name.replace(/[^a-zA-Z0-9._-]/g, '_') || '1.0.0';
-  const downloadName = `GK-CMS-v${safeVersion}.apk`;
+  try {
+    db.prepare(`UPDATE android_app_releases SET download_count = COALESCE(download_count, 0) + 1 WHERE id = ?`).run(
+      release.id
+    );
+  } catch {
+    // Never block staff download if counter update fails
+  }
 
+  const downloadName = sanitizeDownloadFilename(release.version_name);
   res.setHeader('Content-Type', 'application/vnd.android.package-archive');
   res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-cache');
   res.sendFile(filePath);
 });
 
-// 3. Admin-only: Upload & publish official signed Android APK (persisted permanently to Cloud SQL)
+// 3. Admin-only: List all uploaded APK releases (history + active status + download counts)
+androidApkRouter.get('/admin/android-apk/releases', requireAuth, requireRole('admin'), (_req: AuthedRequest, res: Response) => {
+  ensureAndroidApkTables();
+  const rows = db
+    .prepare(
+      `SELECT id, version_name, release_notes, original_name, storage_name, file_id, size_bytes, sha256, uploaded_by, is_active, download_count, created_at
+       FROM android_app_releases
+       ORDER BY id DESC`
+    )
+    .all() as AndroidApkReleaseRow[];
+
+  const releases = rows.map((r) => {
+    const fileExists = Boolean(resolveApkFilePath(r.storage_name));
+    return {
+      id: r.id,
+      version_name: r.version_name,
+      release_notes: r.release_notes,
+      original_name: r.original_name,
+      size_bytes: r.size_bytes,
+      sha256: r.sha256,
+      uploaded_by: r.uploaded_by,
+      is_active: Boolean(r.is_active),
+      download_count: r.download_count || 0,
+      created_at: r.created_at,
+      file_exists: fileExists,
+      download_url: r.is_active ? '/api/public/android-apk/download' : `/api/admin/android-apk/releases/${r.id}/download`,
+    };
+  });
+
+  res.json({ ok: true, releases });
+});
+
+// 4. Admin-only: Download a specific historical release by ID
+androidApkRouter.get(
+  '/admin/android-apk/releases/:id/download',
+  requireAuth,
+  requireRole('admin'),
+  (req: AuthedRequest, res: Response) => {
+    ensureAndroidApkTables();
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid release ID.' });
+      return;
+    }
+    const release = db
+      .prepare(`SELECT id, version_name, storage_name FROM android_app_releases WHERE id = ?`)
+      .get(id) as { id: number; version_name: string; storage_name: string } | undefined;
+    if (!release) {
+      res.status(404).json({ error: 'APK release not found.' });
+      return;
+    }
+    const filePath = resolveApkFilePath(release.storage_name);
+    if (!filePath) {
+      res.status(404).json({ error: 'APK file could not be found on disk.' });
+      return;
+    }
+
+    const downloadName = sanitizeDownloadFilename(release.version_name);
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.sendFile(filePath);
+  }
+);
+
+// 5. Admin-only: Upload & publish official Android APK (up to 100 MB, disk-streamed, persisted to Cloud SQL)
 androidApkRouter.post(
   '/admin/android-apk/upload',
   requireAuth,
   requireRole('admin'),
-  apkUpload.single('file'),
+  handleApkSingleUpload,
   async (req: AuthedRequest, res: Response) => {
     ensureAndroidApkTables();
-    if (!req.file || !req.file.buffer) {
-      res.status(400).json({ error: 'Please select a signed .apk file to upload.' });
+    const tempPath = req.file?.path;
+    if (!req.file || !tempPath) {
+      res.status(400).json({ error: 'Please select a valid .apk file to upload.' });
       return;
     }
 
-    if (!req.file.originalname.toLowerCase().endsWith('.apk')) {
-      res.status(400).json({ error: 'Only valid Android .apk files are allowed.' });
-      return;
-    }
+    try {
+      const originalName = path.basename(String(req.file.originalname || '')).slice(0, 180);
+      if (!originalName.toLowerCase().endsWith('.apk')) {
+        safeUnlink(tempPath);
+        res.status(400).json({ error: 'Only valid Android .apk files are allowed.' });
+        return;
+      }
 
-    if (!isValidApkBuffer(req.file.buffer)) {
-      res.status(400).json({
-        error: 'Uploaded file is not a valid Android APK package (invalid ZIP/APK header).',
+      const validation = isValidApkFile(tempPath);
+      if (!validation.valid) {
+        safeUnlink(tempPath);
+        res.status(400).json({
+          error: 'Uploaded file is not a valid Android APK package (invalid ZIP/APK header).',
+        });
+        return;
+      }
+
+      const versionName = String(req.body?.version_name || '1.0.0').trim().slice(0, 40) || '1.0.0';
+      const releaseNotes = String(req.body?.release_notes || '').trim().slice(0, 500);
+      const sha256 = await computeFileSha256(tempPath);
+      const fileId = crypto.randomUUID();
+      const storageName = `gk-cms-android-${fileId}.apk`;
+
+      fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+      fs.mkdirSync(UPLOADS_BACKUP_DIR, { recursive: true });
+
+      const activePath = path.resolve(UPLOADS_DIR, storageName);
+      const mirrorPath = path.resolve(UPLOADS_BACKUP_DIR, storageName);
+      if (!activePath.startsWith(UPLOADS_DIR + path.sep) || !mirrorPath.startsWith(UPLOADS_BACKUP_DIR + path.sep)) {
+        safeUnlink(tempPath);
+        res.status(400).json({ error: 'Invalid storage filename.' });
+        return;
+      }
+
+      // Copy from temp to active & backup mirror, then remove temp
+      fs.copyFileSync(tempPath, activePath);
+      fs.chmodSync(activePath, 0o600);
+      fs.copyFileSync(activePath, mirrorPath);
+      fs.chmodSync(mirrorPath, 0o600);
+      safeUnlink(tempPath);
+
+      try {
+        db.transaction(() => {
+          // Register in files table so Cloud SQL permanent_files mirrors it automatically across restarts
+          db.prepare(
+            `INSERT INTO files (id, original_name, storage_name, mime_type, size_bytes, uploaded_by, module)
+             VALUES (?, ?, ?, 'application/vnd.android.package-archive', ?, ?, 'android_apk')`
+          ).run(fileId, originalName, storageName, validation.sizeBytes, req.user!.id);
+
+          db.prepare(`UPDATE android_app_releases SET is_active = 0 WHERE is_active = 1`).run();
+          db.prepare(
+            `INSERT INTO android_app_releases
+              (version_name, release_notes, original_name, storage_name, file_id, size_bytes, sha256, uploaded_by, is_active, download_count)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`
+          ).run(
+            versionName,
+            releaseNotes,
+            originalName,
+            storageName,
+            fileId,
+            validation.sizeBytes,
+            sha256,
+            req.user!.email
+          );
+        })();
+      } catch (dbErr) {
+        deleteConfinedApkFiles(storageName);
+        throw dbErr;
+      }
+
+      // For smaller APKs sync immediately; for large APKs sync asynchronously so upload response stays fast
+      const syncPromise = persistNowToCloudSql({
+        snapshotType: 'live',
+        actorEmail: req.user!.email,
+        forceMirrorRecords: true,
+      }).catch(() => {});
+      if (validation.sizeBytes <= 15 * 1024 * 1024) {
+        await syncPromise;
+      }
+
+      logActivity(
+        req.user,
+        'ANDROID_APK_PUBLISHED',
+        'System',
+        versionName,
+        `Published official Android APK v${versionName} (${originalName}, ${validation.sizeBytes} bytes, sha256=${sha256.slice(0, 16)})`
+      );
+
+      res.status(201).json({
+        ok: true,
+        release: getLatestActiveRelease(),
+        download_url: '/api/public/android-apk/download',
       });
+    } catch (err) {
+      safeUnlink(tempPath);
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save uploaded APK.' });
+    }
+  }
+);
+
+// 6. Admin-only: Activate / switch to an existing uploaded APK release
+androidApkRouter.put(
+  '/admin/android-apk/releases/:id/activate',
+  requireAuth,
+  requireRole('admin'),
+  async (req: AuthedRequest, res: Response) => {
+    ensureAndroidApkTables();
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid release ID.' });
       return;
     }
 
-    const versionName = String(req.body?.version_name || '1.0.0').trim().slice(0, 40) || '1.0.0';
-    const releaseNotes = String(req.body?.release_notes || '').trim().slice(0, 500);
-    const sha256 = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
-    const fileId = crypto.randomUUID();
-    const storageName = `gk-cms-android-${fileId}.apk`;
+    const release = db
+      .prepare(`SELECT id, version_name, storage_name FROM android_app_releases WHERE id = ?`)
+      .get(id) as { id: number; version_name: string; storage_name: string } | undefined;
 
-    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-    fs.mkdirSync(UPLOADS_BACKUP_DIR, { recursive: true });
-
-    const activePath = path.resolve(UPLOADS_DIR, storageName);
-    const mirrorPath = path.resolve(UPLOADS_BACKUP_DIR, storageName);
-    if (!activePath.startsWith(UPLOADS_DIR + path.sep) || !mirrorPath.startsWith(UPLOADS_BACKUP_DIR + path.sep)) {
-      res.status(400).json({ error: 'Invalid storage filename.' });
+    if (!release) {
+      res.status(404).json({ error: 'APK release not found.' });
       return;
     }
 
-    fs.writeFileSync(activePath, req.file.buffer, { mode: 0o600 });
-    fs.writeFileSync(mirrorPath, req.file.buffer, { mode: 0o600 });
+    const filePath = resolveApkFilePath(release.storage_name);
+    if (!filePath) {
+      res.status(404).json({ error: 'Cannot activate this release because its APK file is missing on disk.' });
+      return;
+    }
 
     db.transaction(() => {
-      // Register in files table so Cloud SQL permanent_files mirrors it automatically across restarts
-      db.prepare(
-        `INSERT INTO files (id, original_name, storage_name, mime_type, size_bytes, uploaded_by, entity_type)
-         VALUES (?, ?, ?, 'application/vnd.android.package-archive', ?, ?, 'android_apk')`
-      ).run(fileId, req.file!.originalname, storageName, req.file!.buffer.length, req.user!.id);
-
       db.prepare(`UPDATE android_app_releases SET is_active = 0 WHERE is_active = 1`).run();
-      db.prepare(
-        `INSERT INTO android_app_releases
-          (version_name, release_notes, original_name, storage_name, file_id, size_bytes, sha256, uploaded_by, is_active)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
-      ).run(
-        versionName,
-        releaseNotes,
-        req.file!.originalname,
-        storageName,
-        fileId,
-        req.file!.buffer.length,
-        sha256,
-        req.user!.email
-      );
+      db.prepare(`UPDATE android_app_releases SET is_active = 1 WHERE id = ?`).run(id);
     })();
 
     await persistNowToCloudSql({
       snapshotType: 'live',
       actorEmail: req.user!.email,
-      forceMirrorRecords: true,
     }).catch(() => {});
 
     logActivity(
       req.user,
-      'ANDROID_APK_PUBLISHED',
+      'ANDROID_APK_ACTIVATED',
       'System',
-      versionName,
-      `Published official Android APK v${versionName} (${req.file.originalname}, ${req.file.buffer.length} bytes, sha256=${sha256.slice(0, 16)})`
+      release.version_name,
+      `Switched active staff Android APK download to v${release.version_name} (release #${id})`
     );
 
-    res.status(201).json({
+    res.json({
       ok: true,
       release: getLatestActiveRelease(),
       download_url: '/api/public/android-apk/download',
@@ -272,7 +512,57 @@ androidApkRouter.post(
   }
 );
 
-// 4. Admin-only: Configure Digital Asset Links (/.well-known/assetlinks.json) for fullscreen TWA APK
+// 7. Admin-only: Delete an uploaded APK release (removes DB row, files entry & confined APK files)
+androidApkRouter.delete(
+  '/admin/android-apk/releases/:id',
+  requireAuth,
+  requireRole('admin'),
+  async (req: AuthedRequest, res: Response) => {
+    ensureAndroidApkTables();
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid release ID.' });
+      return;
+    }
+
+    const release = db
+      .prepare(`SELECT id, version_name, original_name, storage_name, file_id, is_active FROM android_app_releases WHERE id = ?`)
+      .get(id) as
+      | { id: number; version_name: string; original_name: string; storage_name: string; file_id: string; is_active: number }
+      | undefined;
+
+    if (!release) {
+      res.status(404).json({ error: 'APK release not found.' });
+      return;
+    }
+
+    db.transaction(() => {
+      db.prepare(`DELETE FROM android_app_releases WHERE id = ?`).run(id);
+      if (release.file_id) {
+        db.prepare(`DELETE FROM files WHERE id = ? AND module = 'android_apk'`).run(release.file_id);
+      }
+    })();
+
+    deleteConfinedApkFiles(release.storage_name);
+
+    await persistNowToCloudSql({
+      snapshotType: 'live',
+      actorEmail: req.user!.email,
+    }).catch(() => {});
+
+    logActivity(
+      req.user,
+      'ANDROID_APK_DELETED',
+      'System',
+      release.version_name,
+      `Deleted Android APK release v${release.version_name} (${release.original_name}, release #${id})`
+    );
+
+    res.json({ ok: true, deleted_id: id });
+  }
+);
+
+// 8. Admin-only: Configure Digital Asset Links (/.well-known/assetlinks.json) for fullscreen TWA APK
 androidApkRouter.get('/admin/android-apk/assetlinks', requireAuth, requireRole('admin'), (_req, res) => {
   ensureAndroidApkTables();
   const cfg = db

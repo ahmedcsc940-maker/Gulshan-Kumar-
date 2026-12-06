@@ -31,9 +31,14 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export const PWAInstallButton: React.FC<{ variant?: 'header' | 'login'; isAdmin?: boolean }> = ({
+export const PWAInstallButton: React.FC<{
+  variant?: 'header' | 'login';
+  isAdmin?: boolean;
+  onOpenApkPage?: () => void;
+}> = ({
   variant = 'header',
   isAdmin = false,
+  onOpenApkPage,
 }) => {
   const { isInstallable, isInstalled, isIOS, isAndroid, install } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
@@ -75,6 +80,11 @@ export const PWAInstallButton: React.FC<{ variant?: 'header' | 'login'; isAdmin?
 
   useEffect(() => {
     void refreshApkInfo();
+    const onUpdated = () => {
+      void refreshApkInfo();
+    };
+    window.addEventListener('gk-apk-updated', onUpdated);
+    return () => window.removeEventListener('gk-apk-updated', onUpdated);
   }, []);
 
   useEffect(() => {
@@ -144,6 +154,7 @@ export const PWAInstallButton: React.FC<{ variant?: 'header' | 'login'; isAdmin?
       setApkFile(null);
       setReleaseNotes('');
       setApkMessage(`Android APK v${versionName.trim() || '1.0.0'} published and saved permanently for all users.`);
+      window.dispatchEvent(new Event('gk-apk-updated'));
       await refreshApkInfo();
     } catch (err: unknown) {
       setApkError(err instanceof Error ? err.message : 'APK upload failed.');
@@ -185,17 +196,25 @@ export const PWAInstallButton: React.FC<{ variant?: 'header' | 'login'; isAdmin?
           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0B4EA2] bg-[#0B4EA2]/8 hover:bg-[#0B4EA2]/15 border border-[#0B4EA2]/25 rounded-md transition-colors whitespace-nowrap"
         >
           <Smartphone className="w-3.5 h-3.5 shrink-0" />
-          <span>{hasApk ? 'Download APK' : 'Android App / APK'}</span>
+          <span>{hasApk && apkInfo?.release ? `Download APK (v${apkInfo.release.version_name})` : 'Android App / APK'}</span>
         </button>
       ) : (
         <button
           type="button"
-          onClick={() => setShowGuide(true)}
-          title={hasApk ? 'Download Official GK CMS Android APK' : 'Install GK CMS Android App / APK'}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white bg-[#0B4EA2] hover:bg-[#093E82] rounded-md transition-colors whitespace-nowrap shrink-0"
+          onClick={() => (onOpenApkPage ? onOpenApkPage() : setShowGuide(true))}
+          title={hasApk ? 'Download Official GK CMS Android APK' : 'Open Android App / APK page'}
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white rounded-md transition-colors whitespace-nowrap shrink-0 ${
+            hasApk ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-[#0B4EA2] hover:bg-[#093E82]'
+          }`}
         >
           <Download className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden sm:inline">{hasApk ? 'Download APK' : 'Android App'}</span>
+          <span className="hidden sm:inline">
+            {hasApk && apkInfo?.release
+              ? `Download APK (v${apkInfo.release.version_name})`
+              : isAdmin
+              ? 'Upload APK App'
+              : 'Android App'}
+          </span>
         </button>
       )}
 

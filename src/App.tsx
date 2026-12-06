@@ -43,6 +43,7 @@ import {
   Clock,
   History,
   ArrowRight,
+  Smartphone,
 } from 'lucide-react';
 import { apiFetch, getAuthToken, getRoleLabel, hasGranularPermission, isHrUser, isSupervisorUser, retryLastFailedSave, setAuthToken, type AuthUser, type UserRole } from './lib/api';
 import { clearGoogleDriveAccessToken } from './lib/firebase';
@@ -85,6 +86,7 @@ import { SupervisorDashboardModule, SupervisorManagementModule } from './compone
 import { SystemHealthModule } from './components/SystemHealthModule';
 import { LeaveManagementModule } from './components/LeaveManagementModule';
 import { PermissionsAssignmentsModule } from './components/PermissionsAssignmentsModule';
+import { AndroidAppApkModule } from './components/AndroidAppApkModule';
 import { COMPANY_BRAND, CompanyBrandLockup, CompanyLogoMark } from './components/CompanyBrand';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallBanner';
 
@@ -101,6 +103,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'supervisor-dashboard', label: 'Supervisor Workspace', group: 'Overview', roles: ['manager'], icon: <HardHat className="w-4 h-4" /> },
   { id: 'staff-portal', label: 'My Worker Portal', group: 'Personal', roles: ['staff'], icon: <HardHat className="w-4 h-4" /> },
   { id: 'notifications', label: 'Notifications', group: 'Overview', roles: ['admin', 'manager', 'staff'], icon: <Bell className="w-4 h-4" /> },
+  { id: 'android-app', label: 'Android App (APK)', group: 'Overview', roles: ['admin', 'manager', 'staff'], icon: <Smartphone className="w-4 h-4" /> },
   { id: 'reports', label: 'Reports & Export', group: 'Overview', roles: ['admin', 'manager'], icon: <BarChart3 className="w-4 h-4" /> },
 
   { id: 'locations', label: 'Locations', group: 'Site Operations', roles: ['admin', 'manager'], icon: <MapPin className="w-4 h-4" /> },
@@ -144,6 +147,7 @@ const NAV_ITEMS: NavItem[] = [
 const HR_ALLOWED_MODULE_IDS = new Set([
   'dashboard',
   'notifications',
+  'android-app',
   'reports',
   'locations',
   'contracts',
@@ -358,7 +362,7 @@ export default function App() {
     if (user.role === 'admin' || user.role === 'staff') return true;
 
     if (hasCustomGranular) {
-      if (item.id === 'notifications') return true;
+      if (item.id === 'notifications' || item.id === 'android-app') return true;
       if (item.id === 'supervisor-dashboard') return userIsSupervisor && hasGranularPermission(user, 'dashboard_view');
       if (item.id === 'dashboard') return !userIsSupervisor && hasGranularPermission(user, 'dashboard_view');
       if (item.id === 'reports') return hasGranularPermission(user, 'reports_view') || hasGranularPermission(user, 'reports_export');
@@ -394,7 +398,7 @@ export default function App() {
     }
 
     if (userIsSupervisor) {
-      if (item.id === 'supervisor-dashboard' || item.id === 'notifications') return true;
+      if (item.id === 'supervisor-dashboard' || item.id === 'notifications' || item.id === 'android-app') return true;
       if (item.id === 'attendance') return Boolean(user.permissions?.can_submit_attendance);
       if (item.id === 'manpower') return Boolean(user.permissions?.can_view_workers);
       if (item.id === 'materials') return Boolean(user.permissions?.can_view_materials);
@@ -506,6 +510,8 @@ export default function App() {
         return <StaffPortalModule user={user!} />;
       case 'notifications':
         return <NotificationsModule onNavigate={navigateTo} />;
+      case 'android-app':
+        return <AndroidAppApkModule user={user!} />;
       default:
         return null;
     }
@@ -737,7 +743,11 @@ export default function App() {
               ) : null}
             </div>
 
-            <PWAInstallButton variant="header" isAdmin={user.role === 'admin'} />
+            <PWAInstallButton
+              variant="header"
+              isAdmin={user.role === 'admin'}
+              onOpenApkPage={() => navigateTo('android-app')}
+            />
             <button
               type="button"
               onClick={() => navigateTo('notifications')}
