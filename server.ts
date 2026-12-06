@@ -35,6 +35,7 @@ import { permissionsAssignmentsRouter } from './server/routes/permissionsAssignm
 import { dailyFinanceRouter } from './server/routes/dailyFinance.ts';
 import { workerDocAiRouter } from './server/routes/workerDocAi.ts';
 import { cashbookImportRouter } from './server/routes/cashbookImport.ts';
+import { biometricAttendanceRouter, startBiometricAutoSyncScheduler } from './server/routes/biometricAttendance.ts';
 import { idempotencyMiddleware } from './server/idempotency.ts';
 
 function registerGracefulDbShutdown() {
@@ -136,6 +137,7 @@ async function startServer() {
   app.use('/api', dailyFinanceRouter);
   app.use('/api', workerDocAiRouter);
   app.use('/api', cashbookImportRouter);
+  app.use('/api', biometricAttendanceRouter);
   app.use('/api', cloudSyncRouter);
 
   app.get('/.well-known/assetlinks.json', async (req, res) => {
@@ -221,6 +223,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
+    startBiometricAutoSyncScheduler();
   });
 }
 

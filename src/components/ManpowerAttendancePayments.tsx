@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Plus, Pencil, Check, Upload, MessageSquare, Send, ShieldCheck, ArrowRight, AlertTriangle, Clock, CheckCircle2, Landmark, Copy, Trash2, ScanText } from 'lucide-react';
+import { Plus, Pencil, Check, Upload, MessageSquare, Send, ShieldCheck, ArrowRight, AlertTriangle, Clock, CheckCircle2, Landmark, Copy, Trash2, ScanText, Fingerprint } from 'lucide-react';
 import { apiFetch, computeClearFields, isSupervisorUser, type AuthUser } from '../lib/api';
 import { WorkerBankDetailsPanel } from './WorkerBankAccountsModule';
 import { WorkerDocumentAiModal } from './WorkerDocumentAiModal';
@@ -1441,6 +1441,11 @@ interface AttendanceRecord {
   working_hours?: number;
   overtime_hours?: number;
   punch_reference?: string;
+  first_in?: string;
+  last_out?: string;
+  total_punches?: number;
+  late_minutes?: number;
+  attendance_source?: string;
   wage_snapshot: number;
   remarks: string;
   approval_status?: AttendanceApprovalStatus;
@@ -1856,14 +1861,24 @@ export function AttendanceModule({
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {isAdmin && onNavigate && (
-              <button
-                type="button"
-                onClick={() => onNavigate('attendance-approval')}
-                className={primaryBtnCls}
-              >
-                <ShieldCheck className="w-4 h-4" />
-                Attendance Approval
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('biometric-attendance')}
+                  className={secondaryBtnCls}
+                >
+                  <Fingerprint className="w-4 h-4" />
+                  Biometric (eTimeOffice)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('attendance-approval')}
+                  className={primaryBtnCls}
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  Attendance Approval
+                </button>
+              </>
             )}
             <ReportExportMenu
               variant="brand"
@@ -2288,6 +2303,7 @@ export function AttendanceModule({
                   <th className="py-3 px-4">Location &amp; WO</th>
                   <th className="py-3 px-4">Attendance</th>
                   <th className="py-3 px-4">Approval Status</th>
+                  <th className="py-3 px-4">In / Out &amp; Punches</th>
                   <th className="py-3 px-4 text-right">Hrs / OT</th>
                   <th className="py-3 px-4 text-right">Earned Wage (INR)</th>
                   <th className="py-3 px-4">Punch / Remarks</th>
@@ -2299,6 +2315,7 @@ export function AttendanceModule({
                   const earned =
                     r.status === 'Present' ? r.wage_snapshot : r.status === 'Half-Day' ? r.wage_snapshot * 0.5 : 0;
                   const canCorrect = isAdmin || r.approval_status !== 'Approved';
+                  const isBiometric = r.attendance_source === 'Biometric' || Boolean(r.first_in || (r.total_punches ?? 0) > 0);
                   return (
                     <tr key={r.id} className="hover:bg-slate-50/80">
                       <td className="py-3 px-4 font-mono text-xs">{r.attendance_date}</td>
@@ -2311,6 +2328,11 @@ export function AttendanceModule({
                       </td>
                       <td className="py-3 px-4">
                         <StatusText status={r.status} />
+                        {isBiometric && (
+                          <div className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-medium text-[#0B4EA2]">
+                            <Fingerprint className="w-3 h-3" /> Biometric
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4">
                         <StatusText status={r.approval_status || 'Draft'} />
@@ -2318,6 +2340,23 @@ export function AttendanceModule({
                           <div className="text-[11px] text-red-700 mt-0.5 max-w-[160px] truncate" title={r.rejection_reason}>
                             {r.rejection_reason}
                           </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-xs font-mono text-slate-700 whitespace-nowrap">
+                        {r.first_in || r.last_out || (r.total_punches ?? 0) > 0 ? (
+                          <div className="space-y-0.5">
+                            <div>
+                              {r.first_in || '—'} → {r.last_out || '—'}
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              {r.total_punches ?? 0} punch{(r.total_punches ?? 0) === 1 ? '' : 'es'}
+                              {(r.late_minutes ?? 0) > 0 ? (
+                                <span className="ml-1.5 text-amber-700 font-semibold">Late {r.late_minutes}m</span>
+                              ) : null}
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">Manual</span>
                         )}
                       </td>
                       <td className="py-3 px-4 text-right font-mono text-xs tabular-nums text-slate-700">

@@ -44,6 +44,7 @@ import {
   History,
   ArrowRight,
   Smartphone,
+  Fingerprint,
 } from 'lucide-react';
 import { apiFetch, getAuthToken, getRoleLabel, hasGranularPermission, isHrUser, isSupervisorUser, retryLastFailedSave, setAuthToken, type AuthUser, type UserRole } from './lib/api';
 import { clearGoogleDriveAccessToken } from './lib/firebase';
@@ -87,6 +88,7 @@ import { SystemHealthModule } from './components/SystemHealthModule';
 import { LeaveManagementModule } from './components/LeaveManagementModule';
 import { PermissionsAssignmentsModule } from './components/PermissionsAssignmentsModule';
 import { AndroidAppApkModule } from './components/AndroidAppApkModule';
+import { BiometricAttendanceModule } from './components/BiometricAttendanceModule';
 import { COMPANY_BRAND, CompanyBrandLockup, CompanyLogoMark } from './components/CompanyBrand';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallBanner';
 
@@ -118,6 +120,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'staff-registrations', label: 'Worker Registrations', group: 'Workforce', roles: ['admin', 'manager'], icon: <UserCheck className="w-4 h-4" /> },
   { id: 'attendance', label: 'Attendance Register', group: 'Workforce', roles: ['admin', 'manager'], icon: <CalendarCheck className="w-4 h-4" /> },
   { id: 'attendance-approval', label: 'Attendance Approval', group: 'Workforce', roles: ['admin'], icon: <ShieldCheck className="w-4 h-4" /> },
+  { id: 'biometric-attendance', label: 'Biometric Device (eTimeOffice)', group: 'Workforce', roles: ['admin'], icon: <Fingerprint className="w-4 h-4" /> },
   { id: 'leave-management', label: 'Staff & Worker Leave', group: 'Workforce', roles: ['admin', 'manager'], icon: <CalendarOff className="w-4 h-4" /> },
   { id: 'labour-payments', label: 'Labour Payments', group: 'Workforce', roles: ['admin', 'manager'], icon: <Wallet className="w-4 h-4" /> },
   { id: 'payroll', label: 'Payroll & Payslips', group: 'Workforce', roles: ['admin', 'manager'], icon: <FileCheck2 className="w-4 h-4" /> },
@@ -464,6 +467,8 @@ export default function App() {
             onCountsChanged={setPendingAttApprovalCount}
           />
         ) : null;
+      case 'biometric-attendance':
+        return user!.role === 'admin' ? <BiometricAttendanceModule onNavigate={navigateTo} /> : null;
       case 'leave-management':
         return user!.role === 'admin' || user!.role === 'manager' ? (
           <LeaveManagementModule user={user!} onPendingCountChanged={setPendingLeaveCount} />

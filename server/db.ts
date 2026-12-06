@@ -2626,6 +2626,11 @@ export function initDatabase(): void {
   safeAddColumn('attendance', "rejection_reason TEXT DEFAULT ''");
   safeAddColumn('attendance', 'updated_by INTEGER');
   safeAddColumn('attendance', 'updated_at TEXT');
+  safeAddColumn('attendance', "first_in TEXT DEFAULT ''");
+  safeAddColumn('attendance', "last_out TEXT DEFAULT ''");
+  safeAddColumn('attendance', 'total_punches INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('attendance', 'late_minutes INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('attendance', "attendance_source TEXT NOT NULL DEFAULT 'Manual'");
   // Preserve historical records truthfully: pre-existing rows with is_approved=1 map to 'Approved', is_approved=0 map to 'Draft'
   db.prepare(
     `UPDATE attendance
@@ -3448,6 +3453,117 @@ export function initDatabase(): void {
   } catch {
     // Non-fatal backfill
   }
+
+  // eTimeOffice / ZK902 Biometric Attendance Integration tables (additive, preserves all existing data)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS biometric_device_configs (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      device_model TEXT NOT NULL DEFAULT 'ZK902',
+      device_number TEXT NOT NULL DEFAULT '1',
+      device_location TEXT NOT NULL DEFAULT 'Default',
+      device_serial TEXT NOT NULL DEFAULT 'A250903816',
+      local_ip TEXT NOT NULL DEFAULT '192.168.001.224',
+      local_port INTEGER NOT NULL DEFAULT 5005,
+      provider TEXT NOT NULL DEFAULT 'etimeoffice_cloud',
+      api_base_url TEXT NOT NULL DEFAULT 'https://api.etimeoffice.com/api',
+      api_endpoint TEXT NOT NULL DEFAULT 'DownloadPunchData' CHECK (api_endpoint IN ('DownloadPunchData', 'DownloadInOutPunchData')),
+      corporate_id TEXT NOT NULL DEFAULT '',
+      api_username TEXT NOT NULL DEFAULT '',
+      api_password_enc TEXT NOT NULL DEFAULT '',
+      auth_append_true INTEGER NOT NULL DEFAULT 1,
+      auto_sync_enabled INTEGER NOT NULL DEFAULT 0,
+      sync_interval_minutes INTEGER NOT NULL DEFAULT 60,
+      connection_status TEXT NOT NULL DEFAULT 'not_configured' CHECK (connection_status IN ('not_configured', 'connected', 'error')),
+      last_tested_at TEXT NOT NULL DEFAULT '',
+      last_sync_at TEXT NOT NULL DEFAULT '',
+      last_error TEXT NOT NULL DEFAULT '',
+      shift_start TEXT NOT NULL DEFAULT '09:00',
+      shift_end TEXT NOT NULL DEFAULT '18:00',
+      is_overnight_shift INTEGER NOT NULL DEFAULT 0,
+      grace_minutes INTEGER NOT NULL DEFAULT 15,
+      half_day_hours REAL NOT NULL DEFAULT 4.0,
+      full_day_hours REAL NOT NULL DEFAULT 7.5,
+      overtime_after_hours REAL NOT NULL DEFAULT 8.0,
+      missing_punch_rule TEXT NOT NULL DEFAULT 'half_day' CHECK (missing_punch_rule IN ('half_day', 'present_review', 'absent_review')),
+      post_approval_status TEXT NOT NULL DEFAULT 'Draft' CHECK (post_approval_status IN ('Draft', 'Submitted')),
+      updated_by INTEGER,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    INSERT OR IGNORE INTO biometric_device_configs (
+      id, device_model, device_number, device_location, device_serial, local_ip, local_port,
+      provider, api_base_url, api_endpoint, connection_status
+    ) VALUES (
+      1, 'ZK902', '1', 'Default', 'A250903816', '192.168.001.224', 5005,
+      'etimeoffice_cloud', 'https://api.etimeoffice.com/api', 'DownloadPunchData', 'not_configured'
+    );
+
+    CREATE TABLE IF NOT EXISTS biometric_employee_mappings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      device_emp_code TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      device_emp_name TEXT NOT NULL DEFAULT '',
+      worker_id INTEGER NOT NULL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      notes TEXT NOT NULL DEFAULT '',
+      created_by INTEGER,
+      updated_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (worker_id) REFERENCES workers(id) ON DELETE CASCADE,
+      FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,
+      FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_bio_map_worker ON biometric_employee_mappings(worker_id);
+
+    CREATE TABLE IF NOT EXISTS biometric_raw_punches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      dedup_key TEXT NOT NULL UNIQUE,
+      source_tx_id TEXT NOT NULL DEFAULT '',
+      source_type TEXT NOT NULL DEFAULT 'cloud_api' CHECK (source_type IN ('cloud_api', 'excel_csv')),
+      device_serial TEXT NOT NULL DEFAULT '',
+      device_emp_code TEXT NOT NULL,
+      device_emp_name TEXT NOT NULL DEFAULT '',
+      worker_id INTEGER,
+      punch_timestamp TEXT NOT NULL,
+      punch_date TEXT NOT NULL,
+      punch_time TEXT NOT NULL,
+      punch_direction TEXT NOT NULL DEFAULT '',
+      raw_in_time TEXT NOT NULL DEFAULT '',
+      raw_out_time TEXT NOT NULL DEFAULT '',
+      raw_payload_json TEXT NOT NULL DEFAULT '',
+      sync_log_id INTEGER,
+      imported_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (worker_id) REFERENCES workers(id) ON DELETE SET NULL,
+      FOREIGN KEY (imported_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_bio_raw_date_emp ON biometric_raw_punches(punch_date, device_emp_code);
+    CREATE INDEX IF NOT EXISTS idx_bio_raw_worker_date ON biometric_raw_punches(worker_id, punch_date);
+    CREATE INDEX IF NOT EXISTS idx_bio_raw_ts ON biometric_raw_punches(punch_timestamp);
+
+    CREATE TABLE IF NOT EXISTS biometric_sync_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      sync_type TEXT NOT NULL CHECK (sync_type IN ('test_connection', 'manual_sync', 'auto_sync', 'excel_csv_import', 'recalculate_post')),
+      status TEXT NOT NULL CHECK (status IN ('success', 'partial', 'failed', 'not_configured')),
+      from_date TEXT NOT NULL DEFAULT '',
+      to_date TEXT NOT NULL DEFAULT '',
+      fetched_count INTEGER NOT NULL DEFAULT 0,
+      inserted_punches INTEGER NOT NULL DEFAULT 0,
+      duplicate_punches INTEGER NOT NULL DEFAULT 0,
+      calculated_days INTEGER NOT NULL DEFAULT 0,
+      posted_attendance INTEGER NOT NULL DEFAULT 0,
+      skipped_approved INTEGER NOT NULL DEFAULT 0,
+      unmapped_emp_codes_json TEXT NOT NULL DEFAULT '[]',
+      error_message TEXT NOT NULL DEFAULT '',
+      http_status INTEGER,
+      triggered_by INTEGER,
+      triggered_by_name TEXT NOT NULL DEFAULT '',
+      started_at TEXT NOT NULL DEFAULT (datetime('now')),
+      completed_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (triggered_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_bio_sync_logs_started ON biometric_sync_logs(started_at DESC);
+  `);
 
   db.pragma(`user_version = ${SCHEMA_VERSION}`);
 
