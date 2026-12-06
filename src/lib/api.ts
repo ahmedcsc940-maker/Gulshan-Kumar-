@@ -18,6 +18,47 @@ export interface SupervisorPermissions {
   can_upload_site_docs: boolean;
 }
 
+export interface GranularPermissions {
+  dashboard_view: boolean;
+  locations_view: boolean;
+  locations_manage: boolean;
+  work_orders_view: boolean;
+  work_orders_manage: boolean;
+  workers_view: boolean;
+  workers_add: boolean;
+  workers_edit: boolean;
+  workers_delete: boolean;
+  attendance_view: boolean;
+  attendance_manage: boolean;
+  attendance_approve: boolean;
+  payroll_view: boolean;
+  payroll_manage: boolean;
+  payroll_approve: boolean;
+  expenses_view: boolean;
+  expenses_add: boolean;
+  expenses_edit: boolean;
+  expenses_delete: boolean;
+  expenses_approve: boolean;
+  credits_view: boolean;
+  credits_add: boolean;
+  credits_edit: boolean;
+  credits_delete: boolean;
+  credits_approve: boolean;
+  materials_view: boolean;
+  materials_manage: boolean;
+  documents_view: boolean;
+  documents_upload: boolean;
+  documents_delete: boolean;
+  folders_manage: boolean;
+  bank_view: boolean;
+  bank_manage: boolean;
+  ra_bills_view: boolean;
+  ra_bills_manage: boolean;
+  reports_view: boolean;
+  reports_export: boolean;
+  can_self_approve: boolean;
+}
+
 export function isHrUser(user?: { role?: string; sub_role?: string } | null): boolean {
   return Boolean(user && user.role === 'manager' && /\bhr\b/i.test(user.sub_role || ''));
 }
@@ -29,12 +70,33 @@ export function isSupervisorUser(
   return Boolean(user.is_supervisor || /\bsupervisor\b/i.test(user.sub_role || ''));
 }
 
+export function hasGranularPermission(
+  user: AuthUser | null | undefined,
+  perm: keyof GranularPermissions
+): boolean {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  if (perm === 'workers_delete') return false;
+  if (user.granular_permissions) {
+    return Boolean(user.granular_permissions[perm]);
+  }
+  return false;
+}
+
 export function hasSupervisorPermission(
   user: AuthUser | null | undefined,
   perm: keyof SupervisorPermissions
 ): boolean {
   if (!user) return false;
   if (user.role === 'admin') return true;
+  if (user.use_custom_permissions === 1 && user.granular_permissions) {
+    if (perm === 'can_submit_attendance') return Boolean(user.granular_permissions.attendance_manage);
+    if (perm === 'can_view_workers') return Boolean(user.granular_permissions.workers_view);
+    if (perm === 'can_view_materials') return Boolean(user.granular_permissions.materials_view);
+    if (perm === 'can_record_material_issue') return Boolean(user.granular_permissions.materials_manage);
+    if (perm === 'can_submit_work_progress') return Boolean(user.granular_permissions.work_orders_manage);
+    if (perm === 'can_upload_site_docs') return Boolean(user.granular_permissions.documents_upload);
+  }
   if (!isSupervisorUser(user)) return user.role === 'manager';
   return Boolean(user.permissions?.[perm]);
 }
@@ -65,6 +127,10 @@ export interface AuthUser {
   supervisor_id?: number | null;
   can_view_full_bank_details?: number | boolean;
   permissions?: SupervisorPermissions;
+  granular_permissions?: GranularPermissions;
+  use_custom_permissions?: number;
+  assigned_location_ids?: number[];
+  assigned_work_order_ids?: number[];
 }
 
 // Keep auth token strictly in memory (never localStorage/sessionStorage)

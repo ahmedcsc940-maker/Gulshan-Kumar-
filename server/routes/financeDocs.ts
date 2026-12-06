@@ -23,10 +23,14 @@ import {
   testRestoreSqliteBackupDryRun,
 } from '../db.ts';
 import {
+  buildScopeFilterSql,
+  canAccessContract,
   canAccessLocation,
   getManagerLocationIds,
+  hasGranularPermission,
   logActivity,
   requireAuth,
+  requirePermission,
   requireRole,
   type AuthedRequest,
 } from '../auth.ts';
@@ -97,21 +101,53 @@ function normalizeVendorName(raw: unknown): string {
     .slice(0, 160);
 }
 
-function rememberExpenseOption(
-  optionType: 'category' | 'spent_by' | 'vendor_name',
+const DEFAULT_CREDIT_CATEGORIES = [
+  'Client Payment',
+  'RA Bill Payment',
+  'Advance Received',
+  'Refund',
+  'Transfer',
+  'Other',
+];
+
+function normalizeCreditCategory(raw: unknown): string {
+  const cleaned = String(raw || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 60);
+  if (!cleaned) return '';
+  const matchedDefault = DEFAULT_CREDIT_CATEGORIES.find(
+    (c) => c.toLowerCase() === cleaned.toLowerCase()
+  );
+  return matchedDefault || cleaned;
+}
+
+type SavedOptionType = 'category' | 'spent_by' | 'vendor_name' | 'credit_category' | 'received_from' | 'account_name';
+
+export function rememberExpenseOption(
+  optionType: SavedOptionType,
   label: string,
   userId?: number | null
 ): void {
   const clean =
     optionType === 'category'
       ? normalizeExpenseCategory(label)
-      : optionType === 'vendor_name'
+      : optionType === 'credit_category'
+      ? normalizeCreditCategory(label)
+      : optionType === 'vendor_name' || optionType === 'received_from' || optionType === 'account_name'
       ? normalizeVendorName(label)
       : normalizeSpentByName(label);
   if (!clean) return;
   if (
     optionType === 'category' &&
     DEFAULT_EXPENSE_CATEGORIES.some((c) => c.toLowerCase() === clean.toLowerCase())
+  ) {
+    return;
+  }
+  if (
+    optionType === 'credit_category' &&
+    DEFAULT_CREDIT_CATEGORIES.some((c) => c.toLowerCase() === clean.toLowerCase())
   ) {
     return;
   }
@@ -128,7 +164,7 @@ function rememberExpenseOption(
   }
 }
 
-function getExpenseMetaPayload() {
+export function getExpenseMetaPayload() {
   const savedRows = db
     .prepare(
       `SELECT id, option_type, label, usage_count, last_used_at
@@ -137,7 +173,7 @@ function getExpenseMetaPayload() {
     )
     .all() as Array<{
     id: number;
-    option_type: 'category' | 'spent_by' | 'vendor_name';
+    option_type: SavedOptionType;
     label: string;
     usage_count: number;
     last_used_at: string;
@@ -171,6 +207,34 @@ function getExpenseMetaPayload() {
     )
     .all() as Array<{ vendor_name: string; latest_id: number }>;
 
+  let historicalCreditCats: Array<{ category: string }> = [];
+  let historicalReceivedFrom: Array<{ received_from: string }> = [];
+  let historicalAccounts: Array<{ account_name: string }> = [];
+  try {
+    historicalCreditCats = db
+      .prepare(
+        `SELECT DISTINCT TRIM(category) as category FROM daily_credits
+         WHERE is_deleted = 0 AND TRIM(COALESCE(category, '')) != ''`
+      )
+      .all() as Array<{ category: string }>;
+    historicalReceivedFrom = db
+      .prepare(
+        `SELECT TRIM(received_from) as received_from, MAX(id) as latest_id FROM daily_credits
+         WHERE is_deleted = 0 AND TRIM(COALESCE(received_from, '')) != ''
+         GROUP BY LOWER(TRIM(received_from)) ORDER BY latest_id DESC`
+      )
+      .all() as Array<{ received_from: string }>;
+    historicalAccounts = db
+      .prepare(
+        `SELECT TRIM(account_name) as account_name, MAX(id) as latest_id FROM daily_credits
+         WHERE is_deleted = 0 AND TRIM(COALESCE(account_name, '')) != ''
+         GROUP BY LOWER(TRIM(account_name)) ORDER BY latest_id DESC`
+      )
+      .all() as Array<{ account_name: string }>;
+  } catch {
+    // Non-fatal if table not initialized yet
+  }
+
   const activeUsers = db
     .prepare(`SELECT full_name FROM users WHERE is_active = 1 AND TRIM(COALESCE(full_name, '')) != '' ORDER BY full_name ASC`)
     .all() as Array<{ full_name: string }>;
@@ -189,6 +253,22 @@ function getExpenseMetaPayload() {
     if (!key || seenCat.has(key)) continue;
     seenCat.add(key);
     customCategories.push(r.category.trim());
+  }
+
+  const seenCreditCat = new Set<string>(DEFAULT_CREDIT_CATEGORIES.map((c) => c.toLowerCase()));
+  const customCreditCategories: string[] = [];
+  for (const r of savedRows) {
+    if (r.option_type !== 'credit_category') continue;
+    const key = r.label.trim().toLowerCase();
+    if (!key || seenCreditCat.has(key)) continue;
+    seenCreditCat.add(key);
+    customCreditCategories.push(r.label.trim());
+  }
+  for (const r of historicalCreditCats) {
+    const key = r.category.trim().toLowerCase();
+    if (!key || seenCreditCat.has(key)) continue;
+    seenCreditCat.add(key);
+    customCreditCategories.push(r.category.trim());
   }
 
   const seenSpender = new Set<string>();
@@ -230,10 +310,47 @@ function getExpenseMetaPayload() {
     pushVendor(r.vendor_name);
   }
 
+  const seenReceivedFrom = new Set<string>();
+  const receivedFromNames: string[] = [];
+  const pushReceivedFrom = (raw: string) => {
+    const clean = normalizeVendorName(raw);
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seenReceivedFrom.has(key)) return;
+    seenReceivedFrom.add(key);
+    receivedFromNames.push(clean);
+  };
+  for (const r of savedRows) {
+    if (r.option_type === 'received_from') pushReceivedFrom(r.label);
+  }
+  for (const r of historicalReceivedFrom) {
+    pushReceivedFrom(r.received_from);
+  }
+
+  const seenAccounts = new Set<string>(['cash in hand', 'main bank account']);
+  const accountNames: string[] = ['Cash in Hand', 'Main Bank Account'];
+  const pushAccount = (raw: string) => {
+    const clean = normalizeVendorName(raw);
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seenAccounts.has(key)) return;
+    seenAccounts.add(key);
+    accountNames.push(clean);
+  };
+  for (const r of savedRows) {
+    if (r.option_type === 'account_name') pushAccount(r.label);
+  }
+  for (const r of historicalAccounts) {
+    pushAccount(r.account_name);
+  }
+
   return {
     default_categories: DEFAULT_EXPENSE_CATEGORIES,
     custom_categories: customCategories,
     categories: [...DEFAULT_EXPENSE_CATEGORIES, ...customCategories],
+    default_credit_categories: DEFAULT_CREDIT_CATEGORIES,
+    custom_credit_categories: customCreditCategories,
+    credit_categories: [...DEFAULT_CREDIT_CATEGORIES, ...customCreditCategories],
     spent_by_names: spentByNames,
     saved_spent_by: savedRows
       .filter((r) => r.option_type === 'spent_by')
@@ -242,11 +359,23 @@ function getExpenseMetaPayload() {
     saved_vendors: savedRows
       .filter((r) => r.option_type === 'vendor_name')
       .map((r) => ({ id: r.id, label: r.label, usage_count: r.usage_count })),
+    received_from_names: receivedFromNames,
+    saved_received_from: savedRows
+      .filter((r) => r.option_type === 'received_from')
+      .map((r) => ({ id: r.id, label: r.label, usage_count: r.usage_count })),
+    account_names: accountNames,
     saved_custom_categories: savedRows
       .filter(
         (r) =>
           r.option_type === 'category' &&
           !DEFAULT_EXPENSE_CATEGORIES.some((d) => d.toLowerCase() === r.label.trim().toLowerCase())
+      )
+      .map((r) => ({ id: r.id, label: r.label, usage_count: r.usage_count })),
+    saved_credit_categories: savedRows
+      .filter(
+        (r) =>
+          r.option_type === 'credit_category' &&
+          !DEFAULT_CREDIT_CATEGORIES.some((d) => d.toLowerCase() === r.label.trim().toLowerCase())
       )
       .map((r) => ({ id: r.id, label: r.label, usage_count: r.usage_count })),
   };
@@ -437,22 +566,25 @@ financeDocsRouter.get('/expenses/meta', requireAuth, requireRole('admin', 'manag
 });
 
 financeDocsRouter.post('/expenses/meta', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const optionType =
-    req.body?.option_type === 'category'
-      ? 'category'
-      : req.body?.option_type === 'spent_by'
-      ? 'spent_by'
-      : req.body?.option_type === 'vendor_name'
-      ? 'vendor_name'
-      : null;
+  const validTypes: SavedOptionType[] = [
+    'category',
+    'spent_by',
+    'vendor_name',
+    'credit_category',
+    'received_from',
+    'account_name',
+  ];
+  const optionType = validTypes.includes(req.body?.option_type) ? (req.body.option_type as SavedOptionType) : null;
   if (!optionType) {
-    res.status(400).json({ error: 'option_type must be category, spent_by, or vendor_name' });
+    res.status(400).json({ error: 'Invalid option_type' });
     return;
   }
   const cleanLabel =
     optionType === 'category'
       ? normalizeExpenseCategory(req.body?.label)
-      : optionType === 'vendor_name'
+      : optionType === 'credit_category'
+      ? normalizeCreditCategory(req.body?.label)
+      : optionType === 'vendor_name' || optionType === 'received_from' || optionType === 'account_name'
       ? normalizeVendorName(req.body?.label)
       : normalizeSpentByName(req.body?.label);
   if (!cleanLabel) {
@@ -473,68 +605,86 @@ financeDocsRouter.delete('/expenses/meta/:id', requireAuth, requireRole('admin',
   res.json({ ok: true, ...getExpenseMetaPayload() });
 });
 
-financeDocsRouter.get('/expenses', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 'e.location_id');
-  const params: unknown[] = [...scope.params];
-  let where = scope.clause;
+financeDocsRouter.get(
+  '/expenses',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  requirePermission('expenses_view', 'expenses_add', 'expenses_edit', 'expenses_approve', 'reports_view'),
+  (req: AuthedRequest, res) => {
+    const params: unknown[] = [];
+    let where = buildScopeFilterSql(req.user!, 'e.location_id', 'e.contract_id', params);
 
-  if (req.query.only_ration_rent === '1') {
-    where += ` AND e.category IN ('Ration', 'Room Rent')`;
-  } else if (req.query.category && normalizeExpenseCategory(req.query.category)) {
-    where += ' AND LOWER(e.category) = LOWER(?)';
-    params.push(normalizeExpenseCategory(req.query.category));
-  }
-  if (req.query.location_id) {
-    where += ' AND e.location_id = ?';
-    params.push(Number(req.query.location_id));
-  }
-  if (req.query.contract_id) {
-    where += ' AND e.contract_id = ?';
-    params.push(Number(req.query.contract_id));
-  }
-  if (req.query.month) {
-    where += ' AND substr(e.expense_date, 1, 7) = ?';
-    params.push(String(req.query.month));
-  }
-  if (req.query.status) {
-    where += ' AND e.status = ?';
-    params.push(String(req.query.status));
-  }
-  if (req.query.spent_by && String(req.query.spent_by).trim()) {
-    where += ` AND LOWER(COALESCE(NULLIF(TRIM(e.spent_by), ''), u.full_name, '')) LIKE ?`;
-    params.push(`%${String(req.query.spent_by).trim().toLowerCase()}%`);
-  }
-  if (req.query.vendor_name && String(req.query.vendor_name).trim()) {
-    where += ` AND LOWER(TRIM(COALESCE(e.vendor_name, ''))) LIKE ?`;
-    params.push(`%${String(req.query.vendor_name).trim().toLowerCase()}%`);
-  }
+    if (req.query.only_ration_rent === '1') {
+      where += ` AND e.category IN ('Ration', 'Room Rent')`;
+    } else if (req.query.category && normalizeExpenseCategory(req.query.category)) {
+      where += ' AND LOWER(e.category) = LOWER(?)';
+      params.push(normalizeExpenseCategory(req.query.category));
+    }
+    if (req.query.location_id) {
+      where += ' AND e.location_id = ?';
+      params.push(Number(req.query.location_id));
+    }
+    if (req.query.contract_id) {
+      where += ' AND e.contract_id = ?';
+      params.push(Number(req.query.contract_id));
+    }
+    if (req.query.month) {
+      where += ' AND substr(e.expense_date, 1, 7) = ?';
+      params.push(String(req.query.month));
+    }
+    if (req.query.from_date && /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.from_date))) {
+      where += ' AND e.expense_date >= ?';
+      params.push(String(req.query.from_date));
+    }
+    if (req.query.to_date && /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.to_date))) {
+      where += ' AND e.expense_date <= ?';
+      params.push(String(req.query.to_date));
+    }
+    if (req.query.payment_mode && String(req.query.payment_mode).trim()) {
+      where += ' AND LOWER(TRIM(COALESCE(e.payment_mode, \'\'))) = LOWER(?)';
+      params.push(String(req.query.payment_mode).trim());
+    }
+    if (req.query.status) {
+      where += ' AND e.status = ?';
+      params.push(String(req.query.status));
+    }
+    if (req.query.spent_by && String(req.query.spent_by).trim()) {
+      where += ` AND LOWER(COALESCE(NULLIF(TRIM(e.spent_by), ''), u.full_name, '')) LIKE ?`;
+      params.push(`%${String(req.query.spent_by).trim().toLowerCase()}%`);
+    }
+    if (req.query.vendor_name && String(req.query.vendor_name).trim()) {
+      where += ` AND LOWER(TRIM(COALESCE(e.vendor_name, ''))) LIKE ?`;
+      params.push(`%${String(req.query.vendor_name).trim().toLowerCase()}%`);
+    }
 
-  const expenses = db
-    .prepare(
-      `SELECT e.*,
-              CASE WHEN f.is_deleted = 1 THEN NULL ELSE e.receipt_file_id END as receipt_file_id,
-              l.name as location_name, c.work_order_number,
-              CASE WHEN f.is_deleted = 1 THEN NULL ELSE f.original_name END as receipt_filename,
-              u.full_name as created_by_name,
-              au.full_name as approved_by_name
-       FROM expenses e
-       LEFT JOIN locations l ON l.id = e.location_id
-       LEFT JOIN contracts c ON c.id = e.contract_id
-       LEFT JOIN files f ON f.id = e.receipt_file_id
-       LEFT JOIN users u ON u.id = e.created_by
-       LEFT JOIN users au ON au.id = e.approved_by
-       WHERE e.is_deleted = 0 AND ${where}
-       ORDER BY e.expense_date DESC, e.id DESC`
-    )
-    .all(...params);
+    const expenses = db
+      .prepare(
+        `SELECT e.*,
+                CASE WHEN f.is_deleted = 1 THEN NULL ELSE e.receipt_file_id END as receipt_file_id,
+                l.name as location_name, c.work_order_number,
+                CASE WHEN f.is_deleted = 1 THEN NULL ELSE f.original_name END as receipt_filename,
+                u.full_name as created_by_name,
+                au.full_name as approved_by_name
+         FROM expenses e
+         LEFT JOIN locations l ON l.id = e.location_id
+         LEFT JOIN contracts c ON c.id = e.contract_id
+         LEFT JOIN files f ON f.id = e.receipt_file_id
+         LEFT JOIN users u ON u.id = e.created_by
+         LEFT JOIN users au ON au.id = e.approved_by
+         WHERE e.is_deleted = 0 AND ${where}
+         ORDER BY e.expense_date DESC, e.id DESC`
+      )
+      .all(...params);
 
-  res.json({ expenses });
-});
+    res.json({ expenses });
+  }
+);
 
 financeDocsRouter.post(
   '/expenses',
   requireAuth,
   requireRole('admin', 'manager'),
+  requirePermission('expenses_add'),
   memoryUpload.single('receipt'),
   (req: AuthedRequest, res) => {
     const {
@@ -547,19 +697,58 @@ financeDocsRouter.post(
       description,
       amount,
       payment_mode = 'Cash',
+      reference_number = '',
       source = 'Manual',
+      allow_duplicate = '0',
     } = req.body ?? {};
 
     const cleanCategory = normalizeExpenseCategory(category);
-    if (!expense_date || !cleanCategory || !description || !amount || Number(amount) <= 0) {
+    const numAmount = Math.round(Number(amount) * 100) / 100;
+    if (!expense_date || !cleanCategory || !description || !Number.isFinite(numAmount) || numAmount <= 0) {
       res.status(400).json({ error: 'Date, valid category, description, and positive amount are required' });
       return;
     }
 
     const locId = location_id ? Number(location_id) : null;
-    if (req.user!.role === 'manager' && (!locId || !canAccessLocation(req.user!, locId))) {
-      res.status(403).json({ error: 'Managers must select an assigned location for expenses' });
-      return;
+    const conId = contract_id ? Number(contract_id) : null;
+    if (req.user!.role === 'manager') {
+      if (!locId || !canAccessLocation(req.user!, locId)) {
+        res.status(403).json({ error: 'You must select an assigned location for expenses' });
+        return;
+      }
+      if (!canAccessContract(req.user!, conId, locId)) {
+        res.status(403).json({ error: 'You are restricted to your assigned work orders for this location' });
+        return;
+      }
+    }
+
+    const cleanDesc = String(description).trim();
+    const cleanRef = String(reference_number || '').trim().slice(0, 120);
+    const vendorClean = normalizeVendorName(vendor_name);
+    const fp = buildExpenseFingerprint({
+      locationId: locId,
+      expenseDate: String(expense_date),
+      amount: numAmount,
+      vendorName: vendorClean,
+      description: cleanRef ? `${cleanDesc} ${cleanRef}` : cleanDesc,
+    });
+
+    // Duplicate entry protection unless explicitly confirmed
+    if (allow_duplicate !== '1' && allow_duplicate !== true) {
+      const existingDup = db
+        .prepare(
+          `SELECT id, voucher_number FROM expenses
+           WHERE is_deleted = 0 AND status != 'Reversed' AND fingerprint = ? AND fingerprint != ''
+           LIMIT 1`
+        )
+        .get(fp) as { id: number; voucher_number: string } | undefined;
+      if (existingDup) {
+        res.status(409).json({
+          error: `Possible duplicate expense detected (matches ${existingDup.voucher_number || `#${existingDup.id}`}). Change description/reference or confirm to save anyway.`,
+          duplicate_voucher: existingDup.voucher_number,
+        });
+        return;
+      }
     }
 
     try {
@@ -574,35 +763,39 @@ financeDocsRouter.post(
         receiptFileId = saved.id;
       }
 
-      const initialStatus = req.user!.role === 'admin' ? 'Approved' : 'Pending';
+      const canAutoApprove =
+        req.user!.role === 'admin' ||
+        (hasGranularPermission(req.user!, 'expenses_approve') && hasGranularPermission(req.user!, 'can_self_approve'));
+      const initialStatus = canAutoApprove ? 'Approved' : 'Pending';
       const validSource = source === 'RationRoomRent' ? 'RationRoomRent' : 'Manual';
       const voucherNumber = generateNextVoucherNumber();
       const spentByClean = normalizeSpentByName(spent_by) || normalizeSpentByName(req.user!.full_name);
-      const vendorClean = normalizeVendorName(vendor_name);
 
       // deduct_from_salary is hard-enforced to 0 (Ration & Room Rent are ALWAYS Company Expenses)
       const info = db
         .prepare(
           `INSERT INTO expenses
-           (voucher_number, location_id, contract_id, expense_date, category, vendor_name, spent_by, description, amount, payment_mode, deduct_from_salary, receipt_file_id, status, source, approved_by, approved_at, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
+           (voucher_number, location_id, contract_id, expense_date, category, vendor_name, spent_by, description, amount, payment_mode, reference_number, fingerprint, deduct_from_salary, receipt_file_id, status, source, approved_by, approved_at, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           voucherNumber,
           locId,
-          contract_id ? Number(contract_id) : null,
+          conId,
           String(expense_date),
           cleanCategory,
           vendorClean,
           spentByClean,
-          String(description).trim(),
-          Math.round(Number(amount) * 100) / 100,
+          cleanDesc,
+          numAmount,
           String(payment_mode).trim() || 'Cash',
+          cleanRef,
+          fp,
           receiptFileId,
           initialStatus,
           validSource,
-          req.user!.role === 'admin' ? req.user!.id : null,
-          req.user!.role === 'admin' ? new Date().toISOString() : null,
+          canAutoApprove ? req.user!.id : null,
+          canAutoApprove ? new Date().toISOString() : null,
           req.user!.id
         );
 
@@ -615,7 +808,7 @@ financeDocsRouter.post(
         'EXPENSE_CREATED',
         validSource === 'RationRoomRent' ? 'Ration & Room Rent' : 'Expenses',
         info.lastInsertRowid,
-        `${voucherNumber} ${cleanCategory}: INR ${amount} · Spent by: ${spentByClean || req.user!.full_name} (${initialStatus})`
+        `${voucherNumber} ${cleanCategory}: INR ${numAmount} · Spent by: ${spentByClean || req.user!.full_name} (${initialStatus})`
       );
       res.status(201).json({ id: info.lastInsertRowid, voucher_number: voucherNumber, status: initialStatus });
     } catch (err: unknown) {
@@ -624,85 +817,116 @@ financeDocsRouter.post(
   }
 );
 
-financeDocsRouter.put('/expenses/:id', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const id = Number(req.params.id);
-  const existing = db.prepare(`SELECT * FROM expenses WHERE id = ? AND is_deleted = 0`).get(id) as
-    | {
-        id: number;
-        location_id: number | null;
-        contract_id: number | null;
-        expense_date: string;
-        category: string;
-        vendor_name: string;
-        spent_by?: string;
-        description: string;
-        amount: number;
-        payment_mode: string;
-        status: string;
-        created_by: number;
-        voucher_number: string;
-        row_version?: number;
+financeDocsRouter.put(
+  '/expenses/:id',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  requirePermission('expenses_edit'),
+  (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare(`SELECT * FROM expenses WHERE id = ? AND is_deleted = 0`).get(id) as
+      | {
+          id: number;
+          location_id: number | null;
+          contract_id: number | null;
+          expense_date: string;
+          category: string;
+          vendor_name: string;
+          spent_by?: string;
+          description: string;
+          amount: number;
+          payment_mode: string;
+          reference_number?: string;
+          status: string;
+          created_by: number;
+          voucher_number: string;
+          row_version?: number;
+        }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Expense not found' });
+      return;
+    }
+    if (req.user!.role === 'manager') {
+      if (!existing.location_id || !canAccessContract(req.user!, existing.contract_id, existing.location_id)) {
+        res.status(403).json({ error: 'Access denied' });
+        return;
       }
-    | undefined;
-  if (!existing) {
-    res.status(404).json({ error: 'Expense not found' });
-    return;
-  }
-  if (req.user!.role === 'manager') {
-    if (!existing.location_id || !canAccessLocation(req.user!, existing.location_id)) {
-      res.status(403).json({ error: 'Access denied' });
+      if (existing.status !== 'Pending') {
+        res.status(403).json({ error: 'Approved or rejected expenses can only be edited by Admin' });
+        return;
+      }
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const expectedVersionRaw = body.expected_version;
+    const hasExpectedVersion = expectedVersionRaw !== undefined && expectedVersionRaw !== null && expectedVersionRaw !== '';
+    const expectedVersion = hasExpectedVersion ? Number(expectedVersionRaw) : null;
+    const currentVersion = Number(existing.row_version || 1);
+    if (hasExpectedVersion && (!Number.isFinite(expectedVersion) || expectedVersion !== currentVersion)) {
+      res.status(409).json({
+        error: `This expense was modified by another user (expected version ${expectedVersionRaw}, current version ${currentVersion}). Please refresh and review before saving again.`,
+        current_version: currentVersion,
+      });
       return;
     }
-    if (existing.status !== 'Pending') {
-      res.status(403).json({ error: 'Approved or rejected expenses can only be edited by Admin' });
+
+    const clearFields = parseClearFields(body);
+    const targetLocId = mergeNullableId(body.location_id, existing.location_id, 'location_id', clearFields);
+    const targetContractId = mergeNullableId(body.contract_id, existing.contract_id, 'contract_id', clearFields);
+    const nextDate = mergeText(body.expense_date, existing.expense_date, 'expense_date', clearFields, { required: true });
+    const nextCategory = normalizeExpenseCategory(body.category) || existing.category;
+    const nextVendor = mergeText(body.vendor_name, existing.vendor_name, 'vendor_name', clearFields);
+    const nextSpentBy = normalizeSpentByName(
+      mergeText(body.spent_by, existing.spent_by || '', 'spent_by', clearFields)
+    );
+    const nextDesc = mergeText(body.description, existing.description, 'description', clearFields, { required: true });
+    const nextAmount = mergeNumber(body.amount, existing.amount, 'amount', new Set(), { min: 0.01, round2: true });
+    const nextPaymentMode = mergeText(body.payment_mode, existing.payment_mode, 'payment_mode', clearFields, { required: true }) || 'Cash';
+    const nextRef = mergeText(body.reference_number, existing.reference_number || '', 'reference_number', clearFields).slice(0, 120);
+
+    if (!nextDate || !nextDesc || nextAmount <= 0) {
+      res.status(400).json({ error: 'Date, valid category, description, and positive amount are required' });
       return;
     }
-  }
+    if (req.user!.role === 'manager' && (!targetLocId || !canAccessContract(req.user!, targetContractId, targetLocId))) {
+      res.status(403).json({ error: 'You can only assign expenses to your assigned sites and work orders' });
+      return;
+    }
 
-  const body = (req.body ?? {}) as Record<string, unknown>;
-  const expectedVersionRaw = body.expected_version;
-  const hasExpectedVersion = expectedVersionRaw !== undefined && expectedVersionRaw !== null && expectedVersionRaw !== '';
-  const expectedVersion = hasExpectedVersion ? Number(expectedVersionRaw) : null;
-  const currentVersion = Number(existing.row_version || 1);
-  if (hasExpectedVersion && (!Number.isFinite(expectedVersion) || expectedVersion !== currentVersion)) {
-    res.status(409).json({
-      error: `This expense was modified by another user (expected version ${expectedVersionRaw}, current version ${currentVersion}). Please refresh and review before saving again.`,
-      current_version: currentVersion,
-    });
-    return;
-  }
-
-  const clearFields = parseClearFields(body);
-  const targetLocId = mergeNullableId(body.location_id, existing.location_id, 'location_id', clearFields);
-  const targetContractId = mergeNullableId(body.contract_id, existing.contract_id, 'contract_id', clearFields);
-  const nextDate = mergeText(body.expense_date, existing.expense_date, 'expense_date', clearFields, { required: true });
-  const nextCategory = normalizeExpenseCategory(body.category) || existing.category;
-  const nextVendor = mergeText(body.vendor_name, existing.vendor_name, 'vendor_name', clearFields);
-  const nextSpentBy = normalizeSpentByName(
-    mergeText(body.spent_by, existing.spent_by || '', 'spent_by', clearFields)
-  );
-  const nextDesc = mergeText(body.description, existing.description, 'description', clearFields, { required: true });
-  const nextAmount = mergeNumber(body.amount, existing.amount, 'amount', new Set(), { min: 0.01, round2: true });
-  const nextPaymentMode = mergeText(body.payment_mode, existing.payment_mode, 'payment_mode', clearFields, { required: true }) || 'Cash';
-
-  if (!nextDate || !nextDesc || nextAmount <= 0) {
-    res.status(400).json({ error: 'Date, valid category, description, and positive amount are required' });
-    return;
-  }
-  if (req.user!.role === 'manager' && (!targetLocId || !canAccessLocation(req.user!, targetLocId))) {
-    res.status(403).json({ error: 'Managers can only assign expenses to their own sites' });
-    return;
-  }
-
-  const updateRes = db.transaction(() => {
-    if (hasExpectedVersion) {
+    const updateRes = db.transaction(() => {
+      if (hasExpectedVersion) {
+        return db
+          .prepare(
+            `UPDATE expenses
+             SET location_id = ?, contract_id = ?, expense_date = ?, category = ?, vendor_name = ?, spent_by = ?,
+                 description = ?, amount = ?, payment_mode = ?, reference_number = ?, updated_by = ?, updated_at = datetime('now'),
+                 row_version = COALESCE(row_version, 1) + 1
+             WHERE id = ? AND COALESCE(row_version, 1) = ?`
+          )
+          .run(
+            targetLocId,
+            targetContractId,
+            nextDate,
+            nextCategory,
+            nextVendor,
+            nextSpentBy,
+            nextDesc,
+            nextAmount,
+            nextPaymentMode,
+            nextRef,
+            req.user!.id,
+            id,
+            expectedVersion
+          );
+      }
       return db
         .prepare(
           `UPDATE expenses
            SET location_id = ?, contract_id = ?, expense_date = ?, category = ?, vendor_name = ?, spent_by = ?,
-               description = ?, amount = ?, payment_mode = ?, updated_by = ?, updated_at = datetime('now'),
+               description = ?, amount = ?, payment_mode = ?, reference_number = ?, updated_by = ?, updated_at = datetime('now'),
                row_version = COALESCE(row_version, 1) + 1
-           WHERE id = ? AND COALESCE(row_version, 1) = ?`
+           WHERE id = ?`
         )
         .run(
           targetLocId,
@@ -714,63 +938,80 @@ financeDocsRouter.put('/expenses/:id', requireAuth, requireRole('admin', 'manage
           nextDesc,
           nextAmount,
           nextPaymentMode,
+          nextRef,
           req.user!.id,
-          id,
-          expectedVersion
+          id
         );
+    })();
+
+    if (updateRes.changes === 0) {
+      res.status(409).json({
+        error: 'This expense was concurrently updated by another user. Please refresh and try again.',
+      });
+      return;
     }
-    return db
-      .prepare(
-        `UPDATE expenses
-         SET location_id = ?, contract_id = ?, expense_date = ?, category = ?, vendor_name = ?, spent_by = ?,
-             description = ?, amount = ?, payment_mode = ?, updated_by = ?, updated_at = datetime('now'),
-             row_version = COALESCE(row_version, 1) + 1
-         WHERE id = ?`
-      )
-      .run(
-        targetLocId,
-        targetContractId,
-        nextDate,
-        nextCategory,
-        nextVendor,
-        nextSpentBy,
-        nextDesc,
-        nextAmount,
-        nextPaymentMode,
-        req.user!.id,
-        id
-      );
-  })();
 
-  if (updateRes.changes === 0) {
-    res.status(409).json({
-      error: 'This expense was concurrently updated by another user. Please refresh and try again.',
-    });
-    return;
+    rememberExpenseOption('spent_by', nextSpentBy, req.user!.id);
+    if (nextVendor) rememberExpenseOption('vendor_name', nextVendor, req.user!.id);
+    rememberExpenseOption('category', nextCategory, req.user!.id);
+    logActivity(req.user, 'EXPENSE_UPDATED', 'Expenses', id, `Updated ${existing.voucher_number || `#${id}`} (${nextCategory}, INR ${nextAmount})`);
+    res.json({ ok: true, row_version: currentVersion + 1 });
   }
+);
 
-  rememberExpenseOption('spent_by', nextSpentBy, req.user!.id);
-  if (nextVendor) rememberExpenseOption('vendor_name', nextVendor, req.user!.id);
-  rememberExpenseOption('category', nextCategory, req.user!.id);
-  logActivity(req.user, 'EXPENSE_UPDATED', 'Expenses', id, `Updated ${existing.voucher_number || `#${id}`} (${nextCategory}, INR ${nextAmount})`);
-  res.json({ ok: true, row_version: currentVersion + 1 });
-});
+financeDocsRouter.patch(
+  '/expenses/:id/approval',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  requirePermission('expenses_approve'),
+  (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    const { status, reason = '' } = req.body ?? {};
+    if (!['Approved', 'Rejected'].includes(status)) {
+      res.status(400).json({ error: 'Status must be Approved or Rejected' });
+      return;
+    }
 
-financeDocsRouter.patch('/expenses/:id/approval', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
-  const id = Number(req.params.id);
-  const { status } = req.body ?? {};
-  if (!['Approved', 'Rejected'].includes(status)) {
-    res.status(400).json({ error: 'Status must be Approved or Rejected' });
-    return;
+    const exp = db
+      .prepare(`SELECT id, location_id, contract_id, created_by, voucher_number, status FROM expenses WHERE id = ? AND is_deleted = 0`)
+      .get(id) as
+      | { id: number; location_id: number | null; contract_id: number | null; created_by: number | null; voucher_number: string; status: string }
+      | undefined;
+    if (!exp) {
+      res.status(404).json({ error: 'Expense not found' });
+      return;
+    }
+
+    if (req.user!.role !== 'admin') {
+      if (!exp.location_id || !canAccessContract(req.user!, exp.contract_id, exp.location_id)) {
+        res.status(403).json({ error: 'Not authorized to approve expenses outside your assigned scope' });
+        return;
+      }
+      if (exp.created_by === req.user!.id && !hasGranularPermission(req.user!, 'can_self_approve')) {
+        res.status(403).json({
+          error: 'Self-approval is disabled for your account. Another authorized approver or Admin must review this entry.',
+        });
+        return;
+      }
+    }
+
+    const cleanReason = String(reason || '').trim().slice(0, 300);
+    db.prepare(
+      `UPDATE expenses
+       SET status = ?, rejection_reason = ?, approved_by = ?, approved_at = datetime('now'), updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(status, status === 'Rejected' ? cleanReason : '', req.user!.id, id);
+
+    logActivity(
+      req.user,
+      `EXPENSE_${status.toUpperCase()}`,
+      'Expenses',
+      id,
+      `${req.user!.full_name} marked expense ${exp.voucher_number || `#${id}`} as ${status}${cleanReason ? ` (Reason: ${cleanReason})` : ''}`
+    );
+    res.json({ ok: true, status });
   }
-
-  db.prepare(
-    `UPDATE expenses SET status = ?, approved_by = ?, approved_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`
-  ).run(status, req.user!.id, id);
-
-  logActivity(req.user, `EXPENSE_${status.toUpperCase()}`, 'Expenses', id, `Admin marked expense #${id} as ${status}`);
-  res.json({ ok: true });
-});
+);
 
 // Controlled reversal for approved financial expense records (preserves full audit trail)
 financeDocsRouter.post('/expenses/:id/reverse', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
@@ -972,33 +1213,51 @@ financeDocsRouter.post('/expenses/commit-extracted', requireAuth, requireRole('a
   res.status(201).json({ ok: true, inserted, skippedDuplicates, materialsPosted, status: initialStatus });
 });
 
-financeDocsRouter.delete('/expenses/:id', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
-  const id = Number(req.params.id);
-  const exp = db.prepare(`SELECT status, voucher_number, description FROM expenses WHERE id = ? AND is_deleted = 0`).get(id) as
-    | { status: string; voucher_number: string; description: string }
-    | undefined;
-  if (!exp) {
-    res.status(404).json({ error: 'Expense not found' });
-    return;
+financeDocsRouter.delete(
+  '/expenses/:id',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  requirePermission('expenses_delete'),
+  (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    const exp = db
+      .prepare(`SELECT status, voucher_number, description, location_id, contract_id FROM expenses WHERE id = ? AND is_deleted = 0`)
+      .get(id) as
+      | { status: string; voucher_number: string; description: string; location_id: number | null; contract_id: number | null }
+      | undefined;
+    if (!exp) {
+      res.status(404).json({ error: 'Expense not found' });
+      return;
+    }
+    if (req.user!.role !== 'admin') {
+      if (!exp.location_id || !canAccessContract(req.user!, exp.contract_id, exp.location_id)) {
+        res.status(403).json({ error: 'Not authorized to delete expenses outside your assigned scope' });
+        return;
+      }
+      if (exp.status !== 'Pending') {
+        res.status(403).json({ error: 'Only Pending expenses can be deleted by non-admin users' });
+        return;
+      }
+    }
+    if (exp.status === 'Approved') {
+      res.status(409).json({
+        error: 'Approved financial expenses cannot be deleted. Use Controlled Reversal with a mandatory reason to preserve the audit trail.',
+      });
+      return;
+    }
+    const reason = String(req.body?.reason || req.query.reason || `Archived by ${req.user!.full_name}`).trim().slice(0, 300);
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE expenses
+         SET is_deleted = 1, deleted_by = ?, deleted_at = datetime('now'), delete_reason = ?,
+             updated_by = ?, updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(req.user!.id, reason, req.user!.id, id);
+    })();
+    logActivity(req.user, 'EXPENSE_SOFT_DELETED', 'Expenses', id, `Archived expense ${exp.voucher_number || `#${id}`} (${exp.description}). Reason: ${reason}`);
+    res.json({ ok: true, soft_deleted: true });
   }
-  if (exp.status === 'Approved') {
-    res.status(409).json({
-      error: 'Approved financial expenses cannot be deleted. Use Controlled Reversal with a mandatory reason to preserve the audit trail.',
-    });
-    return;
-  }
-  const reason = String(req.body?.reason || req.query.reason || 'Archived by Admin').trim().slice(0, 300);
-  db.transaction(() => {
-    db.prepare(
-      `UPDATE expenses
-       SET is_deleted = 1, deleted_by = ?, deleted_at = datetime('now'), delete_reason = ?,
-           updated_by = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(req.user!.id, reason, req.user!.id, id);
-  })();
-  logActivity(req.user, 'EXPENSE_SOFT_DELETED', 'Expenses', id, `Archived expense ${exp.voucher_number || `#${id}`} (${exp.description}). Reason: ${reason}`);
-  res.json({ ok: true, soft_deleted: true });
-});
+);
 
 // ================= BANK STATEMENT UPLOAD & AUTOMATIC EXPENSE DETECTION =================
 

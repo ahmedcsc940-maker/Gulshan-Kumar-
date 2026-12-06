@@ -31,6 +31,8 @@ import { leaveRequestsRouter } from './server/routes/leaveRequests.ts';
 import { driveBackupsRouter } from './server/routes/driveBackups.ts';
 import { androidApkRouter, serveAndroidAssetLinks } from './server/routes/androidApk.ts';
 import { cleanupAllPdfTemp, initPdfTempCleanup, pdfToolsRouter } from './server/routes/pdfTools.ts';
+import { permissionsAssignmentsRouter } from './server/routes/permissionsAssignments.ts';
+import { dailyFinanceRouter } from './server/routes/dailyFinance.ts';
 import { idempotencyMiddleware } from './server/idempotency.ts';
 
 function registerGracefulDbShutdown() {
@@ -128,6 +130,8 @@ async function startServer() {
   app.use('/api', leaveRequestsRouter);
   app.use('/api', driveBackupsRouter);
   app.use('/api', androidApkRouter);
+  app.use('/api', permissionsAssignmentsRouter);
+  app.use('/api', dailyFinanceRouter);
   app.use('/api', cloudSyncRouter);
 
   app.get('/.well-known/assetlinks.json', async (req, res) => {

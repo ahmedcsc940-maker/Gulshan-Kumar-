@@ -15,8 +15,18 @@ import {
   RotateCcw,
   Link2,
   Sparkles,
+  ArrowUpRight,
+  ArrowDownLeft,
+  BarChart3,
 } from 'lucide-react';
-import { apiFetch, computeClearFields, downloadPrivateFile, type AuthUser } from '../lib/api';
+import {
+  apiFetch,
+  computeClearFields,
+  downloadPrivateFile,
+  hasGranularPermission,
+  type AuthUser,
+} from '../lib/api';
+import { DailyCreditsPanel, DailyFinanceSummaryPanel } from './DailyCreditsAndSummary';
 import { useFormDraft } from '../lib/useFormDraft';
 import {
   CURRENT_MONTH_ISO,
@@ -97,12 +107,15 @@ interface ExpenseRow {
   description: string;
   amount: number;
   payment_mode: string;
+  reference_number?: string;
   deduct_from_salary: number;
   receipt_file_id: string | null;
   receipt_filename: string | null;
   status: 'Pending' | 'Approved' | 'Rejected' | 'Reversed';
+  rejection_reason?: string;
   reversal_reason?: string;
   source: string;
+  created_by?: number | null;
   created_by_name: string | null;
   approved_by_name: string | null;
   row_version?: number;
@@ -135,12 +148,31 @@ export function ExpensesModule({
   onlyRationRent?: boolean;
 }) {
   const isAdmin = user.role === 'admin';
+  const canViewExpenses = isAdmin || hasGranularPermission(user, 'expenses_view') || hasGranularPermission(user, 'expenses_add');
+  const canAddExpenses = isAdmin || hasGranularPermission(user, 'expenses_add');
+  const canEditExpenses = isAdmin || hasGranularPermission(user, 'expenses_edit');
+  const canDeleteExpenses = isAdmin || hasGranularPermission(user, 'expenses_delete');
+  const canApproveExpenses = isAdmin || hasGranularPermission(user, 'expenses_approve');
+  const canSelfApprove = isAdmin || hasGranularPermission(user, 'can_self_approve');
+  const canExportExpenses = isAdmin || hasGranularPermission(user, 'reports_export');
+  const canViewCredits = isAdmin || hasGranularPermission(user, 'credits_view') || hasGranularPermission(user, 'credits_add');
+  const canViewSummary = isAdmin || canViewExpenses || canViewCredits || hasGranularPermission(user, 'reports_view');
+
+  const [financeTab, setFinanceTab] = useState<'debit' | 'credit' | 'summary'>(() => {
+    if (onlyRationRent || canViewExpenses) return 'debit';
+    if (canViewCredits) return 'credit';
+    return 'summary';
+  });
+
   const [expenses, setExpenses] = useState<ExpenseRow[]>([]);
   const [locations, setLocations] = useState<LocOpt[]>([]);
   const [contracts, setContracts] = useState<ConOpt[]>([]);
   const [filterLoc, setFilterLoc] = useState('');
   const [filterMonth, setFilterMonth] = useState('');
+  const [filterFrom, setFilterFrom] = useState('');
+  const [filterTo, setFilterTo] = useState('');
   const [filterCat, setFilterCat] = useState('');
+  const [filterPayMode, setFilterPayMode] = useState('');
   const [filterSpentBy, setFilterSpentBy] = useState('');
   const [filterVendor, setFilterVendor] = useState('');
   const [loading, setLoading] = useState(true);
@@ -151,6 +183,8 @@ export function ExpensesModule({
   const [deleteTarget, setDeleteTarget] = useState<ExpenseRow | null>(null);
   const [reverseTarget, setReverseTarget] = useState<ExpenseRow | null>(null);
   const [reverseReason, setReverseReason] = useState('');
+  const [rejectTarget, setRejectTarget] = useState<ExpenseRow | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
 
   // Expense PDF OCR state
   const [ocrOpen, setOcrOpen] = useState(false);
@@ -191,6 +225,7 @@ export function ExpensesModule({
     description: '',
     amount: '',
     payment_mode: 'Cash',
+    reference_number: '',
   });
   const [receiptFile, setReceiptFile] = useState<File | null>(null);
   const [savingExpense, setSavingExpense] = useState(false);
@@ -222,13 +257,21 @@ export function ExpensesModule({
       const qs = new URLSearchParams();
       if (onlyRationRent) qs.set('only_ration_rent', '1');
       if (filterLoc) qs.set('location_id', filterLoc);
-      if (filterMonth) qs.set('month', filterMonth);
+      if (filterFrom || filterTo) {
+        if (filterFrom) qs.set('from', filterFrom);
+        if (filterTo) qs.set('to', filterTo);
+      } else if (filterMonth) {
+        qs.set('month', filterMonth);
+      }
       if (!onlyRationRent && filterCat) qs.set('category', filterCat);
+      if (filterPayMode) qs.set('payment_mode', filterPayMode);
 
       const [eRes, lRes, cRes, metaRes] = await Promise.all([
-        apiFetch<{ expenses: ExpenseRow[] }>(`/api/expenses?${qs.toString()}`),
-        apiFetch<{ locations: LocOpt[] }>('/api/locations'),
-        apiFetch<{ contracts: ConOpt[] }>('/api/contracts'),
+        onlyRationRent || canViewExpenses
+          ? apiFetch<{ expenses: ExpenseRow[] }>(`/api/expenses?${qs.toString()}`)
+          : Promise.resolve({ expenses: [] as ExpenseRow[] }),
+        apiFetch<{ locations: LocOpt[] }>('/api/locations').catch(() => ({ locations: [] as LocOpt[] })),
+        apiFetch<{ contracts: ConOpt[] }>('/api/contracts').catch(() => ({ contracts: [] as ConOpt[] })),
         apiFetch<ExpenseMetaResponse>('/api/expenses/meta').catch(() => null),
       ]);
       setExpenses(eRes.expenses || []);
@@ -244,7 +287,7 @@ export function ExpensesModule({
 
   useEffect(() => {
     loadAll();
-  }, [onlyRationRent, filterLoc, filterMonth, filterCat]);
+  }, [onlyRationRent, filterLoc, filterMonth, filterFrom, filterTo, filterCat, filterPayMode]);
 
   const filteredContracts = contracts.filter(
     (c) => !form.location_id || c.location_id === Number(form.location_id)
@@ -329,6 +372,7 @@ export function ExpensesModule({
       description: '',
       amount: '',
       payment_mode: 'Cash',
+      reference_number: '',
     });
     setReceiptFile(null);
     setModalOpen(true);
@@ -348,6 +392,7 @@ export function ExpensesModule({
       description: row.description,
       amount: String(row.amount),
       payment_mode: row.payment_mode || 'Cash',
+      reference_number: row.reference_number || '',
     });
     setReceiptFile(null);
     setModalOpen(true);
@@ -374,8 +419,9 @@ export function ExpensesModule({
             contract_id: nextContractId,
             vendor_name: form.vendor_name,
             spent_by: form.spent_by,
+            reference_number: form.reference_number,
           },
-          ['location_id', 'contract_id', 'vendor_name', 'spent_by']
+          ['location_id', 'contract_id', 'vendor_name', 'spent_by', 'reference_number']
         );
         await apiFetch(`/api/expenses/${editing.id}`, {
           method: 'PUT',
@@ -390,6 +436,7 @@ export function ExpensesModule({
             description: form.description,
             amount: form.amount === '' ? editing.amount : Number(form.amount),
             payment_mode: form.payment_mode,
+            reference_number: form.reference_number.trim(),
             expected_version: editing.row_version,
             clear_fields,
           },
@@ -406,6 +453,7 @@ export function ExpensesModule({
         fd.append('description', form.description);
         fd.append('amount', form.amount);
         fd.append('payment_mode', form.payment_mode);
+        if (form.reference_number.trim()) fd.append('reference_number', form.reference_number.trim());
         fd.append('source', onlyRationRent ? 'RationRoomRent' : 'Manual');
         if (receiptFile) fd.append('receipt', receiptFile);
 
@@ -437,15 +485,26 @@ export function ExpensesModule({
     }
   }
 
-  async function handleApproval(id: number, status: 'Approved' | 'Rejected') {
+  async function handleApproval(id: number, status: 'Approved' | 'Rejected', rejection_reason?: string) {
     setError('');
     try {
-      await apiFetch(`/api/expenses/${id}/approval`, { method: 'PATCH', body: { status } });
+      await apiFetch(`/api/expenses/${id}/approval`, {
+        method: 'PATCH',
+        body: { status, rejection_reason: rejection_reason || '' },
+      });
       setSuccess(`Expense #${id} marked ${status}`);
       await loadAll();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Approval update failed');
     }
+  }
+
+  async function confirmRejectExpense(e: React.FormEvent) {
+    e.preventDefault();
+    if (!rejectTarget) return;
+    await handleApproval(rejectTarget.id, 'Rejected', rejectReason.trim());
+    setRejectTarget(null);
+    setRejectReason('');
   }
 
   async function confirmDeleteExpense() {
@@ -636,94 +695,155 @@ export function ExpensesModule({
   return (
     <div className="space-y-5">
       <SectionHeader
-        title={onlyRationRent ? 'Ration & Room Rent (Company Expenses)' : 'Daily Expense Management'}
+        title={onlyRationRent ? 'Ration & Room Rent (Company Expenses)' : 'Daily Finance Management'}
         subtitle={
           onlyRationRent
             ? 'Recorded strictly as Company Expenses. Database-enforced zero deduction from worker salaries.'
-            : 'Track fuel, transport, food, ration, room rent, materials, and labour site expenses with voucher numbers, spent-by accountability, receipts, and Admin approval.'
+            : 'Manage Daily Expenses (Debit), Daily Credits (Money Received), and Daily Finance Summary with receipts, work-order tracking, and approval controls.'
         }
         actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <ReportExportMenu
-              label="Export Report"
-              reportLabel={onlyRationRent ? 'Ration & Room Rent Ledger' : 'Daily Expense Ledger'}
-              onExport={(format) =>
-                exportStructuredReport({
-                  format,
-                  filenameBase: `${onlyRationRent ? 'ration-room-rent' : 'daily-expenses'}-${TODAY_ISO()}`,
-                  sheetName: onlyRationRent ? 'Ration & Room Rent' : 'Expenses',
-                  title: onlyRationRent ? 'Ration & Room Rent Report (Company Expenses)' : 'Daily Expense Ledger',
-                  subtitle: onlyRationRent
-                    ? 'Company expenses with zero worker salary deduction'
-                    : 'Site-wise and work-order-wise expenditure ledger',
-                  columns: [
-                    'Voucher #',
-                    'Date',
-                    'Spent By',
-                    'Paid To / Vendor',
-                    'Category',
-                    'Location',
-                    'Work Order',
-                    'Description',
-                    'Amount (INR)',
-                    'Mode',
-                    'Deducted From Salary',
-                    'Status',
-                    'Source',
-                  ],
-                  rows: visibleExpenses.map((e) => [
-                    e.voucher_number || `EXP-${e.id}`,
-                    e.expense_date,
-                    e.spent_by || e.created_by_name || '—',
-                    e.vendor_name || '—',
-                    e.category,
-                    e.location_name || 'Company Wide',
-                    e.work_order_number || '',
-                    e.description,
-                    e.amount,
-                    e.payment_mode,
-                    'NO (Company Expense)',
-                    e.status,
-                    e.source,
-                  ]),
-                  pdfColumns: ['Voucher #', 'Date', 'Spent By', 'Paid To', 'Category', 'Location', 'Description', 'Amount', 'Status'],
-                  pdfRows: visibleExpenses.map((e) => [
-                    e.voucher_number || `#${e.id}`,
-                    e.expense_date,
-                    e.spent_by || e.created_by_name || '—',
-                    e.vendor_name || '—',
-                    e.category,
-                    e.location_name || 'General',
-                    e.description,
-                    formatINRPlain(e.amount),
-                    e.status,
-                  ]),
-                })
-              }
-            />
-            {!onlyRationRent && (
-              <button
-                type="button"
-                onClick={() => {
-                  setOcrLocationId(locations[0] ? String(locations[0].id) : '');
-                  setOcrContractId('');
-                  setOcrResult(null);
-                  setOcrOpen(true);
-                }}
-                className={secondaryBtnCls}
-              >
-                <Sparkles className="w-4 h-4 text-[#0B4EA2]" />
-                Upload Expense PDF / Excel (OCR)
-              </button>
-            )}
-            <button type="button" onClick={openCreate} className={primaryBtnCls}>
-              <Plus className="w-4 h-4" />
-              {onlyRationRent ? 'Add Ration / Room Rent' : 'Add Expense'}
-            </button>
-          </div>
+          onlyRationRent || financeTab === 'debit' ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {canExportExpenses && (
+                <ReportExportMenu
+                  label="Export Report"
+                  reportLabel={onlyRationRent ? 'Ration & Room Rent Ledger' : 'Daily Expense Ledger'}
+                  onExport={(format) =>
+                    exportStructuredReport({
+                      format,
+                      filenameBase: `${onlyRationRent ? 'ration-room-rent' : 'daily-expenses'}-${TODAY_ISO()}`,
+                      sheetName: onlyRationRent ? 'Ration & Room Rent' : 'Expenses',
+                      title: onlyRationRent ? 'Ration & Room Rent Report (Company Expenses)' : 'Daily Expense Ledger',
+                      subtitle: onlyRationRent
+                        ? 'Company expenses with zero worker salary deduction'
+                        : 'Site-wise and work-order-wise expenditure ledger',
+                      columns: [
+                        'Voucher #',
+                        'Date',
+                        'Spent By',
+                        'Paid To / Vendor',
+                        'Category',
+                        'Location',
+                        'Work Order',
+                        'Description',
+                        'Amount (INR)',
+                        'Mode',
+                        'Reference #',
+                        'Deducted From Salary',
+                        'Status',
+                        'Source',
+                      ],
+                      rows: visibleExpenses.map((e) => [
+                        e.voucher_number || `EXP-${e.id}`,
+                        e.expense_date,
+                        e.spent_by || e.created_by_name || '—',
+                        e.vendor_name || '—',
+                        e.category,
+                        e.location_name || 'Company Wide',
+                        e.work_order_number || '',
+                        e.description,
+                        e.amount,
+                        e.payment_mode,
+                        e.reference_number || '',
+                        'NO (Company Expense)',
+                        e.status,
+                        e.source,
+                      ]),
+                      pdfColumns: ['Voucher #', 'Date', 'Spent By', 'Paid To', 'Category', 'Location', 'Description', 'Amount', 'Status'],
+                      pdfRows: visibleExpenses.map((e) => [
+                        e.voucher_number || `#${e.id}`,
+                        e.expense_date,
+                        e.spent_by || e.created_by_name || '—',
+                        e.vendor_name || '—',
+                        e.category,
+                        e.location_name || 'General',
+                        e.description,
+                        formatINRPlain(e.amount),
+                        e.status,
+                      ]),
+                    })
+                  }
+                />
+              )}
+              {!onlyRationRent && canAddExpenses && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOcrLocationId(locations[0] ? String(locations[0].id) : '');
+                    setOcrContractId('');
+                    setOcrResult(null);
+                    setOcrOpen(true);
+                  }}
+                  className={secondaryBtnCls}
+                >
+                  <Sparkles className="w-4 h-4 text-[#0B4EA2]" />
+                  Upload Expense PDF / Excel (OCR)
+                </button>
+              )}
+              {canAddExpenses && (
+                <button type="button" onClick={openCreate} className={primaryBtnCls}>
+                  <Plus className="w-4 h-4" />
+                  {onlyRationRent ? 'Add Ration / Room Rent' : 'Add Expense'}
+                </button>
+              )}
+            </div>
+          ) : undefined
         }
       />
 
+      {!onlyRationRent && (
+        <div className="flex flex-wrap gap-1.5 border-b border-slate-200">
+          {canViewExpenses && (
+            <button
+              type="button"
+              onClick={() => setFinanceTab('debit')}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors ${
+                financeTab === 'debit'
+                  ? 'border-[#D32F2F] text-[#D32F2F] bg-red-50/40'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <ArrowUpRight className="w-4 h-4" />
+              Daily Expenses — Debit
+            </button>
+          )}
+          {canViewCredits && (
+            <button
+              type="button"
+              onClick={() => setFinanceTab('credit')}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors ${
+                financeTab === 'credit'
+                  ? 'border-emerald-700 text-emerald-700 bg-emerald-50/40'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <ArrowDownLeft className="w-4 h-4" />
+              Daily Credit — Money Received
+            </button>
+          )}
+          {canViewSummary && (
+            <button
+              type="button"
+              onClick={() => setFinanceTab('summary')}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors ${
+                financeTab === 'summary'
+                  ? 'border-[#0B4EA2] text-[#0B4EA2] bg-blue-50/40'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <BarChart3 className="w-4 h-4" />
+              Daily Finance Summary
+            </button>
+          )}
+        </div>
+      )}
+
+      {!onlyRationRent && financeTab === 'credit' ? (
+        <DailyCreditsPanel user={user} locations={locations} contracts={contracts} />
+      ) : !onlyRationRent && financeTab === 'summary' ? (
+        <DailyFinanceSummaryPanel user={user} locations={locations} contracts={contracts} />
+      ) : (
+        <>
       {onlyRationRent && (
         <div className="bg-slate-50 border border-slate-200 rounded-md px-4 py-3 text-xs text-slate-700">
           Company Policy Safeguard: Every Ration and Room Rent entry is booked exclusively as a Company Expense
@@ -770,9 +890,49 @@ export function ExpensesModule({
         <input
           type="month"
           value={filterMonth}
-          onChange={(e) => setFilterMonth(e.target.value)}
+          onChange={(e) => {
+            setFilterMonth(e.target.value);
+            if (e.target.value) {
+              setFilterFrom('');
+              setFilterTo('');
+            }
+          }}
           className="px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-md"
+          title="Filter by Month"
         />
+        <input
+          type="date"
+          value={filterFrom}
+          onChange={(e) => {
+            setFilterFrom(e.target.value);
+            if (e.target.value) setFilterMonth('');
+          }}
+          className="px-2.5 py-1.5 text-sm bg-white border border-slate-300 rounded-md"
+          title="From Date"
+        />
+        <input
+          type="date"
+          value={filterTo}
+          onChange={(e) => {
+            setFilterTo(e.target.value);
+            if (e.target.value) setFilterMonth('');
+          }}
+          className="px-2.5 py-1.5 text-sm bg-white border border-slate-300 rounded-md"
+          title="To Date"
+        />
+        <select
+          value={filterPayMode}
+          onChange={(e) => setFilterPayMode(e.target.value)}
+          className="px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-md"
+        >
+          <option value="">All Payment Modes</option>
+          <option value="Cash">Cash</option>
+          <option value="Bank Transfer">Bank Transfer</option>
+          <option value="UPI">UPI</option>
+          <option value="Cheque">Cheque</option>
+          <option value="Card">Card</option>
+          <option value="Other">Other</option>
+        </select>
         {!onlyRationRent && (
           <select
             value={filterCat}
@@ -811,12 +971,15 @@ export function ExpensesModule({
             </option>
           ))}
         </select>
-        {(filterLoc || filterMonth || filterCat || filterSpentBy || filterVendor) && (
+        {(filterLoc || filterMonth || filterFrom || filterTo || filterPayMode || filterCat || filterSpentBy || filterVendor) && (
           <button
             type="button"
             onClick={() => {
               setFilterLoc('');
               setFilterMonth('');
+              setFilterFrom('');
+              setFilterTo('');
+              setFilterPayMode('');
               setFilterCat('');
               setFilterSpentBy('');
               setFilterVendor('');
@@ -871,7 +1034,11 @@ export function ExpensesModule({
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
               {visibleExpenses.map((e) => {
-                const canEdit = (isAdmin && e.status !== 'Reversed') || e.status === 'Pending';
+                const canEdit = canEditExpenses && ((isAdmin && e.status !== 'Reversed') || e.status === 'Pending');
+                const canApproveThisRow =
+                  canApproveExpenses &&
+                  e.status === 'Pending' &&
+                  (canSelfApprove || e.created_by !== user.id);
                 const spenderName = (e.spent_by || '').trim() || e.created_by_name || '—';
                 const showLoggedBy =
                   Boolean((e.spent_by || '').trim()) &&
@@ -899,6 +1066,9 @@ export function ExpensesModule({
                       <div className="text-xs text-slate-500">
                         {e.payment_mode} · {e.source}
                       </div>
+                      {e.reference_number && (
+                        <div className="text-[11px] font-mono text-slate-500">Ref: {e.reference_number}</div>
+                      )}
                     </td>
                     <td className="py-3 px-4">
                       <div className="text-slate-800">{e.location_name || 'Company General'}</div>
@@ -908,6 +1078,9 @@ export function ExpensesModule({
                     </td>
                     <td className="py-3 px-4 text-slate-700 max-w-xs">
                       <div>{e.description}</div>
+                      {e.rejection_reason && (
+                        <div className="text-[11px] text-red-700 mt-0.5">Rejected: {e.rejection_reason}</div>
+                      )}
                       {e.reversal_reason && (
                         <div className="text-[11px] text-red-700 mt-0.5">Reversed: {e.reversal_reason}</div>
                       )}
@@ -938,7 +1111,7 @@ export function ExpensesModule({
                       )}
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap space-x-2">
-                      {isAdmin && e.status === 'Pending' && (
+                      {canApproveThisRow && (
                         <>
                           <button
                             type="button"
@@ -950,7 +1123,10 @@ export function ExpensesModule({
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleApproval(e.id, 'Rejected')}
+                            onClick={() => {
+                              setRejectTarget(e);
+                              setRejectReason('');
+                            }}
                             className="inline-flex items-center gap-1 text-xs font-medium text-red-700 hover:underline"
                           >
                             <X className="w-3.5 h-3.5" />
@@ -968,7 +1144,7 @@ export function ExpensesModule({
                           Edit
                         </button>
                       )}
-                      {isAdmin && e.status === 'Approved' && (
+                      {(isAdmin || canApproveExpenses) && e.status === 'Approved' && (
                         <button
                           type="button"
                           onClick={() => {
@@ -982,7 +1158,7 @@ export function ExpensesModule({
                           Reverse
                         </button>
                       )}
-                      {isAdmin && e.status !== 'Approved' && (
+                      {canDeleteExpenses && e.status !== 'Approved' && (
                         <button
                           type="button"
                           onClick={() => setDeleteTarget(e)}
@@ -1380,7 +1556,7 @@ export function ExpensesModule({
             />
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label className={labelCls}>Amount (INR)</label>
               <input
@@ -1401,11 +1577,22 @@ export function ExpensesModule({
                 className={inputCls}
               >
                 <option value="Cash">Cash</option>
-                <option value="UPI">UPI</option>
                 <option value="Bank Transfer">Bank Transfer</option>
-                <option value="Card">Card</option>
+                <option value="UPI">UPI</option>
                 <option value="Cheque">Cheque</option>
+                <option value="Card">Card</option>
+                <option value="Other">Other</option>
               </select>
+            </div>
+            <div>
+              <label className={labelCls}>Reference / Tx # (Optional)</label>
+              <input
+                type="text"
+                value={form.reference_number}
+                onChange={(e) => setForm({ ...form, reference_number: e.target.value })}
+                placeholder="UTR / UPI Ref / Bill #"
+                className={inputCls}
+              />
             </div>
           </div>
 
@@ -1806,6 +1993,40 @@ export function ExpensesModule({
           )}
         </div>
       </Modal>
+
+      <Modal
+        open={Boolean(rejectTarget)}
+        title={`Reject Expense — ${rejectTarget?.voucher_number || `#${rejectTarget?.id}`}`}
+        onClose={() => setRejectTarget(null)}
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={confirmRejectExpense} className="space-y-4">
+          <div>
+            <label className={labelCls}>Rejection Remarks (Optional)</label>
+            <textarea
+              rows={3}
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              placeholder="Explain why this expense entry is being rejected..."
+              className={inputCls}
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
+            <button type="button" onClick={() => setRejectTarget(null)} className={secondaryBtnCls}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-md"
+            >
+              <X className="w-4 h-4" />
+              Confirm Reject
+            </button>
+          </div>
+        </form>
+      </Modal>
+        </>
+      )}
     </div>
   );
 }

@@ -2,6 +2,8 @@ import ExcelJS from 'exceljs';
 import { Router } from 'express';
 import { checkpointDatabase, db } from '../db.ts';
 import {
+  buildScopeFilterSql,
+  canAccessContract,
   canAccessLocation,
   canViewFullBankDetails,
   generateNextStaffCode,
@@ -9,6 +11,7 @@ import {
   logActivity,
   maskAadhaarNumber,
   requireAuth,
+  requirePermission,
   requireRole,
   type AuthedRequest,
 } from '../auth.ts';
@@ -155,8 +158,18 @@ operationsRouter.post('/locations', requireAuth, requireRole('admin'), (req: Aut
       .run(String(name).trim(), String(address).trim(), work_type, primaryManagerId, req.user!.id);
     const id = Number(info.lastInsertRowid);
     const insertStaff = db.prepare(`INSERT OR IGNORE INTO location_managers (location_id, manager_id) VALUES (?, ?)`);
+    const getSubRole = db.prepare(`SELECT sub_role FROM users WHERE id = ?`);
+    const upsertAssign = db.prepare(
+      `INSERT INTO location_assignments (location_id, user_id, designation, responsibilities, start_date, is_active, assigned_by)
+       VALUES (?, ?, ?, ?, date('now'), 1, ?)
+       ON CONFLICT(location_id, user_id) DO UPDATE SET is_active = 1, updated_at = datetime('now')`
+    );
     for (const staffId of parsedStaff.staffIds) {
       insertStaff.run(id, staffId);
+      const u = getSubRole.get(staffId) as { sub_role?: string } | undefined;
+      const sr = u?.sub_role || '';
+      const desig = /\bsupervisor\b/i.test(sr) ? 'Supervisor' : /\bhr\b|human\s*resource/i.test(sr) ? 'HR' : 'Staff';
+      upsertAssign.run(id, staffId, desig, sr, req.user!.id);
     }
     return id;
   })();
@@ -225,9 +238,28 @@ operationsRouter.put('/locations/:id', requireAuth, requireRole('admin'), (req: 
 
     if (nextStaffIds !== null) {
       db.prepare(`DELETE FROM location_managers WHERE location_id = ?`).run(locId);
+      if (nextStaffIds.length === 0) {
+        db.prepare(`UPDATE location_assignments SET is_active = 0, updated_at = datetime('now') WHERE location_id = ?`).run(locId);
+      } else {
+        const ph = nextStaffIds.map(() => '?').join(',');
+        db.prepare(
+          `UPDATE location_assignments SET is_active = 0, updated_at = datetime('now')
+           WHERE location_id = ? AND user_id NOT IN (${ph})`
+        ).run(locId, ...nextStaffIds);
+      }
       const insertStaff = db.prepare(`INSERT OR IGNORE INTO location_managers (location_id, manager_id) VALUES (?, ?)`);
+      const getSubRole = db.prepare(`SELECT sub_role FROM users WHERE id = ?`);
+      const upsertAssign = db.prepare(
+        `INSERT INTO location_assignments (location_id, user_id, designation, responsibilities, start_date, is_active, assigned_by)
+         VALUES (?, ?, ?, ?, date('now'), 1, ?)
+         ON CONFLICT(location_id, user_id) DO UPDATE SET is_active = 1, updated_at = datetime('now')`
+      );
       for (const staffId of nextStaffIds) {
         insertStaff.run(locId, staffId);
+        const u = getSubRole.get(staffId) as { sub_role?: string } | undefined;
+        const sr = u?.sub_role || '';
+        const desig = /\bsupervisor\b/i.test(sr) ? 'Supervisor' : /\bhr\b|human\s*resource/i.test(sr) ? 'HR' : 'Staff';
+        upsertAssign.run(locId, staffId, desig, sr, req.user!.id);
       }
     }
   })();
@@ -237,7 +269,7 @@ operationsRouter.put('/locations/:id', requireAuth, requireRole('admin'), (req: 
     'LOCATION_UPDATED',
     'Locations',
     locId,
-    `Updated location "${nextName}"${nextStaffIds !== null ? ` (${nextStaffIds.length}/3 Staff assigned)` : ''}`
+    `Updated location "${nextName}"${nextStaffIds !== null ? ` (${nextStaffIds.length} Staff assigned)` : ''}`
   );
   res.json({ ok: true });
 });
@@ -275,40 +307,46 @@ operationsRouter.delete('/locations/:id', requireAuth, requireRole('admin'), (re
 
 // ================= CONTRACTS & WORK ORDERS =================
 
-operationsRouter.get('/contracts', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 'c.location_id');
-  const locationId = req.query.location_id ? Number(req.query.location_id) : null;
-  const params: unknown[] = [...scope.params];
-  let filter = '';
-  if (locationId) {
-    filter = ' AND c.location_id = ?';
-    params.push(locationId);
+operationsRouter.get(
+  '/contracts',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  requirePermission('work_orders_view', 'dashboard_view', 'workers_view', 'attendance_view', 'expenses_view', 'credits_view', 'materials_view', 'ra_bills_view'),
+  (req: AuthedRequest, res) => {
+    const params: unknown[] = [];
+    const scopeClause = buildScopeFilterSql(req.user!, 'c.location_id', 'c.id', params);
+    const locationId = req.query.location_id ? Number(req.query.location_id) : null;
+    let filter = '';
+    if (locationId) {
+      filter = ' AND c.location_id = ?';
+      params.push(locationId);
+    }
+
+    const isAdmin = req.user!.role === 'admin';
+    const contracts = db
+      .prepare(
+        `SELECT c.id, c.location_id, c.work_order_number, c.client_name,
+                ${isAdmin ? 'c.contract_value,' : '0 as contract_value,'}
+                c.start_date, c.end_date, c.description, c.status, c.created_at,
+                l.name as location_name,
+                ${
+                  isAdmin
+                    ? `(SELECT COALESCE(SUM(rb.bill_amount), 0) FROM ra_bills rb WHERE rb.contract_id = c.id AND rb.is_deleted = 0 AND rb.status != 'Reversed') as total_billed,
+                       (SELECT COALESCE(SUM(rb.received_amount), 0) FROM ra_bills rb WHERE rb.contract_id = c.id AND rb.is_deleted = 0 AND rb.status != 'Reversed') as total_received`
+                    : `0 as total_billed, 0 as total_received`
+                }
+         FROM contracts c
+         JOIN locations l ON l.id = c.location_id
+         WHERE c.is_deleted = 0 AND l.is_deleted = 0 AND ${scopeClause}${filter}
+         ORDER BY c.created_at DESC`
+      )
+      .all(...params);
+
+    res.json({ contracts });
   }
+);
 
-  const isAdmin = req.user!.role === 'admin';
-  const contracts = db
-    .prepare(
-      `SELECT c.id, c.location_id, c.work_order_number, c.client_name,
-              ${isAdmin ? 'c.contract_value,' : '0 as contract_value,'}
-              c.start_date, c.end_date, c.description, c.status, c.created_at,
-              l.name as location_name,
-              ${
-                isAdmin
-                  ? `(SELECT COALESCE(SUM(rb.bill_amount), 0) FROM ra_bills rb WHERE rb.contract_id = c.id AND rb.is_deleted = 0 AND rb.status != 'Reversed') as total_billed,
-                     (SELECT COALESCE(SUM(rb.received_amount), 0) FROM ra_bills rb WHERE rb.contract_id = c.id AND rb.is_deleted = 0 AND rb.status != 'Reversed') as total_received`
-                  : `0 as total_billed, 0 as total_received`
-              }
-       FROM contracts c
-       JOIN locations l ON l.id = c.location_id
-       WHERE c.is_deleted = 0 AND l.is_deleted = 0 AND ${scope.clause}${filter}
-       ORDER BY c.created_at DESC`
-    )
-    .all(...params);
-
-  res.json({ contracts });
-});
-
-operationsRouter.post('/contracts', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
+operationsRouter.post('/contracts', requireAuth, requireRole('admin', 'manager'), requirePermission('work_orders_manage'), (req: AuthedRequest, res) => {
   const { location_id, work_order_number, client_name, contract_value = 0, start_date, end_date, description = '', status = 'Active' } =
     req.body ?? {};
   if (!location_id || !work_order_number || !client_name || !start_date || !end_date) {
@@ -348,8 +386,12 @@ operationsRouter.post('/contracts', requireAuth, requireRole('admin', 'manager')
   }
 });
 
-operationsRouter.put('/contracts/:id', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
+operationsRouter.put('/contracts/:id', requireAuth, requireRole('admin', 'manager'), requirePermission('work_orders_manage'), (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
+  if (!canAccessContract(req.user!, id)) {
+    res.status(403).json({ error: 'Not authorized to modify this work order' });
+    return;
+  }
   const existing = db.prepare(`SELECT * FROM contracts WHERE id = ? AND is_deleted = 0`).get(id) as
     | {
         id: number;
@@ -820,48 +862,54 @@ operationsRouter.delete('/scaffolding/:id', requireAuth, requireRole('admin'), (
 
 // ================= MANPOWER / WORKERS =================
 
-operationsRouter.get('/workers', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 'w.location_id');
-  const params: unknown[] = [...scope.params];
-  let extra = '';
-  if (req.query.location_id) {
-    extra += ' AND w.location_id = ?';
-    params.push(Number(req.query.location_id));
+operationsRouter.get(
+  '/workers',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  requirePermission('workers_view', 'attendance_view', 'payroll_view'),
+  (req: AuthedRequest, res) => {
+    const params: unknown[] = [];
+    const scopeClause = buildScopeFilterSql(req.user!, 'w.location_id', 'w.contract_id', params);
+    let extra = '';
+    if (req.query.location_id) {
+      extra += ' AND w.location_id = ?';
+      params.push(Number(req.query.location_id));
+    }
+
+    const allowFullBank = canViewFullBankDetails(req.user!);
+    const rawWorkers = db
+      .prepare(
+        `SELECT w.*, l.name as location_name, c.work_order_number,
+                (SELECT u.email FROM users u WHERE u.worker_id = w.id LIMIT 1) as staff_email,
+                (SELECT COUNT(*) FROM worker_documents wd WHERE wd.worker_id = w.id AND wd.is_deleted = 0) as doc_count,
+                EXISTS(
+                  SELECT 1 FROM worker_leave_requests lr
+                  WHERE lr.worker_id = w.id AND lr.is_deleted = 0 AND lr.status = 'Approved'
+                    AND lr.from_date <= date('now') AND lr.to_date >= date('now')
+                ) as on_leave_today
+         FROM workers w
+         JOIN locations l ON l.id = w.location_id
+         LEFT JOIN contracts c ON c.id = w.contract_id
+         WHERE w.is_deleted = 0 AND ${scopeClause}${extra}
+         ORDER BY w.is_active DESC, w.name ASC`
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+
+    const workers = allowFullBank
+      ? rawWorkers
+      : rawWorkers.map((w) => ({
+          ...w,
+          bank_account_number:
+            typeof w.bank_account_number === 'string' && w.bank_account_number.trim()
+              ? maskAccountNumber(w.bank_account_number)
+              : '',
+        }));
+
+    res.json({ workers });
   }
+);
 
-  const allowFullBank = canViewFullBankDetails(req.user!);
-  const rawWorkers = db
-    .prepare(
-      `SELECT w.*, l.name as location_name, c.work_order_number,
-              (SELECT u.email FROM users u WHERE u.worker_id = w.id LIMIT 1) as staff_email,
-              (SELECT COUNT(*) FROM worker_documents wd WHERE wd.worker_id = w.id AND wd.is_deleted = 0) as doc_count,
-              EXISTS(
-                SELECT 1 FROM worker_leave_requests lr
-                WHERE lr.worker_id = w.id AND lr.is_deleted = 0 AND lr.status = 'Approved'
-                  AND lr.from_date <= date('now') AND lr.to_date >= date('now')
-              ) as on_leave_today
-       FROM workers w
-       JOIN locations l ON l.id = w.location_id
-       LEFT JOIN contracts c ON c.id = w.contract_id
-       WHERE w.is_deleted = 0 AND ${scope.clause}${extra}
-       ORDER BY w.is_active DESC, w.name ASC`
-    )
-    .all(...params) as Array<Record<string, unknown>>;
-
-  const workers = allowFullBank
-    ? rawWorkers
-    : rawWorkers.map((w) => ({
-        ...w,
-        bank_account_number:
-          typeof w.bank_account_number === 'string' && w.bank_account_number.trim()
-            ? maskAccountNumber(w.bank_account_number)
-            : '',
-      }));
-
-  res.json({ workers });
-});
-
-operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
+operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), requirePermission('workers_add'), (req: AuthedRequest, res) => {
   const {
     name,
     father_name = '',
@@ -983,7 +1031,7 @@ operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), 
   res.status(201).json({ id: info.lastInsertRowid, staff_code: staffCode });
 });
 
-operationsRouter.put('/workers/:id', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
+operationsRouter.put('/workers/:id', requireAuth, requireRole('admin', 'manager'), requirePermission('workers_edit'), (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
   const existing = db.prepare(`SELECT * FROM workers WHERE id = ? AND is_deleted = 0`).get(id) as
     | {
@@ -1504,7 +1552,7 @@ function deriveBatchApprovalStatus(counts: {
   return 'Approved';
 }
 
-operationsRouter.get('/attendance', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
+operationsRouter.get('/attendance', requireAuth, requireRole('admin', 'manager'), requirePermission('attendance_view', 'attendance_manage', 'attendance_approve', 'payroll_view'), (req: AuthedRequest, res) => {
   const scope = locationScopeSql(req, 'a.location_id');
   const date = typeof req.query.date === 'string' ? req.query.date : '';
   const weekStart = typeof req.query.week_start === 'string' ? req.query.week_start : '';
@@ -1769,7 +1817,7 @@ operationsRouter.get('/attendance', requireAuth, requireRole('admin', 'manager')
 
 const VALID_ATTENDANCE_STATUSES = ['Present', 'Absent', 'Half-Day', 'Leave', 'Weekly Off', 'Holiday'];
 
-operationsRouter.post('/attendance/bulk', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
+operationsRouter.post('/attendance/bulk', requireAuth, requireRole('admin', 'manager'), requirePermission('attendance_manage'), (req: AuthedRequest, res) => {
   const { attendance_date, location_id, contract_id = null, entries, submit_for_approval = false } = req.body ?? {};
   if (!attendance_date || !location_id || !Array.isArray(entries) || entries.length === 0) {
     res.status(400).json({ error: 'Date, location, and at least one attendance entry are required' });
@@ -2040,7 +2088,7 @@ operationsRouter.patch('/attendance/:id/correct', requireAuth, requireRole('admi
 });
 
 // Submit monthly site/work-order attendance for Admin approval (Manager or Admin)
-operationsRouter.post('/attendance/submit', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
+operationsRouter.post('/attendance/submit', requireAuth, requireRole('admin', 'manager'), requirePermission('attendance_manage'), (req: AuthedRequest, res) => {
   const { location_id, contract_id = null, month } = req.body ?? {};
   const locId = Number(location_id);
   const conId = contract_id ? Number(contract_id) : null;
@@ -2357,7 +2405,7 @@ operationsRouter.get('/attendance/approvals/details', requireAuth, requireRole('
 });
 
 // Admin approves submitted (or draft) attendance batch — unlocks records for Monthly Payroll
-operationsRouter.post('/attendance/approve', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+operationsRouter.post('/attendance/approve', requireAuth, requireRole('admin', 'manager'), requirePermission('attendance_approve'), (req: AuthedRequest, res) => {
   const { location_id, contract_id, exact_contract = false, month, attendance_ids } = req.body ?? {};
   const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
@@ -2470,7 +2518,7 @@ operationsRouter.post('/attendance/approve', requireAuth, requireRole('admin'), 
 });
 
 // Admin rejects attendance batch with mandatory reason — returns records to Manager for correction & resubmission
-operationsRouter.post('/attendance/reject', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+operationsRouter.post('/attendance/reject', requireAuth, requireRole('admin', 'manager'), requirePermission('attendance_approve'), (req: AuthedRequest, res) => {
   const { location_id, contract_id, exact_contract = false, month, reason, attendance_ids } = req.body ?? {};
   const cleanReason = String(reason || '').trim();
   if (cleanReason.length < 5) {
@@ -2832,7 +2880,7 @@ operationsRouter.post('/labour-payments', requireAuth, requireRole('admin', 'man
 
 // ================= MATERIAL MANAGEMENT =================
 
-operationsRouter.get('/materials', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
+operationsRouter.get('/materials', requireAuth, requireRole('admin', 'manager'), requirePermission('materials_view', 'materials_manage'), (req: AuthedRequest, res) => {
   const scope = locationScopeSql(req, 'm.location_id');
   const params: unknown[] = [...scope.params];
   let extra = '';
@@ -2954,7 +3002,7 @@ operationsRouter.get('/materials', requireAuth, requireRole('admin', 'manager'),
   });
 });
 
-operationsRouter.post('/materials', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
+operationsRouter.post('/materials', requireAuth, requireRole('admin', 'manager'), requirePermission('materials_manage'), (req: AuthedRequest, res) => {
   const {
     location_id,
     destination_location_id = null,
@@ -3098,7 +3146,7 @@ operationsRouter.post('/materials', requireAuth, requireRole('admin', 'manager')
   res.status(201).json({ id: info.lastInsertRowid });
 });
 
-operationsRouter.put('/materials/:id', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
+operationsRouter.put('/materials/:id', requireAuth, requireRole('admin', 'manager'), requirePermission('materials_manage'), (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
   const existing = db.prepare(`SELECT * FROM materials WHERE id = ? AND is_deleted = 0`).get(id) as
     | {

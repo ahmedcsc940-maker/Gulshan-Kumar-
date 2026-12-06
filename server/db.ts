@@ -23,7 +23,7 @@ db.pragma('synchronous = FULL');
 db.pragma('busy_timeout = 8000');
 db.pragma('foreign_keys = ON');
 
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 export interface BackupConfig {
   enabled: boolean;
@@ -405,6 +405,8 @@ export const BACKUP_DATA_TABLES = [
   'users',
   'locations',
   'location_managers',
+  'location_assignments',
+  'work_order_assignments',
   'contracts',
   'painting_works',
   'scaffolding_records',
@@ -425,6 +427,8 @@ export const BACKUP_DATA_TABLES = [
   'worker_leave_requests',
   'materials',
   'expenses',
+  'daily_credits',
+  'finance_accounts_opening',
   'bank_uploads',
   'bank_transactions',
   'ra_bills',
@@ -3297,10 +3301,10 @@ export function initDatabase(): void {
 
   migrateTableCheckConstraint(
     'expense_saved_options',
-    'vendor_name',
+    'credit_category',
     `CREATE TABLE expense_saved_options (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      option_type TEXT NOT NULL CHECK (option_type IN ('category', 'spent_by', 'vendor_name')),
+      option_type TEXT NOT NULL CHECK (option_type IN ('category', 'spent_by', 'vendor_name', 'credit_category', 'received_from', 'account_name')),
       label TEXT NOT NULL,
       usage_count INTEGER NOT NULL DEFAULT 1,
       last_used_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -3310,6 +3314,138 @@ export function initDatabase(): void {
     )`
   );
   db.exec(`CREATE INDEX IF NOT EXISTS idx_expense_saved_options_type ON expense_saved_options(option_type, last_used_at DESC);`);
+
+  // Additive RBAC granular permissions columns on users (preserve all existing users & login IDs)
+  safeAddColumn('users', "permissions_json TEXT DEFAULT ''");
+  safeAddColumn('users', 'use_custom_permissions INTEGER NOT NULL DEFAULT 0');
+
+  // Additive Daily Expenses columns for transaction reference & rejection reason
+  safeAddColumn('expenses', "reference_number TEXT DEFAULT ''");
+  safeAddColumn('expenses', "rejection_reason TEXT DEFAULT ''");
+
+  // Additive Unlimited Location-Wise Assignments, Work Order-Wise Assignments, Daily Credits, and Finance Opening Balances
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS location_assignments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      location_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL,
+      designation TEXT NOT NULL DEFAULT 'Staff' CHECK (designation IN ('Staff', 'HR', 'Supervisor')),
+      responsibilities TEXT NOT NULL DEFAULT '',
+      start_date TEXT NOT NULL DEFAULT (date('now')),
+      end_date TEXT NOT NULL DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      permissions_json TEXT NOT NULL DEFAULT '',
+      assigned_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(location_id, user_id),
+      FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (assigned_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_loc_assign_user ON location_assignments(user_id, is_active);
+    CREATE INDEX IF NOT EXISTS idx_loc_assign_loc ON location_assignments(location_id, is_active);
+
+    CREATE TABLE IF NOT EXISTS work_order_assignments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      contract_id INTEGER NOT NULL,
+      location_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL,
+      designation TEXT NOT NULL DEFAULT 'Staff' CHECK (designation IN ('Staff', 'HR', 'Supervisor')),
+      responsibilities TEXT NOT NULL DEFAULT '',
+      start_date TEXT NOT NULL DEFAULT (date('now')),
+      end_date TEXT NOT NULL DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      permissions_json TEXT NOT NULL DEFAULT '',
+      assigned_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(contract_id, user_id),
+      FOREIGN KEY (contract_id) REFERENCES contracts(id) ON DELETE CASCADE,
+      FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (assigned_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_wo_assign_user ON work_order_assignments(user_id, is_active);
+    CREATE INDEX IF NOT EXISTS idx_wo_assign_contract ON work_order_assignments(contract_id, is_active);
+    CREATE INDEX IF NOT EXISTS idx_wo_assign_loc ON work_order_assignments(location_id, is_active);
+
+    CREATE TABLE IF NOT EXISTS daily_credits (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      receipt_number TEXT NOT NULL UNIQUE,
+      credit_date TEXT NOT NULL,
+      location_id INTEGER,
+      contract_id INTEGER,
+      received_from TEXT NOT NULL,
+      category TEXT NOT NULL CHECK (length(trim(category)) > 0),
+      description TEXT NOT NULL DEFAULT '',
+      amount REAL NOT NULL CHECK (amount > 0),
+      payment_mode TEXT NOT NULL DEFAULT 'Bank Transfer',
+      account_name TEXT NOT NULL DEFAULT 'Main Bank Account',
+      reference_number TEXT NOT NULL DEFAULT '',
+      receipt_file_id TEXT,
+      status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending', 'Approved', 'Rejected', 'Reversed')),
+      approval_remarks TEXT NOT NULL DEFAULT '',
+      reversal_reason TEXT NOT NULL DEFAULT '',
+      fingerprint TEXT NOT NULL DEFAULT '',
+      entered_by INTEGER,
+      verified_by INTEGER,
+      verified_at TEXT,
+      reversed_by INTEGER,
+      reversed_at TEXT,
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      deleted_by INTEGER,
+      deleted_at TEXT,
+      delete_reason TEXT NOT NULL DEFAULT '',
+      updated_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      row_version INTEGER NOT NULL DEFAULT 1,
+      FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE SET NULL,
+      FOREIGN KEY (contract_id) REFERENCES contracts(id) ON DELETE SET NULL,
+      FOREIGN KEY (receipt_file_id) REFERENCES files(id) ON DELETE SET NULL,
+      FOREIGN KEY (entered_by) REFERENCES users(id) ON DELETE SET NULL,
+      FOREIGN KEY (verified_by) REFERENCES users(id) ON DELETE SET NULL,
+      FOREIGN KEY (reversed_by) REFERENCES users(id) ON DELETE SET NULL,
+      FOREIGN KEY (deleted_by) REFERENCES users(id) ON DELETE SET NULL,
+      FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_daily_credits_date ON daily_credits(credit_date, is_deleted);
+    CREATE INDEX IF NOT EXISTS idx_daily_credits_loc ON daily_credits(location_id, is_deleted);
+    CREATE INDEX IF NOT EXISTS idx_daily_credits_contract ON daily_credits(contract_id, is_deleted);
+    CREATE INDEX IF NOT EXISTS idx_daily_credits_status ON daily_credits(status, is_deleted);
+
+    CREATE TABLE IF NOT EXISTS finance_accounts_opening (
+      account_name TEXT PRIMARY KEY,
+      account_type TEXT NOT NULL CHECK (account_type IN ('Cash', 'Bank')),
+      opening_balance REAL NOT NULL DEFAULT 0,
+      updated_by INTEGER,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+  `);
+
+  // Backfill existing location_managers links into location_assignments (non-destructive INSERT OR IGNORE)
+  try {
+    db.exec(`
+      INSERT OR IGNORE INTO location_assignments (location_id, user_id, designation, responsibilities, start_date, is_active)
+      SELECT lm.location_id,
+             lm.manager_id,
+             CASE
+               WHEN LOWER(COALESCE(u.sub_role, '')) LIKE '%supervisor%' THEN 'Supervisor'
+               WHEN LOWER(COALESCE(u.sub_role, '')) LIKE '%hr%' THEN 'HR'
+               ELSE 'Staff'
+             END,
+             COALESCE(u.sub_role, 'Site Operations'),
+             COALESCE(substr(u.created_at, 1, 10), date('now')),
+             1
+      FROM location_managers lm
+      JOIN users u ON u.id = lm.manager_id
+      WHERE u.role != 'admin'
+    `);
+  } catch {
+    // Non-fatal backfill
+  }
 
   db.pragma(`user_version = ${SCHEMA_VERSION}`);
 

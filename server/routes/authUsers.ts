@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { Router } from 'express';
 import { db } from '../db.ts';
 import {
+  buildEnrichedAuthUser,
   canAccessLocation,
   createSession,
   generateNextStaffCode,
@@ -831,22 +832,7 @@ authUsersRouter.post('/auth/login', loginRateLimit, (req, res) => {
     return;
   }
 
-  const supCtx = resolveSupervisorContext(row.id, row.role, row.sub_role || '');
-  const user = {
-    id: row.id,
-    full_name: row.full_name,
-    email: row.email,
-    mobile: row.mobile,
-    role: row.role,
-    sub_role: row.sub_role || '',
-    is_active: row.is_active,
-    worker_id: row.worker_id,
-    staff_code: row.staff_code || '',
-    is_supervisor: supCtx.is_supervisor,
-    supervisor_id: supCtx.supervisor_id,
-    can_view_full_bank_details: row.role === 'admin' ? 1 : supCtx.is_supervisor ? 0 : Number(row.can_view_full_bank_details || 0),
-    ...(supCtx.permissions ? { permissions: supCtx.permissions } : {}),
-  };
+  const user = buildEnrichedAuthUser(row);
 
   const { token, expiresAt } = createSession(user);
   logActivity(user, 'LOGIN', 'Auth', user.id, `Signed in via ${portal} portal`);
@@ -1478,22 +1464,27 @@ authUsersRouter.post('/users', requireAuth, requireRole('admin'), (req: AuthedRe
       const userId = Number(info.lastInsertRowid);
 
       if (role === 'manager' && Array.isArray(location_ids)) {
-        const countStmt = db.prepare(
-          `SELECT COUNT(*) as c FROM location_managers lm JOIN users u ON u.id = lm.manager_id WHERE lm.location_id = ? AND u.is_active = 1`
-        );
-        const locNameStmt = db.prepare(`SELECT name FROM locations WHERE id = ?`);
+        const designation = /\bsupervisor\b/i.test(resolvedSubRole)
+          ? 'Supervisor'
+          : /\bhr\b|human\s*resource/i.test(resolvedSubRole)
+          ? 'HR'
+          : 'Staff';
         const stmt = db.prepare(
           `INSERT OR IGNORE INTO location_managers (location_id, manager_id) VALUES (?, ?)`
+        );
+        const assignStmt = db.prepare(
+          `INSERT INTO location_assignments (location_id, user_id, designation, responsibilities, start_date, is_active, assigned_by)
+           VALUES (?, ?, ?, ?, date('now'), 1, ?)
+           ON CONFLICT(location_id, user_id) DO UPDATE SET
+             designation = excluded.designation,
+             is_active = 1,
+             updated_at = datetime('now')`
         );
         for (const locId of location_ids) {
           const idNum = Number(locId);
           if (!idNum) continue;
-          const cnt = (countStmt.get(idNum) as { c: number })?.c || 0;
-          if (cnt >= 3) {
-            const loc = locNameStmt.get(idNum) as { name?: string } | undefined;
-            throw new Error(`LIMIT_EXCEEDED:Location "${loc?.name || `#${idNum}`}" already has the maximum of 3 assigned Staff members.`);
-          }
           stmt.run(idNum, userId);
+          assignStmt.run(idNum, userId, designation, resolvedSubRole, req.user?.id ?? null);
         }
       }
       return userId;
@@ -1590,23 +1581,36 @@ authUsersRouter.put('/users/:id', requireAuth, requireRole('admin'), (req: Authe
       }
 
       if (Array.isArray(location_ids)) {
+        const designation = /\bsupervisor\b/i.test(nextSubRole)
+          ? 'Supervisor'
+          : /\bhr\b|human\s*resource/i.test(nextSubRole)
+          ? 'HR'
+          : 'Staff';
+        const validLocIds = location_ids.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n > 0);
         db.prepare(`DELETE FROM location_managers WHERE manager_id = ?`).run(userId);
-        const countStmt = db.prepare(
-          `SELECT COUNT(*) as c FROM location_managers lm JOIN users u ON u.id = lm.manager_id WHERE lm.location_id = ? AND u.is_active = 1`
-        );
-        const locNameStmt = db.prepare(`SELECT name FROM locations WHERE id = ?`);
+        if (validLocIds.length === 0) {
+          db.prepare(`UPDATE location_assignments SET is_active = 0, updated_at = datetime('now') WHERE user_id = ?`).run(userId);
+        } else {
+          const ph = validLocIds.map(() => '?').join(',');
+          db.prepare(
+            `UPDATE location_assignments SET is_active = 0, updated_at = datetime('now')
+             WHERE user_id = ? AND location_id NOT IN (${ph})`
+          ).run(userId, ...validLocIds);
+        }
         const stmt = db.prepare(
           `INSERT OR IGNORE INTO location_managers (location_id, manager_id) VALUES (?, ?)`
         );
-        for (const locId of location_ids) {
-          const idNum = Number(locId);
-          if (!idNum) continue;
-          const cnt = (countStmt.get(idNum) as { c: number })?.c || 0;
-          if (cnt >= 3) {
-            const loc = locNameStmt.get(idNum) as { name?: string } | undefined;
-            throw new Error(`LIMIT_EXCEEDED:Location "${loc?.name || `#${idNum}`}" already has the maximum of 3 assigned Staff members.`);
-          }
+        const assignStmt = db.prepare(
+          `INSERT INTO location_assignments (location_id, user_id, designation, responsibilities, start_date, is_active, assigned_by)
+           VALUES (?, ?, ?, ?, date('now'), 1, ?)
+           ON CONFLICT(location_id, user_id) DO UPDATE SET
+             designation = excluded.designation,
+             is_active = 1,
+             updated_at = datetime('now')`
+        );
+        for (const idNum of validLocIds) {
           stmt.run(idNum, userId);
+          assignStmt.run(idNum, userId, designation, nextSubRole, req.user?.id ?? null);
         }
       }
     })();

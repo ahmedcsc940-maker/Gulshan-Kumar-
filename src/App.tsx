@@ -44,7 +44,7 @@ import {
   History,
   ArrowRight,
 } from 'lucide-react';
-import { apiFetch, getAuthToken, getRoleLabel, isHrUser, isSupervisorUser, retryLastFailedSave, setAuthToken, type AuthUser, type UserRole } from './lib/api';
+import { apiFetch, getAuthToken, getRoleLabel, hasGranularPermission, isHrUser, isSupervisorUser, retryLastFailedSave, setAuthToken, type AuthUser, type UserRole } from './lib/api';
 import { clearGoogleDriveAccessToken } from './lib/firebase';
 import { flushOfflineQueue, initOfflineQueueSync } from './lib/offlineQueue';
 import { setReportCompanyHeader } from './lib/exportUtils';
@@ -84,6 +84,7 @@ import { WorkerBankAccountsModule } from './components/WorkerBankAccountsModule'
 import { SupervisorDashboardModule, SupervisorManagementModule } from './components/SupervisorModule';
 import { SystemHealthModule } from './components/SystemHealthModule';
 import { LeaveManagementModule } from './components/LeaveManagementModule';
+import { PermissionsAssignmentsModule } from './components/PermissionsAssignmentsModule';
 import { COMPANY_BRAND, CompanyBrandLockup, CompanyLogoMark } from './components/CompanyBrand';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallBanner';
 
@@ -120,7 +121,7 @@ const NAV_ITEMS: NavItem[] = [
 
   { id: 'site-financials', label: 'Site Financials', group: 'Finance & Billing', roles: ['admin', 'manager'], icon: <Building2 className="w-4 h-4" /> },
   { id: 'ration-rent', label: 'Ration & Room Rent', group: 'Finance & Billing', roles: ['admin', 'manager'], icon: <Home className="w-4 h-4" /> },
-  { id: 'expenses', label: 'Daily Expenses', group: 'Finance & Billing', roles: ['admin', 'manager'], icon: <Receipt className="w-4 h-4" /> },
+  { id: 'expenses', label: 'Daily Finance (Debit & Credit)', group: 'Finance & Billing', roles: ['admin', 'manager'], icon: <Receipt className="w-4 h-4" /> },
   { id: 'bank-statements', label: 'Bank Statements', group: 'Finance & Billing', roles: ['admin', 'manager'], icon: <Landmark className="w-4 h-4" /> },
   { id: 'ra-bills', label: 'RA Bills', group: 'Finance & Billing', roles: ['admin', 'manager'], icon: <FileCheck2 className="w-4 h-4" /> },
 
@@ -134,6 +135,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'email-center', label: 'Email Center', group: 'Communications', roles: ['admin', 'manager'], icon: <Mail className="w-4 h-4" /> },
 
   { id: 'users', label: 'User Accounts', group: 'Admin Control', roles: ['admin'], icon: <Shield className="w-4 h-4" /> },
+  { id: 'permissions-assignments', label: 'Permissions & Assignments', group: 'Admin Control', roles: ['admin'], icon: <ShieldCheck className="w-4 h-4" /> },
   { id: 'audit-backup', label: 'Backup & Audit', group: 'Admin Control', roles: ['admin'], icon: <Database className="w-4 h-4" /> },
   { id: 'system-health', label: 'System Health', group: 'Admin Control', roles: ['admin'], icon: <Activity className="w-4 h-4" /> },
   { id: 'archived-files', label: 'Archived & Recovery', group: 'Admin Control', roles: ['admin'], icon: <Archive className="w-4 h-4" /> },
@@ -350,8 +352,47 @@ export default function App() {
 
   const userIsHr = isHrUser(user);
   const userIsSupervisor = isSupervisorUser(user);
+  const hasCustomGranular = user.role === 'manager' && Boolean(user.use_custom_permissions) && Boolean(user.granular_permissions);
   const allowedNav = NAV_ITEMS.filter((item) => {
     if (!item.roles.includes(user.role)) return false;
+    if (user.role === 'admin' || user.role === 'staff') return true;
+
+    if (hasCustomGranular) {
+      if (item.id === 'notifications') return true;
+      if (item.id === 'supervisor-dashboard') return userIsSupervisor && hasGranularPermission(user, 'dashboard_view');
+      if (item.id === 'dashboard') return !userIsSupervisor && hasGranularPermission(user, 'dashboard_view');
+      if (item.id === 'reports') return hasGranularPermission(user, 'reports_view') || hasGranularPermission(user, 'reports_export');
+      if (item.id === 'locations') return hasGranularPermission(user, 'locations_view');
+      if (item.id === 'contracts') return hasGranularPermission(user, 'work_orders_view');
+      if (item.id === 'painting' || item.id === 'scaffolding') return hasGranularPermission(user, 'work_orders_view') || hasGranularPermission(user, 'attendance_manage');
+      if (item.id === 'materials') return hasGranularPermission(user, 'materials_view') || hasGranularPermission(user, 'materials_manage');
+      if (item.id === 'manpower' || item.id === 'staff-registrations') {
+        return hasGranularPermission(user, 'workers_view') || hasGranularPermission(user, 'workers_add') || hasGranularPermission(user, 'workers_edit');
+      }
+      if (item.id === 'bank-accounts') return hasGranularPermission(user, 'payroll_view') || hasGranularPermission(user, 'bank_view') || hasGranularPermission(user, 'workers_view');
+      if (item.id === 'attendance' || item.id === 'leave-management') return hasGranularPermission(user, 'attendance_view') || hasGranularPermission(user, 'attendance_manage');
+      if (item.id === 'labour-payments' || item.id === 'payroll') return hasGranularPermission(user, 'payroll_view') || hasGranularPermission(user, 'payroll_manage');
+      if (item.id === 'site-financials') return hasGranularPermission(user, 'reports_view') || hasGranularPermission(user, 'expenses_view') || hasGranularPermission(user, 'credits_view');
+      if (item.id === 'ration-rent') return hasGranularPermission(user, 'expenses_view') || hasGranularPermission(user, 'expenses_add');
+      if (item.id === 'expenses') {
+        return (
+          hasGranularPermission(user, 'expenses_view') ||
+          hasGranularPermission(user, 'expenses_add') ||
+          hasGranularPermission(user, 'credits_view') ||
+          hasGranularPermission(user, 'credits_add')
+        );
+      }
+      if (item.id === 'bank-statements') return hasGranularPermission(user, 'bank_view');
+      if (item.id === 'ra-bills') return hasGranularPermission(user, 'ra_bills_view') || hasGranularPermission(user, 'reports_view') || hasGranularPermission(user, 'bank_view') || hasGranularPermission(user, 'credits_view');
+      if (item.id === 'iocl-forms' || item.id === 'hr-documents' || item.id === 'worker-documents' || item.id === 'measurements') {
+        return hasGranularPermission(user, 'documents_view') || hasGranularPermission(user, 'documents_upload');
+      }
+      if (item.id === 'pdf-tools' || item.id === 'email-center') {
+        return hasGranularPermission(user, 'documents_view') || hasGranularPermission(user, 'reports_view');
+      }
+      return false;
+    }
+
     if (userIsSupervisor) {
       if (item.id === 'supervisor-dashboard' || item.id === 'notifications') return true;
       if (item.id === 'attendance') return Boolean(user.permissions?.can_submit_attendance);
@@ -453,6 +494,8 @@ export default function App() {
         return <EmailSystemModule user={user!} />;
       case 'users':
         return user!.role === 'admin' ? <UsersModule /> : null;
+      case 'permissions-assignments':
+        return user!.role === 'admin' ? <PermissionsAssignmentsModule user={user!} /> : null;
       case 'archived-files':
         return user!.role === 'admin' ? <ArchivedFilesModule /> : null;
       case 'audit-backup':

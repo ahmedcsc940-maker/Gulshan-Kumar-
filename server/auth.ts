@@ -24,6 +24,131 @@ export const DEFAULT_SUPERVISOR_PERMISSIONS: SupervisorPermissions = {
   can_upload_site_docs: false,
 };
 
+export interface GranularPermissions {
+  dashboard_view: boolean;
+  locations_view: boolean;
+  locations_manage: boolean;
+  work_orders_view: boolean;
+  work_orders_manage: boolean;
+  workers_view: boolean;
+  workers_add: boolean;
+  workers_edit: boolean;
+  workers_delete: boolean;
+  attendance_view: boolean;
+  attendance_manage: boolean;
+  attendance_approve: boolean;
+  payroll_view: boolean;
+  payroll_manage: boolean;
+  payroll_approve: boolean;
+  expenses_view: boolean;
+  expenses_add: boolean;
+  expenses_edit: boolean;
+  expenses_delete: boolean;
+  expenses_approve: boolean;
+  credits_view: boolean;
+  credits_add: boolean;
+  credits_edit: boolean;
+  credits_delete: boolean;
+  credits_approve: boolean;
+  materials_view: boolean;
+  materials_manage: boolean;
+  documents_view: boolean;
+  documents_upload: boolean;
+  documents_delete: boolean;
+  folders_manage: boolean;
+  bank_view: boolean;
+  bank_manage: boolean;
+  ra_bills_view: boolean;
+  ra_bills_manage: boolean;
+  reports_view: boolean;
+  reports_export: boolean;
+  can_self_approve: boolean;
+}
+
+export const ALL_TRUE_PERMISSIONS: GranularPermissions = {
+  dashboard_view: true,
+  locations_view: true,
+  locations_manage: true,
+  work_orders_view: true,
+  work_orders_manage: true,
+  workers_view: true,
+  workers_add: true,
+  workers_edit: true,
+  workers_delete: true,
+  attendance_view: true,
+  attendance_manage: true,
+  attendance_approve: true,
+  payroll_view: true,
+  payroll_manage: true,
+  payroll_approve: true,
+  expenses_view: true,
+  expenses_add: true,
+  expenses_edit: true,
+  expenses_delete: true,
+  expenses_approve: true,
+  credits_view: true,
+  credits_add: true,
+  credits_edit: true,
+  credits_delete: true,
+  credits_approve: true,
+  materials_view: true,
+  materials_manage: true,
+  documents_view: true,
+  documents_upload: true,
+  documents_delete: true,
+  folders_manage: true,
+  bank_view: true,
+  bank_manage: true,
+  ra_bills_view: true,
+  ra_bills_manage: true,
+  reports_view: true,
+  reports_export: true,
+  can_self_approve: true,
+};
+
+export const ALL_FALSE_PERMISSIONS: GranularPermissions = {
+  dashboard_view: false,
+  locations_view: false,
+  locations_manage: false,
+  work_orders_view: false,
+  work_orders_manage: false,
+  workers_view: false,
+  workers_add: false,
+  workers_edit: false,
+  workers_delete: false,
+  attendance_view: false,
+  attendance_manage: false,
+  attendance_approve: false,
+  payroll_view: false,
+  payroll_manage: false,
+  payroll_approve: false,
+  expenses_view: false,
+  expenses_add: false,
+  expenses_edit: false,
+  expenses_delete: false,
+  expenses_approve: false,
+  credits_view: false,
+  credits_add: false,
+  credits_edit: false,
+  credits_delete: false,
+  credits_approve: false,
+  materials_view: false,
+  materials_manage: false,
+  documents_view: false,
+  documents_upload: false,
+  documents_delete: false,
+  folders_manage: false,
+  bank_view: false,
+  bank_manage: false,
+  ra_bills_view: false,
+  ra_bills_manage: false,
+  reports_view: false,
+  reports_export: false,
+  can_self_approve: false,
+};
+
+export const GRANULAR_PERMISSION_KEYS = Object.keys(ALL_TRUE_PERMISSIONS) as Array<keyof GranularPermissions>;
+
 export interface AuthUser {
   id: number;
   full_name: string;
@@ -38,6 +163,174 @@ export interface AuthUser {
   supervisor_id?: number | null;
   can_view_full_bank_details?: number;
   permissions?: SupervisorPermissions;
+  granular_permissions?: GranularPermissions;
+  use_custom_permissions?: number;
+  assigned_location_ids?: number[];
+  assigned_work_order_ids?: number[];
+}
+
+export function getDefaultGranularPermissionsForRole(
+  role: UserRole,
+  subRole: string,
+  supPerms?: SupervisorPermissions
+): GranularPermissions {
+  if (role === 'admin') return { ...ALL_TRUE_PERMISSIONS };
+  if (role === 'staff') {
+    return { ...ALL_FALSE_PERMISSIONS, dashboard_view: true };
+  }
+  const lower = (subRole || '').toLowerCase();
+  if (/\bsupervisor\b/i.test(lower)) {
+    const sp = supPerms || DEFAULT_SUPERVISOR_PERMISSIONS;
+    return {
+      ...ALL_FALSE_PERMISSIONS,
+      dashboard_view: true,
+      locations_view: true,
+      work_orders_view: true,
+      work_orders_manage: Boolean(sp.can_submit_work_progress),
+      workers_view: Boolean(sp.can_view_workers),
+      attendance_view: true,
+      attendance_manage: Boolean(sp.can_submit_attendance),
+      expenses_view: true,
+      expenses_add: true,
+      materials_view: Boolean(sp.can_view_materials),
+      materials_manage: Boolean(sp.can_record_material_issue),
+      documents_view: true,
+      documents_upload: Boolean(sp.can_upload_site_docs),
+    };
+  }
+  if (/\bhr\b|human\s*resource/i.test(lower)) {
+    return {
+      ...ALL_FALSE_PERMISSIONS,
+      dashboard_view: true,
+      locations_view: true,
+      work_orders_view: true,
+      workers_view: true,
+      workers_add: true,
+      workers_edit: true,
+      attendance_view: true,
+      attendance_manage: true,
+      payroll_view: true,
+      payroll_manage: true,
+      documents_view: true,
+      documents_upload: true,
+      reports_view: true,
+      reports_export: true,
+    };
+  }
+  // Standard Staff / Site Manager defaults (backward-compatible)
+  return {
+    ...ALL_FALSE_PERMISSIONS,
+    dashboard_view: true,
+    locations_view: true,
+    work_orders_view: true,
+    work_orders_manage: true,
+    workers_view: true,
+    workers_add: true,
+    workers_edit: true,
+    attendance_view: true,
+    attendance_manage: true,
+    payroll_view: true,
+    payroll_manage: true,
+    expenses_view: true,
+    expenses_add: true,
+    expenses_edit: true,
+    credits_view: true,
+    credits_add: true,
+    materials_view: true,
+    materials_manage: true,
+    documents_view: true,
+    documents_upload: true,
+    ra_bills_view: true,
+    reports_view: true,
+    reports_export: true,
+  };
+}
+
+export function normalizeGranularPermissions(
+  raw: unknown,
+  fallback: GranularPermissions
+): GranularPermissions {
+  let obj: Record<string, unknown> = {};
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') obj = parsed as Record<string, unknown>;
+    } catch {
+      obj = {};
+    }
+  } else if (raw && typeof raw === 'object') {
+    obj = raw as Record<string, unknown>;
+  }
+  const result: GranularPermissions = { ...fallback };
+  for (const key of GRANULAR_PERMISSION_KEYS) {
+    if (obj[key] !== undefined) {
+      result[key] = Boolean(obj[key]);
+    }
+  }
+  return result;
+}
+
+export function resolveGranularPermissions(
+  userId: number,
+  role: UserRole,
+  subRole: string,
+  supPerms?: SupervisorPermissions
+): { granular: GranularPermissions; useCustom: number } {
+  if (role === 'admin') {
+    return { granular: { ...ALL_TRUE_PERMISSIONS }, useCustom: 0 };
+  }
+  const baseDefaults = getDefaultGranularPermissionsForRole(role, subRole, supPerms);
+  try {
+    const row = db
+      .prepare(`SELECT permissions_json, COALESCE(use_custom_permissions, 0) as use_custom_permissions FROM users WHERE id = ?`)
+      .get(userId) as { permissions_json?: string; use_custom_permissions?: number } | undefined;
+    const useCustom = Number(row?.use_custom_permissions || 0);
+    if (useCustom === 1 && row?.permissions_json && row.permissions_json.trim().startsWith('{')) {
+      const custom = normalizeGranularPermissions(row.permissions_json, ALL_FALSE_PERMISSIONS);
+      // Enforce Manpower remove authority remains Admin-only
+      custom.workers_delete = false;
+      return { granular: custom, useCustom: 1 };
+    }
+  } catch {
+    // Non-fatal during early boot
+  }
+  return { granular: baseDefaults, useCustom: 0 };
+}
+
+export function hasGranularPermission(
+  user: AuthUser | null | undefined,
+  perm: keyof GranularPermissions
+): boolean {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  if (perm === 'workers_delete') return false; // Manpower remove authority strictly Admin only
+  if (user.granular_permissions) {
+    return Boolean(user.granular_permissions[perm]);
+  }
+  const resolved = resolveGranularPermissions(user.id, user.role, user.sub_role || '', user.permissions);
+  return Boolean(resolved.granular[perm]);
+}
+
+export function requirePermission(...perms: Array<keyof GranularPermissions>) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    if (req.user.role === 'admin') {
+      next();
+      return;
+    }
+    const allowed = perms.some((p) => hasGranularPermission(req.user, p));
+    if (!allowed) {
+      res.status(403).json({
+        error: 'Access denied. Administrator has not granted permission for this action.',
+        required_permissions: perms,
+      });
+      return;
+    }
+    next();
+  };
 }
 
 export function normalizeSupervisorPermissions(raw: unknown): SupervisorPermissions {
@@ -117,6 +410,14 @@ export function hasSupervisorPermission(
 ): boolean {
   if (!user) return false;
   if (user.role === 'admin') return true;
+  if (user.use_custom_permissions === 1 && user.granular_permissions) {
+    if (perm === 'can_submit_attendance') return Boolean(user.granular_permissions.attendance_manage);
+    if (perm === 'can_view_workers') return Boolean(user.granular_permissions.workers_view);
+    if (perm === 'can_view_materials') return Boolean(user.granular_permissions.materials_view);
+    if (perm === 'can_record_material_issue') return Boolean(user.granular_permissions.materials_manage);
+    if (perm === 'can_submit_work_progress') return Boolean(user.granular_permissions.work_orders_manage);
+    if (perm === 'can_upload_site_docs') return Boolean(user.granular_permissions.documents_upload);
+  }
   if (!isSupervisorUser(user)) return user.role === 'manager';
   return Boolean(user.permissions?.[perm]);
 }
@@ -272,6 +573,49 @@ export function hasAnyAdmin(): boolean {
   return row.cnt > 0;
 }
 
+export function buildEnrichedAuthUser(session: {
+  id: number;
+  full_name: string;
+  email: string;
+  mobile: string;
+  role: UserRole;
+  sub_role?: string;
+  is_active: number;
+  worker_id: number | null;
+  staff_code?: string;
+  can_view_full_bank_details?: number;
+}): AuthUser {
+  const supCtx = resolveSupervisorContext(session.id, session.role, session.sub_role || '');
+  const { granular, useCustom } = resolveGranularPermissions(
+    session.id,
+    session.role,
+    session.sub_role || '',
+    supCtx.permissions
+  );
+  const assignedLocs = session.role === 'admin' ? [] : getManagerLocationIds(session.id);
+  const assignedWos = session.role === 'admin' ? [] : getUserWorkOrderIds(session.id);
+  return {
+    id: session.id,
+    full_name: session.full_name,
+    email: session.email,
+    mobile: session.mobile,
+    role: session.role,
+    sub_role: session.sub_role || '',
+    is_active: session.is_active,
+    worker_id: session.worker_id,
+    staff_code: session.staff_code || '',
+    is_supervisor: supCtx.is_supervisor,
+    supervisor_id: supCtx.supervisor_id,
+    can_view_full_bank_details:
+      session.role === 'admin' ? 1 : supCtx.is_supervisor ? 0 : Number(session.can_view_full_bank_details || 0),
+    ...(supCtx.permissions ? { permissions: supCtx.permissions } : {}),
+    granular_permissions: granular,
+    use_custom_permissions: useCustom,
+    assigned_location_ids: assignedLocs,
+    assigned_work_order_ids: assignedWos,
+  };
+}
+
 export function resolveUserFromAuthHeader(req: AuthedRequest): AuthUser | null {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -300,22 +644,7 @@ export function resolveUserFromAuthHeader(req: AuthedRequest): AuthUser | null {
     return null;
   }
 
-  const supCtx = resolveSupervisorContext(session.id, session.role, session.sub_role || '');
-  const user: AuthUser = {
-    id: session.id,
-    full_name: session.full_name,
-    email: session.email,
-    mobile: session.mobile,
-    role: session.role,
-    sub_role: session.sub_role || '',
-    is_active: session.is_active,
-    worker_id: session.worker_id,
-    staff_code: session.staff_code || '',
-    is_supervisor: supCtx.is_supervisor,
-    supervisor_id: supCtx.supervisor_id,
-    can_view_full_bank_details: session.role === 'admin' ? 1 : supCtx.is_supervisor ? 0 : Number(session.can_view_full_bank_details || 0),
-    ...(supCtx.permissions ? { permissions: supCtx.permissions } : {}),
-  };
+  const user = buildEnrichedAuthUser(session);
   req.user = user;
   req.sessionTokenHash = tokenHash;
   return user;
@@ -361,22 +690,7 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
     return;
   }
 
-  const supCtx = resolveSupervisorContext(session.id, session.role, session.sub_role || '');
-  req.user = {
-    id: session.id,
-    full_name: session.full_name,
-    email: session.email,
-    mobile: session.mobile,
-    role: session.role,
-    sub_role: session.sub_role || '',
-    is_active: session.is_active,
-    worker_id: session.worker_id,
-    staff_code: session.staff_code || '',
-    is_supervisor: supCtx.is_supervisor,
-    supervisor_id: supCtx.supervisor_id,
-    can_view_full_bank_details: session.role === 'admin' ? 1 : supCtx.is_supervisor ? 0 : Number(session.can_view_full_bank_details || 0),
-    ...(supCtx.permissions ? { permissions: supCtx.permissions } : {}),
-  };
+  req.user = buildEnrichedAuthUser(session);
   req.sessionTokenHash = tokenHash;
   next();
 }
@@ -405,6 +719,34 @@ export function getManagerLocationIds(managerId: number): number[] {
     .all(managerId, managerId) as { id: number }[];
   const set = new Set<number>(rows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0));
   try {
+    const laRows = db
+      .prepare(
+        `SELECT location_id as id FROM location_assignments
+         WHERE user_id = ? AND is_active = 1 AND (end_date = '' OR end_date >= date('now'))`
+      )
+      .all(managerId) as { id: number }[];
+    for (const r of laRows) {
+      const n = Number(r.id);
+      if (Number.isFinite(n) && n > 0) set.add(n);
+    }
+  } catch {
+    // ignore if table not initialized yet
+  }
+  try {
+    const woLocRows = db
+      .prepare(
+        `SELECT DISTINCT location_id as id FROM work_order_assignments
+         WHERE user_id = ? AND is_active = 1 AND (end_date = '' OR end_date >= date('now'))`
+      )
+      .all(managerId) as { id: number }[];
+    for (const r of woLocRows) {
+      const n = Number(r.id);
+      if (Number.isFinite(n) && n > 0) set.add(n);
+    }
+  } catch {
+    // ignore if table not initialized yet
+  }
+  try {
     const sup = db
       .prepare(
         `SELECT location_id, assigned_location_ids_json FROM supervisor_profiles
@@ -431,6 +773,34 @@ export function getManagerLocationIds(managerId: number): number[] {
   return Array.from(set);
 }
 
+export function getUserWorkOrderIds(userId: number): number[] {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT DISTINCT contract_id as id FROM work_order_assignments
+         WHERE user_id = ? AND is_active = 1 AND (end_date = '' OR end_date >= date('now'))`
+      )
+      .all(userId) as { id: number }[];
+    return rows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function getWorkOrderRestrictedLocationIds(userId: number): number[] {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT DISTINCT location_id as id FROM work_order_assignments
+         WHERE user_id = ? AND is_active = 1 AND (end_date = '' OR end_date >= date('now'))`
+      )
+      .all(userId) as { id: number }[];
+    return rows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0);
+  } catch {
+    return [];
+  }
+}
+
 export function canAccessLocation(user: AuthUser, locationId: number | null | undefined): boolean {
   if (user.role === 'admin') return true;
   if (!locationId) return false;
@@ -445,6 +815,96 @@ export function canAccessLocation(user: AuthUser, locationId: number | null | un
     return worker ? worker.location_id === Number(locationId) : false;
   }
   return false;
+}
+
+/**
+ * Strictest-scope work order access check:
+ * - Admin: always allowed.
+ * - If the user has work-order assignments for the contract's location, ONLY those explicitly assigned work orders are allowed
+ *   (enforcing the more restrictive work-order permission even if the user also has a location-level assignment).
+ * - Otherwise, falls back to location-level assignment.
+ */
+export function canAccessContract(
+  user: AuthUser,
+  contractId: number | null | undefined,
+  locationIdHint?: number | null
+): boolean {
+  if (user.role === 'admin') return true;
+  if (user.role !== 'manager') return false;
+
+  const allowedLocs = getManagerLocationIds(user.id);
+  const restrictedLocs = getWorkOrderRestrictedLocationIds(user.id);
+  const allowedWos = getUserWorkOrderIds(user.id);
+
+  if (!contractId) {
+    if (!locationIdHint) return false;
+    const locId = Number(locationIdHint);
+    if (!allowedLocs.includes(locId)) return false;
+    if (restrictedLocs.includes(locId)) return false;
+    return true;
+  }
+
+  const cid = Number(contractId);
+  let locId = locationIdHint ? Number(locationIdHint) : null;
+  if (!locId) {
+    const c = db.prepare(`SELECT location_id FROM contracts WHERE id = ?`).get(cid) as { location_id: number } | undefined;
+    if (!c) return false;
+    locId = Number(c.location_id);
+  }
+
+  if (!allowedLocs.includes(locId)) return false;
+  if (restrictedLocs.includes(locId)) {
+    return allowedWos.includes(cid);
+  }
+  return true;
+}
+
+/**
+ * Generates parameterized SQL WHERE clause enforcing both location and strictest work-order scoping.
+ */
+export function buildScopeFilterSql(
+  user: AuthUser,
+  locCol: string,
+  contractCol: string | null,
+  paramsOut: unknown[]
+): string {
+  if (user.role === 'admin') return '1 = 1';
+  const locIds = getManagerLocationIds(user.id);
+  if (locIds.length === 0) return '1 = 0';
+
+  const locPlaceholders = locIds.map(() => '?').join(',');
+  paramsOut.push(...locIds);
+
+  if (!contractCol) {
+    return `${locCol} IN (${locPlaceholders})`;
+  }
+
+  const restrictedLocs = getWorkOrderRestrictedLocationIds(user.id);
+  const allowedWos = getUserWorkOrderIds(user.id);
+
+  if (restrictedLocs.length === 0) {
+    return `${locCol} IN (${locPlaceholders})`;
+  }
+
+  // Locations with NO work-order restriction allow all records in those locations.
+  // Locations WITH work-order restrictions strictly require contractCol IN (allowedWos).
+  const unrestrictedLocs = locIds.filter((id) => !restrictedLocs.includes(id));
+  const clauses: string[] = [];
+
+  if (unrestrictedLocs.length > 0) {
+    const uPh = unrestrictedLocs.map(() => '?').join(',');
+    paramsOut.push(...unrestrictedLocs);
+    clauses.push(`${locCol} IN (${uPh})`);
+  }
+
+  if (allowedWos.length > 0) {
+    const wPh = allowedWos.map(() => '?').join(',');
+    paramsOut.push(...allowedWos);
+    clauses.push(`${contractCol} IN (${wPh})`);
+  }
+
+  if (clauses.length === 0) return '1 = 0';
+  return `(${locCol} IN (${locPlaceholders}) AND (${clauses.join(' OR ')}))`;
 }
 
 export function generateNextStaffCode(): string {
