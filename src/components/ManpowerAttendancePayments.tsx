@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Plus, Pencil, Check, Upload, MessageSquare, Send, ShieldCheck, ArrowRight, AlertTriangle, Clock, CheckCircle2, Landmark, Copy, Trash2 } from 'lucide-react';
+import { Plus, Pencil, Check, Upload, MessageSquare, Send, ShieldCheck, ArrowRight, AlertTriangle, Clock, CheckCircle2, Landmark, Copy, Trash2, ScanText } from 'lucide-react';
 import { apiFetch, computeClearFields, isSupervisorUser, type AuthUser } from '../lib/api';
 import { WorkerBankDetailsPanel } from './WorkerBankAccountsModule';
+import { WorkerDocumentAiModal } from './WorkerDocumentAiModal';
 import {
   CURRENT_MONTH_ISO,
   exportStructuredReport,
@@ -128,6 +129,8 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
   const [removeReason, setRemoveReason] = useState('');
   const [removingWorker, setRemovingWorker] = useState(false);
   const [profileTab, setProfileTab] = useState<'profile' | 'bank'>('profile');
+  const [aiDocOpen, setAiDocOpen] = useState(false);
+  const [aiPreselectedWorker, setAiPreselectedWorker] = useState<{ id: number; staff_code?: string; name: string } | null>(null);
   const canAccessBankDetails = !isSupervisorUser(user) && (user.role === 'admin' || user.role === 'manager');
 
   // Bulk Excel/CSV worker master import state
@@ -540,6 +543,17 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
               <MessageSquare className="w-4 h-4" />
               Corrections ({corrections.filter((c) => c.status === 'Pending').length})
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAiPreselectedWorker(null);
+                setAiDocOpen(true);
+              }}
+              className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-sm font-medium text-[#0B4EA2] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors"
+            >
+              <ScanText className="w-4 h-4" />
+              AI Doc Auto-Fill
+            </button>
             <button type="button" onClick={openCreate} className={primaryBtnCls}>
               <Plus className="w-4 h-4" />
               Register Worker
@@ -636,6 +650,18 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                           Bank
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAiPreselectedWorker({ id: w.id, staff_code: w.staff_code, name: w.name });
+                          setAiDocOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-indigo-700 hover:underline"
+                        title="Scan & attach KYC/Gate Pass/Passbook documents with AI"
+                      >
+                        <ScanText className="w-3.5 h-3.5" />
+                        Scan Docs
+                      </button>
                       <button
                         type="button"
                         onClick={() => openEdit(w, 'profile')}
@@ -1073,6 +1099,29 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
         </form>
         )}
       </Modal>
+
+      <WorkerDocumentAiModal
+        open={aiDocOpen}
+        onClose={() => {
+          setAiDocOpen(false);
+          setAiPreselectedWorker(null);
+        }}
+        user={user}
+        locations={locations}
+        contracts={contracts}
+        existingWorkers={workers.map((w) => ({
+          id: w.id,
+          staff_code: w.staff_code,
+          name: w.name,
+          location_name: w.location_name,
+          work_order_number: w.work_order_number,
+        }))}
+        preselectedWorker={aiPreselectedWorker}
+        onSaved={(msg) => {
+          setSuccess(msg);
+          loadAll();
+        }}
+      />
 
       {/* Admin-Only Remove Manpower Modal */}
       <Modal

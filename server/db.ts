@@ -3116,6 +3116,8 @@ export function initDatabase(): void {
 
   // Additive columns for Worker Bank Account Payment Access & RBAC (non-destructive)
   safeAddColumn('users', 'can_view_full_bank_details INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('workers', "aadhaar_hash TEXT DEFAULT ''");
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_workers_aadhaar_hash ON workers(aadhaar_hash) WHERE is_deleted = 0 AND aadhaar_hash != ''`);
   safeAddColumn('labour_payments', 'bank_account_id INTEGER');
   safeAddColumn('labour_payments', "bank_name_snapshot TEXT DEFAULT ''");
   safeAddColumn('labour_payments', "ifsc_snapshot TEXT DEFAULT ''");

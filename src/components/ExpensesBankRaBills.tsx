@@ -18,6 +18,7 @@ import {
   ArrowUpRight,
   ArrowDownLeft,
   BarChart3,
+  BookOpenCheck,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -27,6 +28,7 @@ import {
   type AuthUser,
 } from '../lib/api';
 import { DailyCreditsPanel, DailyFinanceSummaryPanel } from './DailyCreditsAndSummary';
+import { CashbookPdfImportModal } from './CashbookPdfImportModal';
 import { useFormDraft } from '../lib/useFormDraft';
 import {
   CURRENT_MONTH_ISO,
@@ -156,7 +158,12 @@ export function ExpensesModule({
   const canSelfApprove = isAdmin || hasGranularPermission(user, 'can_self_approve');
   const canExportExpenses = isAdmin || hasGranularPermission(user, 'reports_export');
   const canViewCredits = isAdmin || hasGranularPermission(user, 'credits_view') || hasGranularPermission(user, 'credits_add');
+  const canAddCredits = isAdmin || hasGranularPermission(user, 'credits_add');
+  const canImportCashbook = !onlyRationRent && (canAddExpenses || canAddCredits);
   const canViewSummary = isAdmin || canViewExpenses || canViewCredits || hasGranularPermission(user, 'reports_view');
+
+  const [cashbookOpen, setCashbookOpen] = useState(false);
+  const [financeRefreshKey, setFinanceRefreshKey] = useState(0);
 
   const [financeTab, setFinanceTab] = useState<'debit' | 'credit' | 'summary'>(() => {
     if (onlyRationRent || canViewExpenses) return 'debit';
@@ -766,6 +773,16 @@ export function ExpensesModule({
                   }
                 />
               )}
+              {canImportCashbook && (
+                <button
+                  type="button"
+                  onClick={() => setCashbookOpen(true)}
+                  className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-sm font-medium text-[#0B4EA2] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors"
+                >
+                  <BookOpenCheck className="w-4 h-4" />
+                  Import Cashbook PDF
+                </button>
+              )}
               {!onlyRationRent && canAddExpenses && (
                 <button
                   type="button"
@@ -793,6 +810,15 @@ export function ExpensesModule({
                 </button>
               )}
             </div>
+          ) : canImportCashbook ? (
+            <button
+              type="button"
+              onClick={() => setCashbookOpen(true)}
+              className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-sm font-medium text-[#0B4EA2] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors"
+            >
+              <BookOpenCheck className="w-4 h-4" />
+              Import Cashbook PDF
+            </button>
           ) : undefined
         }
       />
@@ -844,10 +870,14 @@ export function ExpensesModule({
         </div>
       )}
 
+      {!onlyRationRent && financeTab !== 'debit' && success && (
+        <InlineAlert type="success" message={success} onDismiss={() => setSuccess('')} />
+      )}
+
       {!onlyRationRent && financeTab === 'credit' ? (
-        <DailyCreditsPanel user={user} locations={locations} contracts={contracts} />
+        <DailyCreditsPanel key={`credits-${financeRefreshKey}`} user={user} locations={locations} contracts={contracts} />
       ) : !onlyRationRent && financeTab === 'summary' ? (
-        <DailyFinanceSummaryPanel user={user} locations={locations} contracts={contracts} />
+        <DailyFinanceSummaryPanel key={`summary-${financeRefreshKey}`} user={user} locations={locations} contracts={contracts} />
       ) : (
         <>
       {onlyRationRent && (
@@ -2046,6 +2076,22 @@ export function ExpensesModule({
         </form>
       </Modal>
         </>
+      )}
+
+      {canImportCashbook && (
+        <CashbookPdfImportModal
+          open={cashbookOpen}
+          onClose={() => setCashbookOpen(false)}
+          user={user}
+          locations={locations}
+          contracts={contracts}
+          expenseCategories={expenseMeta.categories}
+          onImported={(msg) => {
+            setSuccess(msg);
+            setFinanceRefreshKey((k) => k + 1);
+            loadAll();
+          }}
+        />
       )}
     </div>
   );

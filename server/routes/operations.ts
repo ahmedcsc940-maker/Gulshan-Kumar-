@@ -933,15 +933,17 @@ operationsRouter.get(
       )
       .all(...params) as Array<Record<string, unknown>>;
 
-    const workers = allowFullBank
-      ? rawWorkers
-      : rawWorkers.map((w) => ({
-          ...w,
-          bank_account_number:
-            typeof w.bank_account_number === 'string' && w.bank_account_number.trim()
-              ? maskAccountNumber(w.bank_account_number)
-              : '',
-        }));
+    const workers = rawWorkers.map((w) => {
+      const { aadhaar_hash: _ah, ...rest } = w;
+      if (allowFullBank) return rest;
+      return {
+        ...rest,
+        bank_account_number:
+          typeof rest.bank_account_number === 'string' && rest.bank_account_number.trim()
+            ? maskAccountNumber(rest.bank_account_number)
+            : '',
+      };
+    });
 
     res.json({ workers });
   }
@@ -1007,13 +1009,38 @@ operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), 
   }
 
   let aadhaarMasked = '';
+  let aadhaarHash = '';
   if (String(aadhaar_number).trim()) {
-    const masked = maskAadhaarNumber(String(aadhaar_number));
-    if (!masked) {
+    const digits = String(aadhaar_number).replace(/\D/g, '');
+    if (digits.length !== 12) {
       res.status(400).json({ error: 'Aadhaar number must contain 12 digits (stored masked only)' });
       return;
     }
+    const masked = maskAadhaarNumber(digits);
     aadhaarMasked = masked.masked;
+    aadhaarHash = masked.hash;
+    const dupAadhaar = db
+      .prepare(`SELECT id, name, staff_code FROM workers WHERE aadhaar_hash = ? AND aadhaar_hash != '' AND is_deleted = 0 LIMIT 1`)
+      .get(aadhaarHash) as { id: number; name: string; staff_code: string } | undefined;
+    if (dupAadhaar) {
+      res.status(409).json({
+        error: `Duplicate Aadhaar detected: this Aadhaar is already linked to ${dupAadhaar.name} (${dupAadhaar.staff_code || `#${dupAadhaar.id}`})`,
+      });
+      return;
+    }
+  }
+
+  const cleanPan = String(pan_number || '').trim().toUpperCase();
+  if (cleanPan) {
+    const dupPan = db
+      .prepare(`SELECT id, name, staff_code FROM workers WHERE UPPER(pan_number) = ? AND pan_number != '' AND is_deleted = 0 LIMIT 1`)
+      .get(cleanPan) as { id: number; name: string; staff_code: string } | undefined;
+    if (dupPan) {
+      res.status(409).json({
+        error: `Duplicate PAN detected: ${cleanPan} is already assigned to ${dupPan.name} (${dupPan.staff_code || `#${dupPan.id}`})`,
+      });
+      return;
+    }
   }
 
   const validAadhaarStatus = ['Pending', 'Manual Review', 'Verified', 'Rejected'].includes(String(aadhaar_status))
@@ -1031,10 +1058,10 @@ operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), 
     .prepare(
       `INSERT INTO workers
        (staff_code, name, father_name, designation, skill_category, mobile, date_of_birth, address, daily_wage, location_id, contract_id, work_type, joining_date,
-        aadhaar_masked, aadhaar_status, pan_number, bank_account_number, bank_ifsc, bank_name,
+        aadhaar_masked, aadhaar_hash, aadhaar_status, pan_number, bank_account_number, bank_ifsc, bank_name,
         uan_number, esic_ip_number, pmjjby_enrolled, pmsby_enrolled, pf_applicable, esi_applicable,
         gate_pass_number, gate_pass_company, gate_pass_expiry, gate_pass_status, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       staffCode,
@@ -1051,8 +1078,9 @@ operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), 
       String(work_type).trim() || 'Manpower',
       String(joining_date || new Date().toISOString().slice(0, 10)),
       aadhaarMasked,
+      aadhaarHash,
       validAadhaarStatus,
-      String(pan_number).trim().toUpperCase(),
+      cleanPan,
       String(bank_account_number).trim(),
       String(bank_ifsc).trim().toUpperCase(),
       String(bank_name).trim(),
@@ -1143,13 +1171,25 @@ operationsRouter.put('/workers/:id', requireAuth, requireRole('admin', 'manager'
   }
 
   let aadhaarMasked = existing.aadhaar_masked || '';
+  let aadhaarHash = String((existing as Record<string, unknown>).aadhaar_hash || '');
   if (typeof body.aadhaar_number === 'string' && body.aadhaar_number.trim() && !body.aadhaar_number.includes('X')) {
-    const masked = maskAadhaarNumber(body.aadhaar_number);
-    if (!masked) {
+    const digits = body.aadhaar_number.replace(/\D/g, '');
+    if (digits.length !== 12) {
       res.status(400).json({ error: 'Aadhaar number must contain 12 digits' });
       return;
     }
+    const masked = maskAadhaarNumber(digits);
+    const dupAadhaar = db
+      .prepare(`SELECT id, name, staff_code FROM workers WHERE aadhaar_hash = ? AND id != ? AND aadhaar_hash != '' AND is_deleted = 0 LIMIT 1`)
+      .get(masked.hash, id) as { id: number; name: string; staff_code: string } | undefined;
+    if (dupAadhaar) {
+      res.status(409).json({
+        error: `Duplicate Aadhaar detected: this Aadhaar is already linked to ${dupAadhaar.name} (${dupAadhaar.staff_code || `#${dupAadhaar.id}`})`,
+      });
+      return;
+    }
     aadhaarMasked = masked.masked;
+    aadhaarHash = masked.hash;
   }
 
   const nextName = mergeText(body.name, existing.name, 'name', clearFields, { required: true });
@@ -1190,7 +1230,7 @@ operationsRouter.put('/workers/:id', requireAuth, requireRole('admin', 'manager'
     db.prepare(
       `UPDATE workers
        SET name = ?, father_name = ?, designation = ?, skill_category = ?, mobile = ?, date_of_birth = ?, address = ?, daily_wage = ?, location_id = ?, contract_id = ?, work_type = ?, is_active = ?,
-           aadhaar_masked = ?, aadhaar_status = ?, pan_number = ?, bank_account_number = ?, bank_ifsc = ?, bank_name = ?,
+           aadhaar_masked = ?, aadhaar_hash = ?, aadhaar_status = ?, pan_number = ?, bank_account_number = ?, bank_ifsc = ?, bank_name = ?,
            uan_number = ?, esic_ip_number = ?, pmjjby_enrolled = ?, pmsby_enrolled = ?, pf_applicable = ?, esi_applicable = ?,
            gate_pass_number = ?, gate_pass_company = ?, gate_pass_expiry = ?, gate_pass_status = ?,
            updated_by = ?, updated_at = datetime('now')
@@ -1209,6 +1249,7 @@ operationsRouter.put('/workers/:id', requireAuth, requireRole('admin', 'manager'
       nextWorkType,
       nextIsActive,
       aadhaarMasked,
+      aadhaarHash,
       finalAadhaarStatus,
       mergeText(body.pan_number, existing.pan_number, 'pan_number', clearFields, { upper: true }),
       mergeText(body.bank_account_number, existing.bank_account_number, 'bank_account_number', clearFields),

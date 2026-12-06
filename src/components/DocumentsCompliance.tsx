@@ -13,8 +13,10 @@ import {
   Search,
   ChevronDown,
   Plus,
+  ScanText,
 } from 'lucide-react';
 import { apiFetch, downloadPrivateFile, softDeletePrivateFile, type AuthUser } from '../lib/api';
+import { WorkerDocumentAiModal } from './WorkerDocumentAiModal';
 import { exportStructuredReport, formatBytes, TODAY_ISO } from '../lib/exportUtils';
 import {
   EmptyState,
@@ -1044,11 +1046,15 @@ export function WorkerDocumentsModule({ user }: { user: AuthUser }) {
   const [documents, setDocuments] = useState<WorkerDocRow[]>([]);
   const [compliance, setCompliance] = useState<WorkerComplianceRow[]>([]);
   const [workers, setWorkers] = useState<WorkerSimple[]>([]);
+  const [locations, setLocations] = useState<LocOpt[]>([]);
+  const [contracts, setContracts] = useState<ConOpt[]>([]);
   const [tab, setTab] = useState<'compliance' | 'files'>('compliance');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
+  const [aiModalOpen, setAiModalOpen] = useState(false);
+  const [aiTargetWorker, setAiTargetWorker] = useState<{ id: number; staff_code?: string; name: string } | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ fileId: string; label: string } | null>(null);
 
@@ -1064,13 +1070,17 @@ export function WorkerDocumentsModule({ user }: { user: AuthUser }) {
   async function loadAll() {
     setLoading(true);
     try {
-      const [dRes, wRes] = await Promise.all([
+      const [dRes, wRes, lRes, cRes] = await Promise.all([
         apiFetch<{ documents: WorkerDocRow[]; compliance: WorkerComplianceRow[] }>('/api/worker-documents'),
         apiFetch<{ workers: WorkerSimple[] }>('/api/workers'),
+        apiFetch<{ locations: LocOpt[] }>('/api/locations').catch(() => ({ locations: [] })),
+        apiFetch<{ contracts: ConOpt[] }>('/api/contracts').catch(() => ({ contracts: [] })),
       ]);
       setDocuments(dRes.documents || []);
       setCompliance(dRes.compliance || []);
       setWorkers(wRes.workers || []);
+      setLocations(lRes.locations || []);
+      setContracts(cRes.contracts || []);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load worker documents');
     } finally {
@@ -1131,25 +1141,38 @@ export function WorkerDocumentsModule({ user }: { user: AuthUser }) {
         title="Worker Documents & KYC Vault"
         subtitle="Store and verify Aadhaar, PAN, Gate Pass, Bank Passbook, Photograph, Police Verification, and Medical Certificates with missing & expiry tracking."
         actions={
-          <button
-            type="button"
-            onClick={() => {
-              setForm({
-                worker_id: workers[0] ? String(workers[0].id) : '',
-                document_type: 'Aadhaar',
-                document_number: '',
-                upload_date: TODAY_ISO(),
-                expiry_date: '',
-                remarks: '',
-              });
-              setFile(null);
-              setModalOpen(true);
-            }}
-            className={primaryBtnCls}
-          >
-            <Upload className="w-4 h-4" />
-            Upload Worker Document
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setAiTargetWorker(null);
+                setAiModalOpen(true);
+              }}
+              className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-sm font-medium text-[#0B4EA2] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors"
+            >
+              <ScanText className="w-4 h-4" />
+              AI Scan &amp; Auto-Fill
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setForm({
+                  worker_id: workers[0] ? String(workers[0].id) : '',
+                  document_type: 'Aadhaar',
+                  document_number: '',
+                  upload_date: TODAY_ISO(),
+                  expiry_date: '',
+                  remarks: '',
+                });
+                setFile(null);
+                setModalOpen(true);
+              }}
+              className={primaryBtnCls}
+            >
+              <Upload className="w-4 h-4" />
+              Upload Worker Document
+            </button>
+          </div>
         }
       />
 
@@ -1226,7 +1249,22 @@ export function WorkerDocumentsModule({ user }: { user: AuthUser }) {
                         <span className="text-slate-400">No expiry alerts</span>
                       )}
                     </td>
-                    <td className="py-3 px-4 text-right">
+                    <td className="py-3 px-4 text-right whitespace-nowrap space-x-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAiTargetWorker({
+                            id: c.worker_id,
+                            staff_code: c.staff_code,
+                            name: c.worker_name,
+                          });
+                          setAiModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-indigo-700 hover:underline"
+                      >
+                        <ScanText className="w-3.5 h-3.5" />
+                        AI Scan
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -1466,6 +1504,27 @@ export function WorkerDocumentsModule({ user }: { user: AuthUser }) {
         target={deleteTarget}
         onClose={() => setDeleteTarget(null)}
         onSuccess={(msg) => {
+          setSuccess(msg);
+          loadAll();
+        }}
+      />
+
+      <WorkerDocumentAiModal
+        open={aiModalOpen}
+        onClose={() => {
+          setAiModalOpen(false);
+          setAiTargetWorker(null);
+        }}
+        user={user}
+        locations={locations}
+        contracts={contracts}
+        existingWorkers={workers.map((w) => ({
+          id: w.id,
+          name: w.name,
+          location_name: w.location_name,
+        }))}
+        preselectedWorker={aiTargetWorker}
+        onSaved={(msg) => {
           setSuccess(msg);
           loadAll();
         }}
