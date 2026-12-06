@@ -3,10 +3,10 @@ import { Router } from 'express';
 import { db } from '../db.ts';
 import {
   buildEnrichedAuthUser,
-  canAccessLocation,
+  buildWorkOrderScopeSql,
+  canAccessContract,
   createSession,
   generateNextStaffCode,
-  getManagerLocationIds,
   hasAnyAdmin,
   hashOtp,
   hashPassword,
@@ -1015,13 +1015,7 @@ authUsersRouter.get('/staff-registrations', requireAuth, requireRole('admin', 'm
   const params: unknown[] = [];
 
   if (user.role === 'manager') {
-    const locIds = getManagerLocationIds(user.id);
-    if (locIds.length === 0) {
-      res.json({ registrations: [] });
-      return;
-    }
-    where = `sr.requested_location_id IN (${locIds.map(() => '?').join(',')})`;
-    params.push(...locIds);
+    where = buildWorkOrderScopeSql(user, 'sr.requested_contract_id', params);
   }
 
   const registrations = db
@@ -1070,15 +1064,15 @@ authUsersRouter.patch(
     }
 
     const reg = db.prepare(`SELECT * FROM staff_registrations WHERE id = ?`).get(id) as
-      | { id: number; full_name: string; requested_location_id: number; status: string }
+      | { id: number; full_name: string; requested_location_id: number; requested_contract_id: number | null; status: string }
       | undefined;
 
     if (!reg) {
       res.status(404).json({ error: 'Registration application not found' });
       return;
     }
-    if (!canAccessLocation(req.user!, reg.requested_location_id)) {
-      res.status(403).json({ error: 'You can only review worker applications for your assigned locations' });
+    if (!canAccessContract(req.user!, reg.requested_contract_id)) {
+      res.status(403).json({ error: 'You can only review worker applications for your assigned work orders' });
       return;
     }
     if (reg.status === 'Approved') {

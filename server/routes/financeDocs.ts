@@ -24,14 +24,16 @@ import {
 } from '../db.ts';
 import {
   buildScopeFilterSql,
+  buildWorkOrderScopeSql,
   canAccessContract,
-  canAccessLocation,
-  getManagerLocationIds,
+  canAccessWorkerRow,
+  getUserWorkOrderIds,
   hasGranularPermission,
   logActivity,
   requireAuth,
   requirePermission,
   requireRole,
+  resolveContractLocationId,
   type AuthedRequest,
 } from '../auth.ts';
 import {
@@ -383,18 +385,10 @@ export function getExpenseMetaPayload() {
 
 const MANDATORY_WORKER_DOCS = ['Aadhaar', 'PAN', 'Bank Passbook', 'Photograph'];
 
-function locationScopeSql(req: AuthedRequest, columnAlias: string): { clause: string; params: unknown[] } {
-  const user = req.user!;
-  if (user.role === 'admin') return { clause: '1=1', params: [] };
-  if (user.role === 'manager') {
-    const ids = getManagerLocationIds(user.id);
-    if (ids.length === 0) return { clause: '1=0', params: [] };
-    return {
-      clause: `${columnAlias} IN (${ids.map(() => '?').join(',')})`,
-      params: ids,
-    };
-  }
-  return { clause: '1=0', params: [] };
+function workOrderScopeSql(req: AuthedRequest, contractCol: string): { clause: string; params: unknown[] } {
+  const params: unknown[] = [];
+  const clause = buildWorkOrderScopeSql(req.user!, contractCol, params);
+  return { clause, params };
 }
 
 // ================= PRIVATE FILE DOWNLOAD / VIEW =================
@@ -425,10 +419,10 @@ financeDocsRouter.get('/pdf-files', requireAuth, (req: AuthedRequest, res) => {
   if (user.role === 'admin') {
     // Full visibility across all active PDF files
   } else if (user.role === 'manager') {
-    const locIds = getManagerLocationIds(user.id);
-    if (locIds.length > 0) {
-      where += ` AND (f.location_id IN (${locIds.map(() => '?').join(',')}) OR f.uploaded_by = ? OR (f.module = 'iocl_template' AND f.location_id IS NULL))`;
-      params.push(...locIds, user.id);
+    const woIds = getUserWorkOrderIds(user.id);
+    if (woIds.length > 0) {
+      where += ` AND (f.contract_id IN (${woIds.map(() => '?').join(',')}) OR f.uploaded_by = ? OR (f.module = 'iocl_template' AND f.location_id IS NULL))`;
+      params.push(...woIds, user.id);
     } else {
       where += ` AND (f.uploaded_by = ? OR (f.module = 'iocl_template' AND f.location_id IS NULL))`;
       params.push(user.id);
@@ -480,10 +474,24 @@ financeDocsRouter.post(
       return;
     }
 
-    const locId = req.body?.location_id ? Number(req.body.location_id) : null;
-    if (req.user!.role === 'manager' && locId && !canAccessLocation(req.user!, locId)) {
-      res.status(403).json({ error: 'You do not have access to save PDFs for this location' });
-      return;
+    const conId = req.body?.contract_id ? Number(req.body.contract_id) : null;
+    let locId = req.body?.location_id ? Number(req.body.location_id) : null;
+    if (req.user!.role === 'manager') {
+      if (conId && !canAccessContract(req.user!, conId)) {
+        res.status(403).json({ error: 'You do not have access to save PDFs for this work order' });
+        return;
+      }
+      if (!conId) {
+        const assignedWos = getUserWorkOrderIds(req.user!.id);
+        if (assignedWos.length === 0) {
+          res.status(403).json({ error: 'No assigned work order found for your account' });
+          return;
+        }
+      }
+    }
+    if (conId) {
+      const derivedLoc = resolveContractLocationId(conId);
+      if (derivedLoc) locId = derivedLoc;
     }
 
     const customName = String(req.body?.filename || req.file.originalname || 'edited-document.pdf').trim();
@@ -497,6 +505,7 @@ financeDocsRouter.post(
         module: 'edited_pdf',
         uploadedBy: req.user!.id,
         locationId: locId,
+        contractId: conId,
       });
 
       const note = String(req.body?.note || '').trim();
@@ -1073,10 +1082,16 @@ financeDocsRouter.post(
       res.status(400).json({ error: 'Please upload a PDF or bill image to extract site expenses' });
       return;
     }
-    const locId = req.body?.location_id ? Number(req.body.location_id) : null;
-    if (req.user!.role === 'manager' && (!locId || !canAccessLocation(req.user!, locId))) {
-      res.status(403).json({ error: 'Staff must select an assigned site when uploading expense PDFs' });
-      return;
+    const conId = req.body?.contract_id ? Number(req.body.contract_id) : null;
+    let locId = req.body?.location_id ? Number(req.body.location_id) : null;
+    if (req.user!.role === 'manager') {
+      if (!conId || !canAccessContract(req.user!, conId)) {
+        res.status(403).json({ error: 'You must select an assigned Work Order when uploading expense PDFs' });
+        return;
+      }
+      locId = resolveContractLocationId(conId) ?? locId;
+    } else if (conId && !locId) {
+      locId = resolveContractLocationId(conId);
     }
 
     try {
@@ -1085,6 +1100,7 @@ financeDocsRouter.post(
         module: 'expense_pdf',
         uploadedBy: req.user!.id,
         locationId: locId,
+        contractId: conId,
       });
 
       const extracted = await extractExpensesFromFile({
@@ -1116,10 +1132,16 @@ financeDocsRouter.post('/expenses/commit-extracted', requireAuth, requireRole('a
     return;
   }
 
-  const defaultLocId = location_id ? Number(location_id) : null;
-  if (req.user!.role === 'manager' && (!defaultLocId || !canAccessLocation(req.user!, defaultLocId))) {
-    res.status(403).json({ error: 'Staff must assign extracted expenses to an assigned site' });
-    return;
+  const defaultConId = contract_id ? Number(contract_id) : null;
+  let defaultLocId = location_id ? Number(location_id) : null;
+  if (req.user!.role === 'manager') {
+    if (!defaultConId || !canAccessContract(req.user!, defaultConId)) {
+      res.status(403).json({ error: 'You must assign extracted expenses to an assigned Work Order' });
+      return;
+    }
+    defaultLocId = resolveContractLocationId(defaultConId) ?? defaultLocId;
+  } else if (defaultConId && !defaultLocId) {
+    defaultLocId = resolveContractLocationId(defaultConId);
   }
 
   const initialStatus = req.user!.role === 'admin' ? 'Approved' : 'Pending';
@@ -1134,8 +1156,9 @@ financeDocsRouter.post('/expenses/commit-extracted', requireAuth, requireRole('a
       const expDate = String(r.expense_date || '').trim();
       if (!expDate || !desc || !Number.isFinite(amount) || amount <= 0) continue;
 
-      const rowLocId = r.location_id ? Number(r.location_id) : defaultLocId;
-      if (req.user!.role === 'manager' && (!rowLocId || !canAccessLocation(req.user!, rowLocId))) continue;
+      const rowConId = r.contract_id ? Number(r.contract_id) : defaultConId;
+      if (req.user!.role === 'manager' && (!rowConId || !canAccessContract(req.user!, rowConId))) continue;
+      const rowLocId = (rowConId ? resolveContractLocationId(rowConId) : null) ?? (r.location_id ? Number(r.location_id) : defaultLocId);
 
       const category = normalizeExpenseCategory(r.category) || 'Other';
       const vendorName = String(r.vendor_name || '').trim();
@@ -1156,7 +1179,6 @@ financeDocsRouter.post('/expenses/commit-extracted', requireAuth, requireRole('a
       }
 
       const voucherNumber = String(r.voucher_number || '').trim() || generateNextVoucherNumber();
-      const rowConId = r.contract_id ? Number(r.contract_id) : contract_id ? Number(contract_id) : null;
       const rowSpentBy = normalizeSpentByName(r.spent_by || req.body?.spent_by || req.user!.full_name || '');
       rememberExpenseOption('spent_by', rowSpentBy, req.user!.id);
       if (vendorName) rememberExpenseOption('vendor_name', vendorName, req.user!.id);
@@ -1285,11 +1307,17 @@ financeDocsRouter.post(
       return;
     }
 
-    const locId = req.body?.location_id ? Number(req.body.location_id) : null;
+    const conId = req.body?.contract_id ? Number(req.body.contract_id) : null;
+    let locId = req.body?.location_id ? Number(req.body.location_id) : null;
     const bankAccount = String(req.body?.bank_account || '').trim();
-    if (req.user!.role === 'manager' && (!locId || !canAccessLocation(req.user!, locId))) {
-      res.status(403).json({ error: 'Managers must select an assigned site when uploading bank statements' });
-      return;
+    if (req.user!.role === 'manager') {
+      if (!conId || !canAccessContract(req.user!, conId)) {
+        res.status(403).json({ error: 'You must select an assigned Work Order when uploading bank statements' });
+        return;
+      }
+      locId = resolveContractLocationId(conId) ?? locId;
+    } else if (conId && !locId) {
+      locId = resolveContractLocationId(conId);
     }
 
     try {
@@ -1299,6 +1327,7 @@ financeDocsRouter.post(
         module: 'bank_statement',
         uploadedBy: req.user!.id,
         locationId: locId,
+        contractId: conId,
       });
 
       const debitTotal = parsed.rows
@@ -1337,16 +1366,22 @@ financeDocsRouter.post(
 
 // Step 2: Save previewed rows into pending Admin approval queue (does NOT create expenses until Boss Admin approves!)
 financeDocsRouter.post('/bank-statements/commit', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const { file_id, original_filename, file_type, bank_account = '', location_id = null, rows } = req.body ?? {};
+  const { file_id, original_filename, file_type, bank_account = '', location_id = null, contract_id = null, rows } = req.body ?? {};
   if (!file_id || !Array.isArray(rows) || rows.length === 0) {
     res.status(400).json({ error: 'Parsed rows and file reference are required' });
     return;
   }
 
-  const uploadLocId = location_id ? Number(location_id) : null;
-  if (req.user!.role === 'manager' && (!uploadLocId || !canAccessLocation(req.user!, uploadLocId))) {
-    res.status(403).json({ error: 'Managers must assign uploaded bank statements to an assigned site' });
-    return;
+  const uploadConId = contract_id ? Number(contract_id) : null;
+  let uploadLocId = location_id ? Number(location_id) : null;
+  if (req.user!.role === 'manager') {
+    if (!uploadConId || !canAccessContract(req.user!, uploadConId)) {
+      res.status(403).json({ error: 'You must assign uploaded bank statements to an assigned Work Order' });
+      return;
+    }
+    uploadLocId = resolveContractLocationId(uploadConId) ?? uploadLocId;
+  } else if (uploadConId && !uploadLocId) {
+    uploadLocId = resolveContractLocationId(uploadConId);
   }
 
   const cleanBankAccount = String(bank_account || '').trim();
@@ -1413,10 +1448,11 @@ financeDocsRouter.post('/bank-statements/commit', requireAuth, requireRole('admi
           ? 'Review Required'
           : 'Pending Approval';
 
-      let rowLocId = r.location_id ? Number(r.location_id) : uploadLocId;
-      if (req.user!.role === 'manager' && (!rowLocId || !canAccessLocation(req.user!, rowLocId))) {
-        rowLocId = uploadLocId;
+      let rowConId = r.contract_id ? Number(r.contract_id) : uploadConId;
+      if (req.user!.role === 'manager' && (!rowConId || !canAccessContract(req.user!, rowConId))) {
+        rowConId = uploadConId;
       }
+      const rowLocId = (rowConId ? resolveContractLocationId(rowConId) : null) ?? (r.location_id ? Number(r.location_id) : uploadLocId);
 
       insertTx.run(
         id,
@@ -1437,7 +1473,7 @@ financeDocsRouter.post('/bank-statements/commit', requireAuth, requireRole('admi
         status,
         String(r.fingerprint),
         rowLocId,
-        r.contract_id ? Number(r.contract_id) : null
+        rowConId
       );
     }
 
@@ -1460,7 +1496,7 @@ financeDocsRouter.post('/bank-statements/commit', requireAuth, requireRole('admi
 
 financeDocsRouter.get('/bank-statements', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
   const isAdmin = req.user!.role === 'admin';
-  const locIds = isAdmin ? [] : getManagerLocationIds(req.user!.id);
+  const woIds = isAdmin ? [] : getUserWorkOrderIds(req.user!.id);
 
   let uploadWhere = 'bu.is_deleted = 0';
   const uploadParams: unknown[] = [];
@@ -1468,15 +1504,15 @@ financeDocsRouter.get('/bank-statements', requireAuth, requireRole('admin', 'man
   const txParams: unknown[] = [];
 
   if (!isAdmin) {
-    if (locIds.length === 0) {
+    if (woIds.length === 0) {
       res.json({ uploads: [], transactions: [] });
       return;
     }
-    const ph = locIds.map(() => '?').join(',');
-    uploadWhere += ` AND (bu.location_id IN (${ph}) OR bu.uploaded_by = ?)`;
-    uploadParams.push(...locIds, req.user!.id);
-    txWhere += ` AND bt.location_id IN (${ph})`;
-    txParams.push(...locIds);
+    const ph = woIds.map(() => '?').join(',');
+    uploadWhere += ` AND (bu.uploaded_by = ? OR EXISTS (SELECT 1 FROM bank_transactions bt2 WHERE bt2.upload_id = bu.id AND bt2.contract_id IN (${ph})))`;
+    uploadParams.push(req.user!.id, ...woIds);
+    txWhere += ` AND bt.contract_id IN (${ph})`;
+    txParams.push(...woIds);
   }
 
   const uploads = db
@@ -1509,8 +1545,10 @@ financeDocsRouter.get('/bank-statements', requireAuth, requireRole('admin', 'man
 financeDocsRouter.patch('/bank-statements/transactions/:id/allocate', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
   const { location_id = null, contract_id = null, suggested_category } = req.body ?? {};
-  const tx = db.prepare(`SELECT id, status, location_id, suggested_category FROM bank_transactions WHERE id = ?`).get(id) as
-    | { id: number; status: string; location_id: number | null; suggested_category: string }
+  const tx = db
+    .prepare(`SELECT bt.id, bt.status, bt.location_id, bt.contract_id, bt.suggested_category, bu.uploaded_by FROM bank_transactions bt JOIN bank_uploads bu ON bu.id = bt.upload_id WHERE bt.id = ?`)
+    .get(id) as
+    | { id: number; status: string; location_id: number | null; contract_id: number | null; suggested_category: string; uploaded_by: number }
     | undefined;
   if (!tx) {
     res.status(404).json({ error: 'Bank transaction not found' });
@@ -1520,20 +1558,25 @@ financeDocsRouter.patch('/bank-statements/transactions/:id/allocate', requireAut
     res.status(409).json({ error: 'Approved or linked transactions cannot be reallocated here' });
     return;
   }
-  const targetLocId = location_id ? Number(location_id) : null;
+  const targetConId = contract_id ? Number(contract_id) : null;
+  let targetLocId = location_id ? Number(location_id) : null;
   if (req.user!.role === 'manager') {
-    if ((tx.location_id && !canAccessLocation(req.user!, tx.location_id)) || (targetLocId && !canAccessLocation(req.user!, targetLocId))) {
-      res.status(403).json({ error: 'Managers can only allocate transactions to assigned sites' });
+    const canSeeExisting = tx.contract_id ? canAccessContract(req.user!, tx.contract_id) : tx.uploaded_by === req.user!.id;
+    if (!canSeeExisting || !targetConId || !canAccessContract(req.user!, targetConId)) {
+      res.status(403).json({ error: 'You can only allocate transactions to your assigned work orders' });
       return;
     }
+    targetLocId = resolveContractLocationId(targetConId) ?? targetLocId;
+  } else if (targetConId && !targetLocId) {
+    targetLocId = resolveContractLocationId(targetConId);
   }
   const finalCategory = normalizeExpenseCategory(suggested_category) || tx.suggested_category;
 
   db.prepare(
     `UPDATE bank_transactions SET location_id = ?, contract_id = ?, suggested_category = ? WHERE id = ?`
-  ).run(targetLocId, contract_id ? Number(contract_id) : null, finalCategory, id);
+  ).run(targetLocId, targetConId, finalCategory, id);
 
-  logActivity(req.user, 'BANK_TX_ALLOCATED', 'Bank Statements', id, `Allocated bank tx #${id} to site #${targetLocId || 'unallocated'} (${finalCategory})`);
+  logActivity(req.user, 'BANK_TX_ALLOCATED', 'Bank Statements', id, `Allocated bank tx #${id} to WO #${targetConId || 'unallocated'} (${finalCategory})`);
   res.json({ ok: true });
 });
 
@@ -1817,7 +1860,7 @@ const VALID_RA_STATUSES = [
 ];
 
 financeDocsRouter.get('/ra-bills', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 'rb.location_id');
+  const scope = workOrderScopeSql(req, 'rb.contract_id');
   const bills = db
     .prepare(
       `SELECT rb.*, c.work_order_number, c.client_name, l.name as location_name,
@@ -1903,8 +1946,8 @@ financeDocsRouter.post(
       res.status(404).json({ error: 'Contract not found' });
       return;
     }
-    if (!canAccessLocation(req.user!, contract.location_id)) {
-      res.status(403).json({ error: 'Not authorized to create RA Bills for this site' });
+    if (!canAccessContract(req.user!, contract.id)) {
+      res.status(403).json({ error: 'Not authorized to create RA Bills for this work order' });
       return;
     }
 
@@ -1926,6 +1969,7 @@ financeDocsRouter.post(
           module: 'ra_bill',
           uploadedBy: req.user!.id,
           locationId: contract.location_id,
+          contractId: contract.id,
         });
         fileId = saved.id;
       }
@@ -1983,6 +2027,7 @@ financeDocsRouter.put('/ra-bills/:id', requireAuth, requireRole('admin', 'manage
   const existing = db.prepare(`SELECT * FROM ra_bills WHERE id = ? AND is_deleted = 0`).get(id) as
     | {
         id: number;
+        contract_id: number;
         location_id: number;
         bill_number: string;
         bill_period: string;
@@ -2005,8 +2050,8 @@ financeDocsRouter.put('/ra-bills/:id', requireAuth, requireRole('admin', 'manage
     res.status(404).json({ error: 'RA Bill not found' });
     return;
   }
-  if (!canAccessLocation(req.user!, existing.location_id)) {
-    res.status(403).json({ error: 'Not authorized for this RA Bill site' });
+  if (!canAccessContract(req.user!, existing.contract_id)) {
+    res.status(403).json({ error: 'Not authorized for this RA Bill work order' });
     return;
   }
   if (existing.status === 'Reversed') {
@@ -2193,54 +2238,10 @@ function resolveHrLocationAndWorkOrder(
   const rawContractId = input.contract_id ? Number(input.contract_id) : 0;
   const manualWo = String(input.manual_work_order ?? '').trim().slice(0, 160);
 
-  let locationId = 0;
-  let manualLocationToSave = manualLoc;
-  let resolvedLocationName = manualLoc;
-
-  if (Number.isInteger(rawLocId) && rawLocId > 0) {
-    const locRow = db.prepare(`SELECT id, name FROM locations WHERE id = ?`).get(rawLocId) as
-      | { id: number; name: string }
-      | undefined;
-    if (!locRow) {
-      return { error: 'Selected location was not found', status: 400 };
-    }
-    if (!canAccessLocation(user, locRow.id)) {
-      return { error: 'Not authorized for this location', status: 403 };
-    }
-    locationId = locRow.id;
-    resolvedLocationName = manualLoc || locRow.name;
-  } else if (manualLoc) {
-    const existingLoc = db
-      .prepare(`SELECT id, name FROM locations WHERE LOWER(TRIM(name)) = LOWER(?) LIMIT 1`)
-      .get(manualLoc) as { id: number; name: string } | undefined;
-
-    if (existingLoc && canAccessLocation(user, existingLoc.id)) {
-      locationId = existingLoc.id;
-      resolvedLocationName = manualLoc;
-    } else if (user.role === 'admin') {
-      const createdLoc = db
-        .prepare(
-          `INSERT INTO locations (name, address, work_type, is_active, created_by)
-           VALUES (?, 'Entered via HR Documents', 'Multiple', 1, ?)`
-        )
-        .run(manualLoc, user.id);
-      locationId = Number(createdLoc.lastInsertRowid);
-      resolvedLocationName = manualLoc;
-    } else {
-      const assignedIds = getManagerLocationIds(user.id);
-      if (assignedIds.length === 0) {
-        return { error: 'No assigned site found for your manager account. Ask Admin to assign a site first.', status: 403 };
-      }
-      locationId = assignedIds[0];
-      resolvedLocationName = manualLoc;
-    }
-  } else {
-    return { error: 'Location is required (select an existing site or enter Location manually)', status: 400 };
-  }
-
   let contractId: number | null = null;
   let manualWorkOrderToSave = manualWo;
   let resolvedWorkOrderNumber = manualWo;
+  let contractLocationId = 0;
 
   if (Number.isInteger(rawContractId) && rawContractId > 0) {
     const contractRow = db
@@ -2249,22 +2250,66 @@ function resolveHrLocationAndWorkOrder(
     if (!contractRow) {
       return { error: 'Selected contract / work order was not found', status: 400 };
     }
-    if (!canAccessLocation(user, contractRow.location_id)) {
-      return { error: 'Not authorized for this contract', status: 403 };
+    if (!canAccessContract(user, contractRow.id)) {
+      return { error: 'Not authorized for this work order', status: 403 };
     }
     contractId = contractRow.id;
+    contractLocationId = contractRow.location_id;
     resolvedWorkOrderNumber = manualWo || contractRow.work_order_number;
   } else if (manualWo) {
     const existingContract = db
       .prepare(`SELECT id, location_id, work_order_number FROM contracts WHERE LOWER(TRIM(work_order_number)) = LOWER(?) LIMIT 1`)
       .get(manualWo) as { id: number; location_id: number; work_order_number: string } | undefined;
-    if (existingContract && canAccessLocation(user, existingContract.location_id)) {
+    if (existingContract && canAccessContract(user, existingContract.id)) {
       contractId = existingContract.id;
+      contractLocationId = existingContract.location_id;
+    } else if (user.role !== 'admin') {
+      return { error: 'You must select one of your assigned Work Orders for HR documents', status: 403 };
     }
     manualWorkOrderToSave = manualWo;
     resolvedWorkOrderNumber = manualWo;
   } else {
-    return { error: 'Work Order is required (select an existing Work Order or enter it manually)', status: 400 };
+    return { error: 'Work Order is required (select an assigned Work Order)', status: 400 };
+  }
+
+  let locationId = 0;
+  let manualLocationToSave = manualLoc;
+  let resolvedLocationName = manualLoc;
+
+  if (contractLocationId > 0) {
+    const locRow = db.prepare(`SELECT id, name FROM locations WHERE id = ?`).get(contractLocationId) as
+      | { id: number; name: string }
+      | undefined;
+    locationId = contractLocationId;
+    resolvedLocationName = manualLoc || locRow?.name || '';
+  } else if (Number.isInteger(rawLocId) && rawLocId > 0) {
+    const locRow = db.prepare(`SELECT id, name FROM locations WHERE id = ?`).get(rawLocId) as
+      | { id: number; name: string }
+      | undefined;
+    if (!locRow) {
+      return { error: 'Selected location was not found', status: 400 };
+    }
+    locationId = locRow.id;
+    resolvedLocationName = manualLoc || locRow.name;
+  } else if (manualLoc && user.role === 'admin') {
+    const existingLoc = db
+      .prepare(`SELECT id, name FROM locations WHERE LOWER(TRIM(name)) = LOWER(?) LIMIT 1`)
+      .get(manualLoc) as { id: number; name: string } | undefined;
+    if (existingLoc) {
+      locationId = existingLoc.id;
+      resolvedLocationName = manualLoc;
+    } else {
+      const createdLoc = db
+        .prepare(
+          `INSERT INTO locations (name, address, work_type, is_active, created_by)
+           VALUES (?, 'Entered via HR Documents', 'Multiple', 1, ?)`
+        )
+        .run(manualLoc, user.id);
+      locationId = Number(createdLoc.lastInsertRowid);
+      resolvedLocationName = manualLoc;
+    }
+  } else {
+    return { error: 'Location is required (select an existing site or Work Order)', status: 400 };
   }
 
   return {
@@ -2278,13 +2323,17 @@ function resolveHrLocationAndWorkOrder(
 }
 
 financeDocsRouter.get('/hr-documents', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 'h.location_id');
+  const scope = workOrderScopeSql(req, 'h.contract_id');
   const params: unknown[] = [...scope.params];
   let where = `${scope.clause} AND h.is_deleted = 0`;
 
   if (req.query.location_id) {
     where += ' AND h.location_id = ?';
     params.push(Number(req.query.location_id));
+  }
+  if (req.query.contract_id) {
+    where += ' AND h.contract_id = ?';
+    params.push(Number(req.query.contract_id));
   }
   if (req.query.doc_year) {
     where += ' AND h.doc_year = ?';
@@ -2314,7 +2363,7 @@ financeDocsRouter.get('/hr-documents', requireAuth, requireRole('admin', 'manage
     )
     .all(...params);
 
-  const batchScope = locationScopeSql(req, 'b.location_id');
+  const batchScope = workOrderScopeSql(req, 'b.contract_id');
   const bulkBatches = db
     .prepare(
       `SELECT b.*,
@@ -2620,7 +2669,7 @@ financeDocsRouter.get('/worker-documents', requireAuth, (req: AuthedRequest, res
     return;
   }
 
-  const scope = locationScopeSql(req, 'w.location_id');
+  const scope = workOrderScopeSql(req, 'w.contract_id');
   const params: unknown[] = [...scope.params];
   let extra = '';
   if (req.query.worker_id) {
@@ -2720,15 +2769,15 @@ financeDocsRouter.post(
     }
 
     const worker = db
-      .prepare(`SELECT id, name, location_id FROM workers WHERE id = ?`)
-      .get(targetWorkerId) as { id: number; name: string; location_id: number } | undefined;
+      .prepare(`SELECT id, name, location_id, contract_id FROM workers WHERE id = ?`)
+      .get(targetWorkerId) as { id: number; name: string; location_id: number; contract_id: number | null } | undefined;
 
     if (!worker) {
       res.status(404).json({ error: 'Worker not found' });
       return;
     }
-    if (user.role === 'manager' && !canAccessLocation(user, worker.location_id)) {
-      res.status(403).json({ error: 'Access denied for this worker location' });
+    if (user.role === 'manager' && !canAccessWorkerRow(user, worker)) {
+      res.status(403).json({ error: 'Access denied: worker is outside your assigned work orders' });
       return;
     }
 
@@ -2738,6 +2787,7 @@ financeDocsRouter.post(
         module: 'worker_document',
         uploadedBy: user.id,
         locationId: worker.location_id,
+        contractId: worker.contract_id,
         workerId: worker.id,
       });
 
@@ -2780,14 +2830,14 @@ financeDocsRouter.patch('/worker-documents/:id/verify', requireAuth, requireRole
     return;
   }
   const doc = db
-    .prepare(`SELECT wd.id, w.location_id, w.name as worker_name, wd.document_type FROM worker_documents wd JOIN workers w ON w.id = wd.worker_id WHERE wd.id = ?`)
-    .get(id) as { id: number; location_id: number; worker_name: string; document_type: string } | undefined;
+    .prepare(`SELECT wd.id, w.location_id, w.contract_id, w.name as worker_name, wd.document_type FROM worker_documents wd JOIN workers w ON w.id = wd.worker_id WHERE wd.id = ?`)
+    .get(id) as { id: number; location_id: number; contract_id: number | null; worker_name: string; document_type: string } | undefined;
   if (!doc) {
     res.status(404).json({ error: 'Worker document not found' });
     return;
   }
-  if (!canAccessLocation(req.user!, doc.location_id)) {
-    res.status(403).json({ error: 'Access denied' });
+  if (!canAccessContract(req.user!, doc.contract_id)) {
+    res.status(403).json({ error: 'Access denied: worker is outside your assigned work orders' });
     return;
   }
 
@@ -2799,7 +2849,7 @@ financeDocsRouter.patch('/worker-documents/:id/verify', requireAuth, requireRole
 // ================= MEASUREMENT EXCEL UPLOAD (WITH VERSIONING) =================
 
 financeDocsRouter.get('/measurements', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 'mf.location_id');
+  const scope = workOrderScopeSql(req, 'mf.contract_id');
   const params: unknown[] = [...scope.params];
   let extra = '';
   if (req.query.location_id) {
@@ -2851,29 +2901,32 @@ financeDocsRouter.post(
       res.status(400).json({ error: 'Please select an Excel (.xls or .xlsx) measurement file' });
       return;
     }
-    if (!location_id || !contract_id || !measurement_date || !work_type || !sheet_title) {
-      res.status(400).json({ error: 'Location, contract, measurement date, work type, and sheet title are required' });
+    if (!contract_id || !measurement_date || !work_type || !sheet_title) {
+      res.status(400).json({ error: 'Work Order, measurement date, work type, and sheet title are required' });
       return;
     }
-    if (!canAccessLocation(req.user!, Number(location_id))) {
-      res.status(403).json({ error: 'Access denied for this location' });
+    const targetContractId = Number(contract_id);
+    if (!canAccessContract(req.user!, targetContractId)) {
+      res.status(403).json({ error: 'Access denied for this work order' });
       return;
     }
 
     const contract = db
-      .prepare(`SELECT work_order_number FROM contracts WHERE id = ?`)
-      .get(Number(contract_id)) as { work_order_number: string } | undefined;
+      .prepare(`SELECT id, location_id, work_order_number FROM contracts WHERE id = ?`)
+      .get(targetContractId) as { id: number; location_id: number; work_order_number: string } | undefined;
     if (!contract) {
       res.status(404).json({ error: 'Contract not found' });
       return;
     }
+    const resolvedLocId = contract.location_id || Number(location_id);
 
     try {
       const saved = savePrivateFile({
         file: req.file,
         module: 'measurement',
         uploadedBy: req.user!.id,
-        locationId: Number(location_id),
+        locationId: resolvedLocId,
+        contractId: contract.id,
       });
 
       const prev = db
@@ -2882,7 +2935,7 @@ financeDocsRouter.post(
            FROM measurement_files
            WHERE location_id = ? AND contract_id = ? AND work_type = ? AND lower(sheet_title) = lower(?)`
         )
-        .get(Number(location_id), Number(contract_id), String(work_type), String(sheet_title).trim()) as {
+        .get(resolvedLocId, contract.id, String(work_type), String(sheet_title).trim()) as {
         max_v: number;
       };
 
@@ -2894,8 +2947,8 @@ financeDocsRouter.post(
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
-          Number(location_id),
-          Number(contract_id),
+          resolvedLocId,
+          contract.id,
           contract.work_order_number,
           String(measurement_date),
           String(work_type).trim(),
@@ -2933,21 +2986,32 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
   }
 
   const isAdmin = user.role === 'admin';
-  const locIds = isAdmin ? null : getManagerLocationIds(user.id);
-  const inClause = (col: string) => {
+  const woIds = isAdmin ? null : getUserWorkOrderIds(user.id);
+  const woIn = (col: string) => {
     if (isAdmin) return { clause: '1=1', params: [] as unknown[] };
-    if (!locIds || locIds.length === 0) return { clause: '1=0', params: [] as unknown[] };
-    return { clause: `${col} IN (${locIds.map(() => '?').join(',')})`, params: [...locIds] };
+    if (!woIds || woIds.length === 0) return { clause: '1=0', params: [] as unknown[] };
+    return { clause: `${col} IN (${woIds.map(() => '?').join(',')})`, params: [...woIds] };
   };
 
-  const locS = inClause('id');
-  const totalLocations = (db.prepare(`SELECT COUNT(*) as c FROM locations WHERE is_deleted = 0 AND ${locS.clause}`).get(...locS.params) as { c: number }).c;
+  const conS = woIn('id');
+  const conJoinS = woIn('c.id');
+  const totalLocations = isAdmin
+    ? (db.prepare(`SELECT COUNT(*) as c FROM locations WHERE is_deleted = 0`).get() as { c: number }).c
+    : (
+        db
+          .prepare(
+            `SELECT COUNT(DISTINCT c.location_id) as c
+             FROM contracts c
+             JOIN locations l ON l.id = c.location_id
+             WHERE c.is_deleted = 0 AND l.is_deleted = 0 AND ${conJoinS.clause}`
+          )
+          .get(...conJoinS.params) as { c: number }
+      ).c;
 
-  const conS = inClause('location_id');
   const totalContracts = (db.prepare(`SELECT COUNT(*) as c FROM contracts WHERE is_deleted = 0 AND ${conS.clause}`).get(...conS.params) as { c: number }).c;
   const activeContracts = (db.prepare(`SELECT COUNT(*) as c FROM contracts WHERE is_deleted = 0 AND ${conS.clause} AND status = 'Active'`).get(...conS.params) as { c: number }).c;
 
-  const wS = inClause('location_id');
+  const wS = woIn('contract_id');
   const totalWorkers = (db.prepare(`SELECT COUNT(*) as c FROM workers WHERE is_deleted = 0 AND ${wS.clause} AND is_active = 1`).get(...wS.params) as { c: number }).c;
 
   const totalManagers = isAdmin
@@ -2957,26 +3021,32 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
     ? (db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'staff' AND is_active = 1`).get() as { c: number }).c
     : 0;
 
-  const attS = inClause('location_id');
+  const attS = woIn('COALESCE(a.contract_id, w.contract_id)');
   const todayAttendance = db
     .prepare(
       `SELECT
-        SUM(CASE WHEN status = 'Present' THEN 1 ELSE 0 END) as present,
-        SUM(CASE WHEN status = 'Half-Day' THEN 1 ELSE 0 END) as half_day,
-        SUM(CASE WHEN status = 'Absent' THEN 1 ELSE 0 END) as absent
-       FROM attendance
-       WHERE ${attS.clause} AND attendance_date = ?`
+        SUM(CASE WHEN a.status = 'Present' THEN 1 ELSE 0 END) as present,
+        SUM(CASE WHEN a.status = 'Half-Day' THEN 1 ELSE 0 END) as half_day,
+        SUM(CASE WHEN a.status = 'Absent' THEN 1 ELSE 0 END) as absent
+       FROM attendance a
+       JOIN workers w ON w.id = a.worker_id
+       WHERE ${attS.clause} AND a.attendance_date = ?`
     )
     .get(...attS.params, today) as { present: number | null; half_day: number | null; absent: number | null };
 
-  const lpS = inClause('location_id');
+  const lpS = woIn('COALESCE(lp.contract_id, w.contract_id)');
   const totalLabourPaid = (
     db
-      .prepare(`SELECT COALESCE(SUM(amount), 0) as s FROM labour_payments WHERE ${lpS.clause} AND payment_type IN ('Wage', 'Advance')`)
+      .prepare(
+        `SELECT COALESCE(SUM(lp.amount), 0) as s
+         FROM labour_payments lp
+         JOIN workers w ON w.id = lp.worker_id
+         WHERE ${lpS.clause} AND lp.payment_type IN ('Wage', 'Advance')`
+      )
       .get(...lpS.params) as { s: number }
   ).s;
 
-  const expS = inClause('location_id');
+  const expS = woIn('contract_id');
   const totalApprovedExpenses = (
     db
       .prepare(`SELECT COALESCE(SUM(amount), 0) as s FROM expenses WHERE is_deleted = 0 AND ${expS.clause} AND status = 'Approved'`)
@@ -3059,25 +3129,35 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
   }
   const monthlySeries = Array.from(monthMap.values()).sort((a, b) => a.month.localeCompare(b.month)).slice(-6);
 
-  // Location-wise breakdown
+  // Location-wise breakdown (strictly limited to assigned Work Orders for non-admins!)
+  const locConS = woIn('c.id');
+  const locWS = woIn('w.contract_id');
+  const locExpS = woIn('e.contract_id');
+  const locLpS = woIn('COALESCE(lp.contract_id, w2.contract_id)');
+  const locPrS = woIn('pr.contract_id');
+  const locWhereClause = isAdmin
+    ? '1=1'
+    : `EXISTS (SELECT 1 FROM contracts c0 WHERE c0.location_id = l.id AND c0.is_deleted = 0 AND ${woIn('c0.id').clause})`;
+  const locWhereParams = isAdmin ? [] : woIn('c0.id').params;
+
   const locationReport = db
     .prepare(
       `SELECT l.id, l.name, l.work_type,
-              (SELECT COUNT(*) FROM contracts c WHERE c.location_id = l.id AND c.is_deleted = 0) as contracts,
-              (SELECT COUNT(*) FROM workers w WHERE w.location_id = l.id AND w.is_active = 1 AND w.is_deleted = 0) as workers,
-              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.status = 'Approved') as approved_expenses,
-              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.category IN ('Ration', 'Room Rent') AND e.status != 'Rejected') as ration_rent,
-              (SELECT COALESCE(SUM(lp.amount), 0) FROM labour_payments lp WHERE lp.location_id = l.id AND lp.payment_type IN ('Wage', 'Advance')) as labour_paid,
+              (SELECT COUNT(*) FROM contracts c WHERE c.location_id = l.id AND c.is_deleted = 0 AND ${locConS.clause}) as contracts,
+              (SELECT COUNT(*) FROM workers w WHERE w.location_id = l.id AND w.is_active = 1 AND w.is_deleted = 0 AND ${locWS.clause}) as workers,
+              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.status = 'Approved' AND ${locExpS.clause}) as approved_expenses,
+              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.category IN ('Ration', 'Room Rent') AND e.status != 'Rejected' AND ${locExpS.clause}) as ration_rent,
+              (SELECT COALESCE(SUM(lp.amount), 0) FROM labour_payments lp JOIN workers w2 ON w2.id = lp.worker_id WHERE lp.location_id = l.id AND lp.payment_type IN ('Wage', 'Advance') AND ${locLpS.clause}) as labour_paid,
               ${
                 isAdmin
                   ? `(SELECT COALESCE(SUM(rb.received_amount), 0) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed') as ra_received`
                   : `0 as ra_received`
               }
        FROM locations l
-       WHERE l.is_deleted = 0 AND ${locS.clause}
+       WHERE l.is_deleted = 0 AND ${locWhereClause}
        ORDER BY l.name ASC`
     )
-    .all(...locS.params);
+    .all(...locConS.params, ...locWS.params, ...locExpS.params, ...locExpS.params, ...locLpS.params, ...locWhereParams);
 
   // Expense breakdown by category
   const categoryBreakdown = db
@@ -3101,7 +3181,7 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
   const fyStartMonth = `${fyStartYear}-04`;
   const fyEndMonth = `${fyStartYear + 1}-03`;
 
-  const prS = inClause('location_id');
+  const prS = woIn('contract_id');
   const ytdPayroll = db
     .prepare(
       `SELECT COALESCE(SUM(total_gross), 0) as gross,
@@ -3158,11 +3238,11 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
   const siteMonthlyYtdReport = db
     .prepare(
       `SELECT l.id, l.name, l.work_type,
-              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.status = 'Approved' AND substr(e.expense_date, 1, 7) = ?) as month_expenses,
-              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.status = 'Approved' AND e.expense_date >= ? AND e.expense_date <= ?) as ytd_expenses,
-              (SELECT COALESCE(SUM(pr.total_net_payable), 0) FROM payroll_runs pr WHERE pr.location_id = l.id AND pr.status IN ('Approved', 'Paid') AND pr.payroll_month = ?) as month_payroll,
-              (SELECT COALESCE(SUM(pr.total_net_payable), 0) FROM payroll_runs pr WHERE pr.location_id = l.id AND pr.status IN ('Approved', 'Paid') AND pr.payroll_month >= ? AND pr.payroll_month <= ?) as ytd_payroll,
-              (SELECT COALESCE(SUM(pr.total_pf_employee + pr.total_pf_employer + pr.total_esi_employee + pr.total_esi_employer), 0) FROM payroll_runs pr WHERE pr.location_id = l.id AND pr.status IN ('Approved', 'Paid') AND pr.payroll_month >= ? AND pr.payroll_month <= ?) as ytd_statutory,
+              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.status = 'Approved' AND substr(e.expense_date, 1, 7) = ? AND ${locExpS.clause}) as month_expenses,
+              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.status = 'Approved' AND e.expense_date >= ? AND e.expense_date <= ? AND ${locExpS.clause}) as ytd_expenses,
+              (SELECT COALESCE(SUM(pr.total_net_payable), 0) FROM payroll_runs pr WHERE pr.location_id = l.id AND pr.status IN ('Approved', 'Paid') AND pr.payroll_month = ? AND ${locPrS.clause}) as month_payroll,
+              (SELECT COALESCE(SUM(pr.total_net_payable), 0) FROM payroll_runs pr WHERE pr.location_id = l.id AND pr.status IN ('Approved', 'Paid') AND pr.payroll_month >= ? AND pr.payroll_month <= ? AND ${locPrS.clause}) as ytd_payroll,
+              (SELECT COALESCE(SUM(pr.total_pf_employee + pr.total_pf_employer + pr.total_esi_employee + pr.total_esi_employer), 0) FROM payroll_runs pr WHERE pr.location_id = l.id AND pr.status IN ('Approved', 'Paid') AND pr.payroll_month >= ? AND pr.payroll_month <= ? AND ${locPrS.clause}) as ytd_statutory,
               ${
                 isAdmin
                   ? `(SELECT COALESCE(SUM(rb.bill_amount), 0) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed' AND rb.submission_date >= ? AND rb.submission_date <= ?) as ytd_ra_billed,
@@ -3170,31 +3250,37 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
                   : `0 as ytd_ra_billed, 0 as ytd_ra_received`
               }
        FROM locations l
-       WHERE l.is_deleted = 0 AND ${locS.clause}
+       WHERE l.is_deleted = 0 AND ${locWhereClause}
        ORDER BY l.name ASC`
     )
     .all(
       selectedMonth,
+      ...locExpS.params,
       fyStartDate,
       fyEndDate,
+      ...locExpS.params,
       selectedMonth,
+      ...locPrS.params,
       fyStartMonth,
       fyEndMonth,
+      ...locPrS.params,
       fyStartMonth,
       fyEndMonth,
+      ...locPrS.params,
       ...(isAdmin ? [fyStartDate, fyEndDate, fyStartDate, fyEndDate] : []),
-      ...locS.params
+      ...locWhereParams
     );
 
-  const attScopeS = inClause('location_id');
+  const attScopeS = woIn('COALESCE(a.contract_id, w.contract_id)');
   const pendingAttendanceApprovalBatches = (
     db
       .prepare(
         `SELECT COUNT(*) as c FROM (
-           SELECT location_id, COALESCE(contract_id, 0) as cid, substr(attendance_date, 1, 7) as m
-           FROM attendance
-           WHERE ${attScopeS.clause} AND approval_status = 'Submitted'
-           GROUP BY location_id, COALESCE(contract_id, 0), substr(attendance_date, 1, 7)
+           SELECT a.location_id, COALESCE(a.contract_id, w.contract_id, 0) as cid, substr(a.attendance_date, 1, 7) as m
+           FROM attendance a
+           JOIN workers w ON w.id = a.worker_id
+           WHERE ${attScopeS.clause} AND a.approval_status = 'Submitted'
+           GROUP BY a.location_id, COALESCE(a.contract_id, w.contract_id, 0), substr(a.attendance_date, 1, 7)
          )`
       )
       .get(...attScopeS.params) as { c: number }
@@ -3204,10 +3290,11 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
     db
       .prepare(
         `SELECT COUNT(*) as c FROM (
-           SELECT location_id, COALESCE(contract_id, 0) as cid, substr(attendance_date, 1, 7) as m
-           FROM attendance
-           WHERE ${attScopeS.clause} AND approval_status = 'Rejected'
-           GROUP BY location_id, COALESCE(contract_id, 0), substr(attendance_date, 1, 7)
+           SELECT a.location_id, COALESCE(a.contract_id, w.contract_id, 0) as cid, substr(a.attendance_date, 1, 7) as m
+           FROM attendance a
+           JOIN workers w ON w.id = a.worker_id
+           WHERE ${attScopeS.clause} AND a.approval_status = 'Rejected'
+           GROUP BY a.location_id, COALESCE(a.contract_id, w.contract_id, 0), substr(a.attendance_date, 1, 7)
          )`
       )
       .get(...attScopeS.params) as { c: number }
@@ -3340,55 +3427,109 @@ financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) =
   }
 
   const isAdmin = user.role === 'admin';
-  const scopeLoc = locationScopeSql(req, 'id');
+  const cNotifScope = workOrderScopeSql(req, 'c.id');
 
-  // 1. Missing HR documents for active locations in current month
-  const activeLocs = db
-    .prepare(`SELECT id, name FROM locations WHERE ${scopeLoc.clause} AND is_active = 1`)
-    .all(...scopeLoc.params) as Array<{ id: number; name: string }>;
+  // 1. Missing HR documents & 2. Pending today's attendance (Admin: per active location; Non-admin: strictly per assigned Work Order!)
+  if (isAdmin) {
+    const activeLocs = db
+      .prepare(`SELECT id, name FROM locations WHERE is_deleted = 0 AND is_active = 1`)
+      .all() as Array<{ id: number; name: string }>;
 
-  for (const loc of activeLocs) {
-    const hrCount = (
-      db
-        .prepare(`SELECT COUNT(*) as c FROM hr_documents WHERE location_id = ? AND doc_month = ? AND doc_year = ? AND status != 'Pending' AND is_deleted = 0`)
-        .get(loc.id, curMonth, curYear) as { c: number }
-    ).c;
-    if (hrCount === 0) {
-      alerts.push({
-        id: `hr-missing-${loc.id}`,
-        category: 'Missing HR Documents',
-        severity: 'warning',
-        title: `HR Docs Missing — ${loc.name}`,
-        detail: `No monthly HR compliance documents uploaded for ${curMonth}/${curYear}.`,
-        module: 'hr-documents',
-      });
-    }
-
-    // 2. Pending today's attendance
-    const workerCnt = (
-      db.prepare(`SELECT COUNT(*) as c FROM workers WHERE location_id = ? AND is_active = 1`).get(loc.id) as { c: number }
-    ).c;
-    if (workerCnt > 0) {
-      const markedCnt = (
+    for (const loc of activeLocs) {
+      const hrCount = (
         db
-          .prepare(`SELECT COUNT(*) as c FROM attendance WHERE location_id = ? AND attendance_date = ?`)
-          .get(loc.id, today) as { c: number }
+          .prepare(`SELECT COUNT(*) as c FROM hr_documents WHERE location_id = ? AND doc_month = ? AND doc_year = ? AND status != 'Pending' AND is_deleted = 0`)
+          .get(loc.id, curMonth, curYear) as { c: number }
       ).c;
-      if (markedCnt < workerCnt) {
+      if (hrCount === 0) {
         alerts.push({
-          id: `att-pending-${loc.id}`,
-          category: 'Pending Attendance',
-          severity: 'info',
-          title: `Attendance Incomplete — ${loc.name}`,
-          detail: `${markedCnt} of ${workerCnt} active workers marked for ${today}.`,
-          module: 'attendance',
+          id: `hr-missing-${loc.id}`,
+          category: 'Missing HR Documents',
+          severity: 'warning',
+          title: `HR Docs Missing — ${loc.name}`,
+          detail: `No monthly HR compliance documents uploaded for ${curMonth}/${curYear}.`,
+          module: 'hr-documents',
         });
+      }
+
+      const workerCnt = (
+        db.prepare(`SELECT COUNT(*) as c FROM workers WHERE location_id = ? AND is_active = 1 AND is_deleted = 0`).get(loc.id) as { c: number }
+      ).c;
+      if (workerCnt > 0) {
+        const markedCnt = (
+          db
+            .prepare(`SELECT COUNT(*) as c FROM attendance WHERE location_id = ? AND attendance_date = ?`)
+            .get(loc.id, today) as { c: number }
+        ).c;
+        if (markedCnt < workerCnt) {
+          alerts.push({
+            id: `att-pending-${loc.id}`,
+            category: 'Pending Attendance',
+            severity: 'info',
+            title: `Attendance Incomplete — ${loc.name}`,
+            detail: `${markedCnt} of ${workerCnt} active workers marked for ${today}.`,
+            module: 'attendance',
+          });
+        }
+      }
+    }
+  } else {
+    const assignedWos = db
+      .prepare(
+        `SELECT c.id, c.work_order_number, l.name as location_name
+         FROM contracts c
+         JOIN locations l ON l.id = c.location_id
+         WHERE c.is_deleted = 0 AND ${cNotifScope.clause}`
+      )
+      .all(...cNotifScope.params) as Array<{ id: number; work_order_number: string; location_name: string }>;
+
+    for (const wo of assignedWos) {
+      const hrCount = (
+        db
+          .prepare(`SELECT COUNT(*) as c FROM hr_documents WHERE contract_id = ? AND doc_month = ? AND doc_year = ? AND status != 'Pending' AND is_deleted = 0`)
+          .get(wo.id, curMonth, curYear) as { c: number }
+      ).c;
+      if (hrCount === 0) {
+        alerts.push({
+          id: `hr-missing-wo-${wo.id}`,
+          category: 'Missing HR Documents',
+          severity: 'warning',
+          title: `HR Docs Missing — WO ${wo.work_order_number}`,
+          detail: `No monthly HR compliance documents uploaded for ${curMonth}/${curYear} (${wo.location_name}).`,
+          module: 'hr-documents',
+        });
+      }
+
+      const workerCnt = (
+        db.prepare(`SELECT COUNT(*) as c FROM workers WHERE contract_id = ? AND is_active = 1 AND is_deleted = 0`).get(wo.id) as { c: number }
+      ).c;
+      if (workerCnt > 0) {
+        const markedCnt = (
+          db
+            .prepare(
+              `SELECT COUNT(*) as c
+               FROM attendance a
+               JOIN workers w ON w.id = a.worker_id
+               WHERE COALESCE(a.contract_id, w.contract_id) = ? AND a.attendance_date = ?`
+            )
+            .get(wo.id, today) as { c: number }
+        ).c;
+        if (markedCnt < workerCnt) {
+          alerts.push({
+            id: `att-pending-wo-${wo.id}`,
+            category: 'Pending Attendance',
+            severity: 'info',
+            title: `Attendance Incomplete — WO ${wo.work_order_number}`,
+            detail: `${markedCnt} of ${workerCnt} active workers marked for ${today}.`,
+            module: 'attendance',
+          });
+        }
       }
     }
   }
 
   // 3. Expiring / expired worker documents & Gate Passes
-  const wScope = locationScopeSql(req, 'w.location_id');
+  const wScope = workOrderScopeSql(req, 'w.contract_id');
   const expiringDocs = db
     .prepare(
       `SELECT wd.id, wd.document_type, wd.expiry_date, w.name as worker_name, l.name as location_name
@@ -3447,7 +3588,7 @@ financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) =
   }
 
   // 3b. Pending Staff Self-Registrations
-  const regScope = locationScopeSql(req, 'sr.requested_location_id');
+  const regScope = workOrderScopeSql(req, 'sr.requested_contract_id');
   const pendingRegs = (
     db
       .prepare(
@@ -3464,13 +3605,13 @@ financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) =
       title: `${pendingRegs} Staff Self-Registration${pendingRegs > 1 ? 's' : ''} Pending Verification`,
       detail: isAdmin
         ? 'Review Aadhaar, Gate Pass, and Manager recommendations to issue Staff IDs.'
-        : 'Review applicant Gate Pass & Aadhaar details for your assigned sites.',
+        : 'Review applicant Gate Pass & Aadhaar details for your assigned work orders.',
       module: 'staff-approvals',
     });
   }
 
   // 3c. Pending Attendance Approvals (Admin) & Rejected Attendance (Manager)
-  const attNotifScope = locationScopeSql(req, 'a.location_id');
+  const attNotifScope = workOrderScopeSql(req, 'COALESCE(a.contract_id, w.contract_id)');
   if (isAdmin) {
     const pendingAttBatches = db
       .prepare(
@@ -3502,9 +3643,10 @@ financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) =
         `SELECT a.location_id, l.name as location_name, substr(a.attendance_date, 1, 7) as month,
                 MAX(a.rejection_reason) as rejection_reason, COUNT(a.id) as entry_count
          FROM attendance a
+         JOIN workers w ON w.id = a.worker_id
          JOIN locations l ON l.id = a.location_id
          WHERE ${attNotifScope.clause} AND a.approval_status = 'Rejected'
-         GROUP BY a.location_id, COALESCE(a.contract_id, 0), substr(a.attendance_date, 1, 7)
+         GROUP BY a.location_id, COALESCE(a.contract_id, w.contract_id, 0), substr(a.attendance_date, 1, 7)
          ORDER BY month DESC LIMIT 10`
       )
       .all(...attNotifScope.params) as Array<{ location_id: number; location_name: string; month: string; rejection_reason: string; entry_count: number }>;
@@ -3602,8 +3744,8 @@ financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) =
     }
   }
 
-  // 6. Pending RA Bills (Admin all sites, Manager assigned sites)
-  const raScope = locationScopeSql(req, 'rb.location_id');
+  // 6. Pending RA Bills (Admin all sites, Manager assigned work orders)
+  const raScope = workOrderScopeSql(req, 'rb.contract_id');
   const pendingBills = db
     .prepare(
       `SELECT rb.id, rb.bill_number, rb.bill_amount, rb.received_amount
@@ -3627,7 +3769,7 @@ financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) =
   }
 
   // 7. Contract expiry alerts (expiring in 30 days or past end_date while Active)
-  const cScope = locationScopeSql(req, 'c.location_id');
+  const cScope = workOrderScopeSql(req, 'c.id');
   const expiringContracts = db
     .prepare(
       `SELECT c.id, c.work_order_number, c.client_name, c.end_date, l.name as location_name

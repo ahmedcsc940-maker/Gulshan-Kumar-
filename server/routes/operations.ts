@@ -3,16 +3,20 @@ import { Router } from 'express';
 import { checkpointDatabase, db } from '../db.ts';
 import {
   buildScopeFilterSql,
+  buildWorkOrderScopeSql,
   canAccessContract,
   canAccessLocation,
+  canAccessWorkerRow,
   canViewFullBankDetails,
   generateNextStaffCode,
   getManagerLocationIds,
+  getUserWorkOrderIds,
   logActivity,
   maskAadhaarNumber,
   requireAuth,
   requirePermission,
   requireRole,
+  resolveContractLocationId,
   type AuthedRequest,
 } from '../auth.ts';
 import { decryptBankSecret, maskAccountNumber } from '../bankCrypto.ts';
@@ -64,18 +68,36 @@ operationsRouter.get('/locations', requireAuth, (req: AuthedRequest, res) => {
   }
 
   const scope = locationScopeSql(req, 'l.id');
+  const assignedWoIds = user.role === 'admin' ? null : getUserWorkOrderIds(user.id);
+  const woCountClause =
+    assignedWoIds === null
+      ? '1=1'
+      : assignedWoIds.length > 0
+      ? `c.id IN (${assignedWoIds.map(() => '?').join(',')})`
+      : '1=0';
+  const workerWoCountClause =
+    assignedWoIds === null
+      ? '1=1'
+      : assignedWoIds.length > 0
+      ? `w.contract_id IN (${assignedWoIds.map(() => '?').join(',')})`
+      : '1=0';
+  const locQueryParams: unknown[] = [
+    ...(assignedWoIds || []),
+    ...(assignedWoIds || []),
+    ...scope.params,
+  ];
   const rawLocations = db
     .prepare(
       `SELECT l.*,
               u.full_name as manager_name,
-              (SELECT COUNT(*) FROM contracts c WHERE c.location_id = l.id AND c.is_deleted = 0) as contract_count,
-              (SELECT COUNT(*) FROM workers w WHERE w.location_id = l.id AND w.is_active = 1 AND w.is_deleted = 0) as worker_count
+              (SELECT COUNT(*) FROM contracts c WHERE c.location_id = l.id AND c.is_deleted = 0 AND ${woCountClause}) as contract_count,
+              (SELECT COUNT(*) FROM workers w WHERE w.location_id = l.id AND w.is_active = 1 AND w.is_deleted = 0 AND ${workerWoCountClause}) as worker_count
        FROM locations l
        LEFT JOIN users u ON u.id = l.manager_id
        WHERE l.is_deleted = 0 AND ${scope.clause}
        ORDER BY l.created_at DESC`
     )
-    .all(...scope.params) as Array<Record<string, unknown> & { id: number; manager_id: number | null; manager_name: string | null }>;
+    .all(...locQueryParams) as Array<Record<string, unknown> & { id: number; manager_id: number | null; manager_name: string | null }>;
 
   const assignedLinks = db
     .prepare(
@@ -83,10 +105,10 @@ operationsRouter.get('/locations', requireAuth, (req: AuthedRequest, res) => {
        FROM work_order_assignments wa
        JOIN contracts c ON c.id = wa.contract_id
        JOIN users u ON u.id = wa.user_id
-       WHERE wa.is_active = 1 AND c.is_deleted = 0 AND u.is_active = 1
+       WHERE wa.is_active = 1 AND c.is_deleted = 0 AND u.is_active = 1 AND ${woCountClause}
        ORDER BY u.full_name ASC`
     )
-    .all() as Array<{ location_id: number; id: number; full_name: string; email: string; sub_role: string }>;
+    .all(...(assignedWoIds || [])) as Array<{ location_id: number; id: number; full_name: string; email: string; sub_role: string }>;
 
   const staffByLoc = new Map<number, Array<{ id: number; full_name: string; email: string; sub_role: string }>>();
   for (const row of assignedLinks) {
@@ -407,16 +429,12 @@ operationsRouter.put('/contracts/:id', requireAuth, requireRole('admin', 'manage
     res.status(404).json({ error: 'Contract not found' });
     return;
   }
-  if (!canAccessLocation(req.user!, existing.location_id)) {
-    res.status(403).json({ error: 'Not authorized to edit this contract' });
-    return;
-  }
 
   const body = (req.body ?? {}) as Record<string, unknown>;
   const clearFields = parseClearFields(body);
   const targetLocationId = mergeNullableId(body.location_id, existing.location_id, 'location_id', new Set()) ?? existing.location_id;
-  if (!canAccessLocation(req.user!, targetLocationId)) {
-    res.status(403).json({ error: 'Not authorized to move contract to this location' });
+  if (req.user!.role !== 'admin' && targetLocationId !== existing.location_id) {
+    res.status(403).json({ error: 'Only Admin can move a Work Order to a different location' });
     return;
   }
 
@@ -502,8 +520,8 @@ operationsRouter.delete('/contracts/:id', requireAuth, requireRole('admin'), (re
 // ================= PAINTING WORK MANAGEMENT =================
 
 operationsRouter.get('/painting', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 'p.location_id');
-  const params: unknown[] = [...scope.params];
+  const params: unknown[] = [];
+  const scopeClause = buildWorkOrderScopeSql(req.user!, 'p.contract_id', params);
   let extra = '';
   if (req.query.location_id) {
     extra += ' AND p.location_id = ?';
@@ -520,7 +538,7 @@ operationsRouter.get('/painting', requireAuth, requireRole('admin', 'manager'), 
        FROM painting_works p
        JOIN locations l ON l.id = p.location_id
        JOIN contracts c ON c.id = p.contract_id
-       WHERE p.is_deleted = 0 AND ${scope.clause}${extra}
+       WHERE p.is_deleted = 0 AND ${scopeClause}${extra}
        ORDER BY p.work_date DESC, p.id DESC`
     )
     .all(...params);
@@ -542,12 +560,14 @@ operationsRouter.post('/painting', requireAuth, requireRole('admin', 'manager'),
     daily_progress_notes = '',
   } = req.body ?? {};
 
-  if (!location_id || !contract_id || !work_date || !work_description) {
-    res.status(400).json({ error: 'Location, contract, work date, and work description are required' });
+  const conId = Number(contract_id);
+  const resolvedLocId = resolveContractLocationId(conId) || Number(location_id);
+  if (!resolvedLocId || !conId || !work_date || !work_description) {
+    res.status(400).json({ error: 'Work order, work date, and work description are required' });
     return;
   }
-  if (!canAccessLocation(req.user!, Number(location_id))) {
-    res.status(403).json({ error: 'Access denied for this location' });
+  if (!canAccessContract(req.user!, conId)) {
+    res.status(403).json({ error: 'Access denied: you are not assigned to this Work Order' });
     return;
   }
 
@@ -563,8 +583,8 @@ operationsRouter.post('/painting', requireAuth, requireRole('admin', 'manager'),
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
-      Number(location_id),
-      Number(contract_id),
+      resolvedLocId,
+      conId,
       String(work_date),
       String(work_description).trim(),
       String(measurement_details).trim(),
@@ -605,18 +625,21 @@ operationsRouter.put('/painting/:id', requireAuth, requireRole('admin', 'manager
     res.status(404).json({ error: 'Painting work record not found' });
     return;
   }
-  if (!canAccessLocation(req.user!, existing.location_id)) {
-    res.status(403).json({ error: 'Access denied' });
+  if (!canAccessContract(req.user!, existing.contract_id)) {
+    res.status(403).json({ error: 'Access denied: you are not assigned to this Work Order' });
     return;
   }
   const body = (req.body ?? {}) as Record<string, unknown>;
   const clearFields = parseClearFields(body);
-  const nextLoc = mergeNullableId(body.location_id, existing.location_id, 'location_id', new Set()) ?? existing.location_id;
-  if (!canAccessLocation(req.user!, nextLoc)) {
-    res.status(403).json({ error: 'Access denied for target location' });
+  const nextContract = mergeNullableId(body.contract_id, existing.contract_id, 'contract_id', new Set()) ?? existing.contract_id;
+  if (!canAccessContract(req.user!, nextContract)) {
+    res.status(403).json({ error: 'Access denied for target Work Order' });
     return;
   }
-  const nextContract = mergeNullableId(body.contract_id, existing.contract_id, 'contract_id', new Set()) ?? existing.contract_id;
+  const nextLoc =
+    resolveContractLocationId(nextContract) ??
+    mergeNullableId(body.location_id, existing.location_id, 'location_id', new Set()) ??
+    existing.location_id;
   const nextDate = mergeText(body.work_date, existing.work_date, 'work_date', clearFields, { required: true });
   const nextDesc = mergeText(body.work_description, existing.work_description, 'work_description', clearFields, { required: true });
   const nextMeas = mergeText(body.measurement_details, existing.measurement_details, 'measurement_details', clearFields);
@@ -666,10 +689,6 @@ operationsRouter.delete('/painting/:id', requireAuth, requireRole('admin'), (req
     res.status(404).json({ error: 'Record not found' });
     return;
   }
-  if (!canAccessLocation(req.user!, row.location_id)) {
-    res.status(403).json({ error: 'Access denied' });
-    return;
-  }
   const reason = String(req.body?.reason || req.query.reason || 'Archived by user').trim().slice(0, 300);
   db.transaction(() => {
     db.prepare(
@@ -686,12 +705,16 @@ operationsRouter.delete('/painting/:id', requireAuth, requireRole('admin'), (req
 // ================= SCAFFOLDING WORK MANAGEMENT =================
 
 operationsRouter.get('/scaffolding', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 's.location_id');
-  const params: unknown[] = [...scope.params];
+  const params: unknown[] = [];
+  const scopeClause = buildWorkOrderScopeSql(req.user!, 's.contract_id', params);
   let extra = '';
   if (req.query.location_id) {
     extra += ' AND s.location_id = ?';
     params.push(Number(req.query.location_id));
+  }
+  if (req.query.contract_id) {
+    extra += ' AND s.contract_id = ?';
+    params.push(Number(req.query.contract_id));
   }
 
   const records = db
@@ -700,7 +723,7 @@ operationsRouter.get('/scaffolding', requireAuth, requireRole('admin', 'manager'
        FROM scaffolding_records s
        JOIN locations l ON l.id = s.location_id
        JOIN contracts c ON c.id = s.contract_id
-       WHERE s.is_deleted = 0 AND ${scope.clause}${extra}
+       WHERE s.is_deleted = 0 AND ${scopeClause}${extra}
        ORDER BY s.record_date DESC, s.id DESC`
     )
     .all(...params);
@@ -714,7 +737,7 @@ operationsRouter.get('/scaffolding', requireAuth, requireRole('admin', 'manager'
               SUM(s.expense_amount) as total_expense
        FROM scaffolding_records s
        JOIN locations l ON l.id = s.location_id
-       WHERE s.is_deleted = 0 AND ${scope.clause}${extra}
+       WHERE s.is_deleted = 0 AND ${scopeClause}${extra}
        GROUP BY s.location_id, s.material_name, s.unit
        ORDER BY l.name, s.material_name`
     )
@@ -738,12 +761,14 @@ operationsRouter.post('/scaffolding', requireAuth, requireRole('admin', 'manager
     progress_notes = '',
   } = req.body ?? {};
 
-  if (!location_id || !contract_id || !record_date || !['Issue', 'Return', 'Progress'].includes(record_type) || !material_name) {
-    res.status(400).json({ error: 'Location, contract, date, record type, and material/item name are required' });
+  const conId = Number(contract_id);
+  const resolvedLocId = resolveContractLocationId(conId) || Number(location_id);
+  if (!resolvedLocId || !conId || !record_date || !['Issue', 'Return', 'Progress'].includes(record_type) || !material_name) {
+    res.status(400).json({ error: 'Work order, date, record type, and material/item name are required' });
     return;
   }
-  if (!canAccessLocation(req.user!, Number(location_id))) {
-    res.status(403).json({ error: 'Access denied for this location' });
+  if (!canAccessContract(req.user!, conId)) {
+    res.status(403).json({ error: 'Access denied: you are not assigned to this Work Order' });
     return;
   }
 
@@ -754,8 +779,8 @@ operationsRouter.post('/scaffolding', requireAuth, requireRole('admin', 'manager
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
-      Number(location_id),
-      Number(contract_id),
+      resolvedLocId,
+      conId,
       String(record_date),
       record_type,
       String(material_name).trim(),
@@ -794,18 +819,21 @@ operationsRouter.put('/scaffolding/:id', requireAuth, requireRole('admin', 'mana
     res.status(404).json({ error: 'Scaffolding record not found' });
     return;
   }
-  if (!canAccessLocation(req.user!, existing.location_id)) {
-    res.status(403).json({ error: 'Access denied' });
+  if (!canAccessContract(req.user!, existing.contract_id)) {
+    res.status(403).json({ error: 'Access denied: you are not assigned to this Work Order' });
     return;
   }
   const body = (req.body ?? {}) as Record<string, unknown>;
   const clearFields = parseClearFields(body);
-  const nextLoc = mergeNullableId(body.location_id, existing.location_id, 'location_id', new Set()) ?? existing.location_id;
-  if (!canAccessLocation(req.user!, nextLoc)) {
-    res.status(403).json({ error: 'Access denied for target location' });
+  const nextContract = mergeNullableId(body.contract_id, existing.contract_id, 'contract_id', new Set()) ?? existing.contract_id;
+  if (!canAccessContract(req.user!, nextContract)) {
+    res.status(403).json({ error: 'Access denied for target Work Order' });
     return;
   }
-  const nextContract = mergeNullableId(body.contract_id, existing.contract_id, 'contract_id', new Set()) ?? existing.contract_id;
+  const nextLoc =
+    resolveContractLocationId(nextContract) ??
+    mergeNullableId(body.location_id, existing.location_id, 'location_id', new Set()) ??
+    existing.location_id;
   const nextDate = mergeText(body.record_date, existing.record_date, 'record_date', clearFields, { required: true });
   const nextType = mergeEnum(body.record_type, existing.record_type, ['Issue', 'Return', 'Progress'], existing.record_type);
   const nextMat = mergeText(body.material_name, existing.material_name, 'material_name', clearFields, { required: true });
@@ -853,10 +881,6 @@ operationsRouter.delete('/scaffolding/:id', requireAuth, requireRole('admin'), (
     res.status(404).json({ error: 'Record not found' });
     return;
   }
-  if (!canAccessLocation(req.user!, row.location_id)) {
-    res.status(403).json({ error: 'Access denied' });
-    return;
-  }
   const reason = String(req.body?.reason || req.query.reason || 'Archived by user').trim().slice(0, 300);
   db.transaction(() => {
     db.prepare(
@@ -884,6 +908,10 @@ operationsRouter.get(
     if (req.query.location_id) {
       extra += ' AND w.location_id = ?';
       params.push(Number(req.query.location_id));
+    }
+    if (req.query.contract_id) {
+      extra += ' AND w.contract_id = ?';
+      params.push(Number(req.query.contract_id));
     }
 
     const allowFullBank = canViewFullBankDetails(req.user!);
@@ -951,13 +979,17 @@ operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), 
     gate_pass_status = 'Pending',
   } = req.body ?? {};
 
-  if (!name || !mobile || !location_id) {
-    res.status(400).json({ error: 'Worker name, mobile, and location are required' });
+  const conId = contract_id ? Number(contract_id) : null;
+  const resolvedLocId = (conId ? resolveContractLocationId(conId) : null) || Number(location_id);
+  if (!name || !mobile || !resolvedLocId) {
+    res.status(400).json({ error: 'Worker name, mobile, and work order/location are required' });
     return;
   }
-  if (!canAccessLocation(req.user!, Number(location_id))) {
-    res.status(403).json({ error: 'Not authorized to register workers at this location' });
-    return;
+  if (req.user!.role !== 'admin') {
+    if (!conId || !canAccessContract(req.user!, conId)) {
+      res.status(403).json({ error: 'Not authorized: please select an assigned Work Order to register workers' });
+      return;
+    }
   }
 
   const cleanMobile = String(mobile).replace(/\s+/g, '').trim();
@@ -1014,8 +1046,8 @@ operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), 
       String(date_of_birth).trim(),
       String(address).trim(),
       Number(daily_wage) || 0,
-      Number(location_id),
-      contract_id ? Number(contract_id) : null,
+      resolvedLocId,
+      conId,
       String(work_type).trim() || 'Manpower',
       String(joining_date || new Date().toISOString().slice(0, 10)),
       aadhaarMasked,
@@ -1080,19 +1112,22 @@ operationsRouter.put('/workers/:id', requireAuth, requireRole('admin', 'manager'
     res.status(404).json({ error: 'Worker not found' });
     return;
   }
-  if (!canAccessLocation(req.user!, existing.location_id)) {
-    res.status(403).json({ error: 'Access denied' });
+  if (!canAccessWorkerRow(req.user!, existing)) {
+    res.status(403).json({ error: 'Access denied: worker does not belong to your assigned Work Order' });
     return;
   }
 
   const body = (req.body ?? {}) as Record<string, unknown>;
   const clearFields = parseClearFields(body);
-  const targetLocation =
-    mergeNullableId(body.location_id, existing.location_id, 'location_id', new Set()) ?? existing.location_id;
-  if (!canAccessLocation(req.user!, targetLocation)) {
-    res.status(403).json({ error: 'Access denied for destination location' });
+  const requestedContractId = mergeNullableId(body.contract_id, existing.contract_id, 'contract_id', clearFields);
+  if (req.user!.role !== 'admin' && !canAccessContract(req.user!, requestedContractId)) {
+    res.status(403).json({ error: 'Access denied: you cannot move a worker outside your assigned Work Orders' });
     return;
   }
+  const targetLocation =
+    (requestedContractId ? resolveContractLocationId(requestedContractId) : null) ??
+    mergeNullableId(body.location_id, existing.location_id, 'location_id', new Set()) ??
+    existing.location_id;
 
   const nextUan = mergeText(body.uan_number, existing.uan_number, 'uan_number', clearFields);
   if (nextUan && nextUan !== existing.uan_number) {
@@ -1130,7 +1165,7 @@ operationsRouter.put('/workers/:id', requireAuth, requireRole('admin', 'manager'
   const nextDob = mergeText(body.date_of_birth, existing.date_of_birth, 'date_of_birth', clearFields);
   const nextAddress = mergeText(body.address, existing.address, 'address', clearFields);
   const nextDailyWage = mergeNumber(body.daily_wage, existing.daily_wage, 'daily_wage', clearFields, { min: 0, round2: true });
-  const nextContractId = mergeNullableId(body.contract_id, existing.contract_id, 'contract_id', clearFields);
+  const nextContractId = requestedContractId;
   const nextWorkType = mergeText(body.work_type, existing.work_type, 'work_type', clearFields, { required: true }) || 'Manpower';
   const requestedIsActive = mergeBoolInt(body.is_active, existing.is_active);
   if (req.user!.role !== 'admin' && requestedIsActive !== existing.is_active) {
@@ -1263,14 +1298,19 @@ operationsRouter.post(
   requireRole('admin', 'manager'),
   memoryUpload.single('file'),
   async (req: AuthedRequest, res) => {
-    const locationId = Number(req.body?.location_id);
     const contractId = req.body?.contract_id ? Number(req.body.contract_id) : null;
+    const locationId = (contractId ? resolveContractLocationId(contractId) : null) || Number(req.body?.location_id);
     if (!req.file) {
       res.status(400).json({ error: 'Please select an Excel (.xlsx) or CSV (.csv) worker master sheet' });
       return;
     }
-    if (!locationId || !canAccessLocation(req.user!, locationId)) {
-      res.status(403).json({ error: 'Please select an authorized site/location for bulk worker import' });
+    if (req.user!.role !== 'admin') {
+      if (!contractId || !canAccessContract(req.user!, contractId)) {
+        res.status(403).json({ error: 'Please select an assigned Work Order for bulk worker import' });
+        return;
+      }
+    } else if (!locationId) {
+      res.status(400).json({ error: 'Please select a site/location for bulk worker import' });
       return;
     }
 
@@ -1430,9 +1470,14 @@ operationsRouter.post(
 
 operationsRouter.post('/workers/bulk-commit', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
   const { location_id, contract_id = null, rows, allow_update_existing = false } = req.body ?? {};
-  const locId = Number(location_id);
-  if (!locId || !canAccessLocation(req.user!, locId) || !Array.isArray(rows) || rows.length === 0) {
-    res.status(400).json({ error: 'Authorized location and validated worker rows are required' });
+  const conId = contract_id ? Number(contract_id) : null;
+  const locId = (conId ? resolveContractLocationId(conId) : null) || Number(location_id);
+  if (!locId || !Array.isArray(rows) || rows.length === 0) {
+    res.status(400).json({ error: 'Valid work order/location and validated worker rows are required' });
+    return;
+  }
+  if (req.user!.role !== 'admin' && (!conId || !canAccessContract(req.user!, conId))) {
+    res.status(403).json({ error: 'Access denied: you are not assigned to this Work Order' });
     return;
   }
 
@@ -1451,20 +1496,20 @@ operationsRouter.post('/workers/bulk-commit', requireAuth, requireRole('admin', 
 
       const existing = db
         .prepare(
-          `SELECT id FROM workers
+          `SELECT id, contract_id FROM workers
            WHERE (staff_code != '' AND UPPER(staff_code) = ?)
               OR REPLACE(mobile, ' ', '') = ?
               OR (uan_number != '' AND uan_number = ?)
            LIMIT 1`
         )
-        .get(code || '__NONE__', mobile, uan || '__NONE__') as { id: number } | undefined;
+        .get(code || '__NONE__', mobile, uan || '__NONE__') as { id: number; contract_id: number | null } | undefined;
 
       const skill = ['Unskilled', 'Semi-Skilled', 'Skilled', 'Highly Skilled'].includes(String(r.skill_category))
         ? String(r.skill_category)
         : 'Unskilled';
 
       if (existing) {
-        if (allow_update_existing === true) {
+        if (allow_update_existing === true && canAccessWorkerRow(req.user!, existing)) {
           db.prepare(
             `UPDATE workers
              SET name = ?, father_name = COALESCE(NULLIF(?, ''), father_name),
@@ -1563,7 +1608,6 @@ function deriveBatchApprovalStatus(counts: {
 }
 
 operationsRouter.get('/attendance', requireAuth, requireRole('admin', 'manager'), requirePermission('attendance_view', 'attendance_manage', 'attendance_approve', 'payroll_view'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 'a.location_id');
   const date = typeof req.query.date === 'string' ? req.query.date : '';
   const weekStart = typeof req.query.week_start === 'string' ? req.query.week_start : '';
   const month = typeof req.query.month === 'string' ? req.query.month : ''; // YYYY-MM
@@ -1571,8 +1615,8 @@ operationsRouter.get('/attendance', requireAuth, requireRole('admin', 'manager')
   const contractId = req.query.contract_id ? Number(req.query.contract_id) : null;
   const approvalFilter = typeof req.query.approval_status === 'string' ? req.query.approval_status.trim() : '';
 
-  const params: unknown[] = [...scope.params];
-  let where = scope.clause;
+  const params: unknown[] = [];
+  let where = buildWorkOrderScopeSql(req.user!, 'COALESCE(a.contract_id, w.contract_id)', params);
 
   if (date) {
     where += ' AND a.attendance_date = ?';
@@ -1622,9 +1666,8 @@ operationsRouter.get('/attendance', requireAuth, requireRole('admin', 'manager')
 
   // Period summary (Month or Week)
   const summaryMonth = month || (weekStart ? weekStart.slice(0, 7) : date ? date.slice(0, 7) : new Date().toISOString().slice(0, 7));
-  const summaryScope = locationScopeSql(req, 'a.location_id');
-  const summaryParams: unknown[] = [...summaryScope.params];
-  let summaryWhere = summaryScope.clause;
+  const summaryParams: unknown[] = [];
+  let summaryWhere = buildWorkOrderScopeSql(req.user!, 'COALESCE(a.contract_id, w.contract_id)', summaryParams);
   if (weekStart) {
     const startDt = new Date(`${weekStart}T00:00:00Z`);
     const endDt = new Date(startDt.getTime() + 6 * 86400 * 1000);
@@ -1705,6 +1748,7 @@ operationsRouter.get('/attendance', requireAuth, requireRole('admin', 'manager')
               SUM(CASE WHEN a.approval_status = 'Rejected' THEN 1 ELSE 0 END) as rejected_count,
               MAX(CASE WHEN a.rejection_reason != '' THEN a.rejection_reason ELSE '' END) as rejection_reason
        FROM attendance a
+       JOIN workers w ON w.id = a.worker_id
        JOIN locations l ON l.id = a.location_id
        LEFT JOIN contracts c ON c.id = a.contract_id
        WHERE ${summaryWhere}
@@ -1725,9 +1769,10 @@ operationsRouter.get('/attendance', requireAuth, requireRole('admin', 'manager')
   }));
 
   // Period-level Approval Status Summary for the selected month + site + optional work order
-  const monthScope = locationScopeSql(req, 'a.location_id');
-  const monthParams: unknown[] = [...monthScope.params, summaryMonth];
-  let monthWhere = `${monthScope.clause} AND substr(a.attendance_date, 1, 7) = ?`;
+  const monthParams: unknown[] = [];
+  const monthScopeClause = buildWorkOrderScopeSql(req.user!, 'COALESCE(a.contract_id, w.contract_id)', monthParams);
+  monthParams.push(summaryMonth);
+  let monthWhere = `${monthScopeClause} AND substr(a.attendance_date, 1, 7) = ?`;
   if (locationId) {
     monthWhere += ' AND a.location_id = ?';
     monthParams.push(locationId);
@@ -1755,6 +1800,7 @@ operationsRouter.get('/attendance', requireAuth, requireRole('admin', 'manager')
               MAX(ua.full_name) as approved_by_name,
               MAX(ur.full_name) as rejected_by_name
        FROM attendance a
+       JOIN workers w ON w.id = a.worker_id
        LEFT JOIN users us ON us.id = a.submitted_by
        LEFT JOIN users ua ON ua.id = a.approved_by
        LEFT JOIN users ur ON ur.id = a.rejected_by
@@ -1807,7 +1853,8 @@ operationsRouter.get('/attendance', requireAuth, requireRole('admin', 'manager')
   };
 
   // Attendance correction & approval audit history
-  const auditScope = locationScopeSql(req, 'a.location_id');
+  const auditParams: unknown[] = [];
+  const auditScopeClause = buildWorkOrderScopeSql(req.user!, 'COALESCE(a.contract_id, w.contract_id)', auditParams);
   const auditHistory = db
     .prepare(
       `SELECT aa.*, w.name as worker_name, w.staff_code, a.attendance_date, l.name as location_name,
@@ -1817,10 +1864,10 @@ operationsRouter.get('/attendance', requireAuth, requireRole('admin', 'manager')
        JOIN workers w ON w.id = aa.worker_id
        JOIN locations l ON l.id = a.location_id
        LEFT JOIN contracts c ON c.id = a.contract_id
-       WHERE ${auditScope.clause}
+       WHERE ${auditScopeClause}
        ORDER BY aa.id DESC LIMIT 100`
     )
-    .all(...auditScope.params);
+    .all(...auditParams);
 
   res.json({ records, monthlySummary, workOrderSummary, auditHistory, summaryMonth, periodApprovalSummary });
 });
@@ -1829,25 +1876,29 @@ const VALID_ATTENDANCE_STATUSES = ['Present', 'Absent', 'Half-Day', 'Leave', 'We
 
 operationsRouter.post('/attendance/bulk', requireAuth, requireRole('admin', 'manager'), requirePermission('attendance_manage'), (req: AuthedRequest, res) => {
   const { attendance_date, location_id, contract_id = null, entries, submit_for_approval = false } = req.body ?? {};
-  if (!attendance_date || !location_id || !Array.isArray(entries) || entries.length === 0) {
-    res.status(400).json({ error: 'Date, location, and at least one attendance entry are required' });
+  const conId = contract_id ? Number(contract_id) : null;
+  const resolvedLocId = (conId ? resolveContractLocationId(conId) : null) || Number(location_id);
+  if (!attendance_date || !resolvedLocId || !Array.isArray(entries) || entries.length === 0) {
+    res.status(400).json({ error: 'Date, work order/location, and at least one attendance entry are required' });
     return;
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(attendance_date))) {
     res.status(400).json({ error: 'Valid attendance date (YYYY-MM-DD) is required' });
     return;
   }
-  if (!canAccessLocation(req.user!, Number(location_id))) {
-    res.status(403).json({ error: 'Not authorized to mark attendance for this location' });
-    return;
+  if (req.user!.role !== 'admin') {
+    if (conId && !canAccessContract(req.user!, conId)) {
+      res.status(403).json({ error: 'Not authorized to mark attendance for this Work Order' });
+      return;
+    }
   }
 
   let woNumber = '';
-  if (contract_id) {
+  if (conId) {
     const con = db
       .prepare(`SELECT work_order_number, location_id FROM contracts WHERE id = ?`)
-      .get(Number(contract_id)) as { work_order_number: string; location_id: number } | undefined;
-    if (!con || con.location_id !== Number(location_id)) {
+      .get(conId) as { work_order_number: string; location_id: number } | undefined;
+    if (!con || (location_id && con.location_id !== Number(location_id))) {
       res.status(400).json({ error: 'Selected Work Order does not belong to the chosen site' });
       return;
     }
@@ -1882,11 +1933,27 @@ operationsRouter.post('/attendance/bulk', requireAuth, requireRole('admin', 'man
     `INSERT INTO attendance_audit (attendance_id, worker_id, attendance_date, old_status, new_status, reason, changed_by, changed_by_name)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   );
-  const workerStmt = db.prepare(`SELECT id, daily_wage, location_id FROM workers WHERE id = ?`);
+  const workerStmt = db.prepare(`SELECT id, daily_wage, location_id, contract_id FROM workers WHERE id = ?`);
 
-  // Check if a Manager is trying to edit already-Approved rows for this date
+  // Check if a Manager is trying to edit already-Approved rows or workers outside their assigned Work Order
   if (!isAdmin) {
     for (const item of entries) {
+      const worker = workerStmt.get(Number(item.worker_id)) as
+        | { id: number; daily_wage: number; location_id: number; contract_id: number | null }
+        | undefined;
+      if (!worker || !canAccessWorkerRow(req.user!, worker)) {
+        res.status(403).json({
+          error: 'Access denied: one or more workers do not belong to your assigned Work Order.',
+        });
+        return;
+      }
+      const effConId = conId ?? worker.contract_id;
+      if (!effConId || !canAccessContract(req.user!, effConId)) {
+        res.status(403).json({
+          error: 'Access denied: attendance can only be marked for your assigned Work Order.',
+        });
+        return;
+      }
       const prev = existingStmt.get(Number(item.worker_id), String(attendance_date)) as
         | { id: number; status: string; approval_status: string }
         | undefined;
@@ -1907,9 +1974,16 @@ operationsRouter.post('/attendance/bulk', requireAuth, requireRole('admin', 'man
     for (const item of entries) {
       if (!VALID_ATTENDANCE_STATUSES.includes(item.status)) continue;
       const worker = workerStmt.get(Number(item.worker_id)) as
-        | { id: number; daily_wage: number; location_id: number }
+        | { id: number; daily_wage: number; location_id: number; contract_id: number | null }
         | undefined;
-      if (!worker || !canAccessLocation(req.user!, worker.location_id)) continue;
+      if (!worker || !canAccessWorkerRow(req.user!, worker)) continue;
+      const rowContractId = conId ?? worker.contract_id ?? null;
+      const rowWoNumber =
+        woNumber ||
+        (rowContractId
+          ? ((db.prepare(`SELECT work_order_number FROM contracts WHERE id = ?`).get(rowContractId) as { work_order_number: string } | undefined)
+              ?.work_order_number ?? '')
+          : '');
 
       const defaultHours = item.status === 'Present' ? 8 : item.status === 'Half-Day' ? 4 : 0;
       const workingHours =
@@ -1931,9 +2005,9 @@ operationsRouter.post('/attendance/bulk', requireAuth, requireRole('admin', 'man
         const nextSubmittedAt = shouldSubmit ? nowIso : null;
 
         updateStmt.run(
-          Number(location_id),
-          contract_id ? Number(contract_id) : null,
-          woNumber,
+          resolvedLocId,
+          rowContractId,
+          rowWoNumber,
           item.status,
           workingHours,
           overtimeHours,
@@ -1963,9 +2037,9 @@ operationsRouter.post('/attendance/bulk', requireAuth, requireRole('admin', 'man
       } else {
         insertStmt.run(
           worker.id,
-          Number(location_id),
-          contract_id ? Number(contract_id) : null,
-          woNumber,
+          resolvedLocId,
+          rowContractId,
+          rowWoNumber,
           String(attendance_date),
           item.status,
           workingHours,
@@ -2009,14 +2083,19 @@ operationsRouter.patch('/attendance/:id/correct', requireAuth, requireRole('admi
 
   const row = db
     .prepare(
-      `SELECT id, worker_id, location_id, attendance_date, status, working_hours, overtime_hours, punch_reference, remarks, approval_status, is_approved
-       FROM attendance WHERE id = ?`
+      `SELECT a.id, a.worker_id, a.location_id, a.contract_id, w.contract_id as worker_contract_id,
+              a.attendance_date, a.status, a.working_hours, a.overtime_hours, a.punch_reference, a.remarks, a.approval_status, a.is_approved
+       FROM attendance a
+       JOIN workers w ON w.id = a.worker_id
+       WHERE a.id = ?`
     )
     .get(id) as
     | {
         id: number;
         worker_id: number;
         location_id: number;
+        contract_id: number | null;
+        worker_contract_id: number | null;
         attendance_date: string;
         status: string;
         working_hours: number;
@@ -2032,8 +2111,8 @@ operationsRouter.patch('/attendance/:id/correct', requireAuth, requireRole('admi
     res.status(404).json({ error: 'Attendance record not found' });
     return;
   }
-  if (!canAccessLocation(req.user!, row.location_id)) {
-    res.status(403).json({ error: 'Not authorized to correct attendance for this location' });
+  if (!canAccessContract(req.user!, row.contract_id ?? row.worker_contract_id)) {
+    res.status(403).json({ error: 'Not authorized to correct attendance for this Work Order' });
     return;
   }
   if (row.approval_status === 'Approved' && req.user!.role !== 'admin') {
@@ -2100,31 +2179,39 @@ operationsRouter.patch('/attendance/:id/correct', requireAuth, requireRole('admi
 // Submit monthly site/work-order attendance for Admin approval (Manager or Admin)
 operationsRouter.post('/attendance/submit', requireAuth, requireRole('admin', 'manager'), requirePermission('attendance_manage'), (req: AuthedRequest, res) => {
   const { location_id, contract_id = null, month } = req.body ?? {};
-  const locId = Number(location_id);
   const conId = contract_id ? Number(contract_id) : null;
+  const locId = (conId ? resolveContractLocationId(conId) : null) || Number(location_id);
   const cleanMonth = String(month || '').trim();
 
   if (!locId || !/^\d{4}-\d{2}$/.test(cleanMonth)) {
-    res.status(400).json({ error: 'Location and valid month (YYYY-MM) are required to submit attendance.' });
+    res.status(400).json({ error: 'Work Order/location and valid month (YYYY-MM) are required to submit attendance.' });
     return;
   }
-  if (!canAccessLocation(req.user!, locId)) {
-    res.status(403).json({ error: 'Not authorized to submit attendance for this location.' });
-    return;
+  if (req.user!.role !== 'admin') {
+    if (conId && !canAccessContract(req.user!, conId)) {
+      res.status(403).json({ error: 'Not authorized to submit attendance for this Work Order.' });
+      return;
+    }
+    if (getUserWorkOrderIds(req.user!.id).length === 0) {
+      res.status(403).json({ error: 'No Work Orders assigned to your account.' });
+      return;
+    }
   }
 
   const filterParams: unknown[] = [locId, cleanMonth];
   let conClause = '';
   if (conId) {
-    conClause = ' AND contract_id = ?';
+    conClause = ' AND COALESCE(a.contract_id, w.contract_id) = ?';
     filterParams.push(conId);
   }
+  const woScopeClause = buildWorkOrderScopeSql(req.user!, 'COALESCE(a.contract_id, w.contract_id)', filterParams);
 
   const targetRows = db
     .prepare(
-      `SELECT id, worker_id, attendance_date, status, approval_status
-       FROM attendance
-       WHERE location_id = ? AND substr(attendance_date, 1, 7) = ?${conClause} AND approval_status IN ('Draft', 'Rejected')`
+      `SELECT a.id, a.worker_id, a.attendance_date, a.status, a.approval_status
+       FROM attendance a
+       JOIN workers w ON w.id = a.worker_id
+       WHERE a.location_id = ? AND substr(a.attendance_date, 1, 7) = ?${conClause} AND ${woScopeClause} AND a.approval_status IN ('Draft', 'Rejected')`
     )
     .all(...filterParams) as Array<{
     id: number;
@@ -2138,10 +2225,11 @@ operationsRouter.post('/attendance/submit', requireAuth, requireRole('admin', 'm
     const existingCounts = db
       .prepare(
         `SELECT COUNT(*) as total,
-                SUM(CASE WHEN approval_status = 'Submitted' THEN 1 ELSE 0 END) as submitted,
-                SUM(CASE WHEN approval_status = 'Approved' THEN 1 ELSE 0 END) as approved
-         FROM attendance
-         WHERE location_id = ? AND substr(attendance_date, 1, 7) = ?${conClause}`
+                SUM(CASE WHEN a.approval_status = 'Submitted' THEN 1 ELSE 0 END) as submitted,
+                SUM(CASE WHEN a.approval_status = 'Approved' THEN 1 ELSE 0 END) as approved
+         FROM attendance a
+         JOIN workers w ON w.id = a.worker_id
+         WHERE a.location_id = ? AND substr(a.attendance_date, 1, 7) = ?${conClause} AND ${woScopeClause}`
       )
       .get(...filterParams) as { total: number; submitted: number; approved: number };
 
@@ -2209,14 +2297,13 @@ operationsRouter.post('/attendance/submit', requireAuth, requireRole('admin', 'm
 
 // List site + work-order + month attendance batches for Attendance Approval dashboard
 operationsRouter.get('/attendance/approvals', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 'a.location_id');
   const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
   const locationId = req.query.location_id ? Number(req.query.location_id) : null;
   const contractId = req.query.contract_id ? Number(req.query.contract_id) : null;
   const month = typeof req.query.month === 'string' ? req.query.month.trim() : '';
 
-  const params: unknown[] = [...scope.params];
-  let where = scope.clause;
+  const params: unknown[] = [];
+  let where = buildWorkOrderScopeSql(req.user!, 'COALESCE(a.contract_id, w.contract_id)', params);
 
   if (locationId) {
     where += ' AND a.location_id = ?';
@@ -2260,6 +2347,7 @@ operationsRouter.get('/attendance/approvals', requireAuth, requireRole('admin', 
               MAX(ua.full_name) as approved_by_name,
               MAX(ur.full_name) as rejected_by_name
        FROM attendance a
+       JOIN workers w ON w.id = a.worker_id
        JOIN locations l ON l.id = a.location_id
        LEFT JOIN contracts c ON c.id = a.contract_id
        LEFT JOIN users us ON us.id = a.submitted_by
@@ -2336,21 +2424,28 @@ operationsRouter.get('/attendance/approvals/details', requireAuth, requireRole('
     res.status(400).json({ error: 'Valid location_id and month (YYYY-MM) are required.' });
     return;
   }
-  if (!canAccessLocation(req.user!, locId)) {
-    res.status(403).json({ error: 'Access denied for this location.' });
-    return;
+  if (req.user!.role !== 'admin') {
+    if (conId && !canAccessContract(req.user!, conId)) {
+      res.status(403).json({ error: 'Access denied for this Work Order.' });
+      return;
+    }
+    if (getUserWorkOrderIds(req.user!.id).length === 0) {
+      res.status(403).json({ error: 'No Work Orders assigned to your account.' });
+      return;
+    }
   }
 
   const params: unknown[] = [locId, month];
   let conClause = '';
   if (hasContractParam) {
     if (conId) {
-      conClause = ' AND a.contract_id = ?';
+      conClause = ' AND COALESCE(a.contract_id, w.contract_id) = ?';
       params.push(conId);
-    } else {
+    } else if (req.user!.role === 'admin') {
       conClause = ' AND a.contract_id IS NULL';
     }
   }
+  const woScopeClause = buildWorkOrderScopeSql(req.user!, 'COALESCE(a.contract_id, w.contract_id)', params);
 
   const workersRaw = db
     .prepare(
@@ -2375,7 +2470,7 @@ operationsRouter.get('/attendance/approvals/details', requireAuth, requireRole('
        JOIN workers w ON w.id = a.worker_id
        JOIN locations l ON l.id = a.location_id
        LEFT JOIN contracts c ON c.id = a.contract_id
-       WHERE a.location_id = ? AND substr(a.attendance_date, 1, 7) = ?${conClause}
+       WHERE a.location_id = ? AND substr(a.attendance_date, 1, 7) = ?${conClause} AND ${woScopeClause}
        GROUP BY a.worker_id
        ORDER BY w.name ASC`
     )
@@ -2406,7 +2501,7 @@ operationsRouter.get('/attendance/approvals/details', requireAuth, requireRole('
        LEFT JOIN users us ON us.id = a.submitted_by
        LEFT JOIN users ua ON ua.id = a.approved_by
        LEFT JOIN users ur ON ur.id = a.rejected_by
-       WHERE a.location_id = ? AND substr(a.attendance_date, 1, 7) = ?${conClause}
+       WHERE a.location_id = ? AND substr(a.attendance_date, 1, 7) = ?${conClause} AND ${woScopeClause}
        ORDER BY a.attendance_date DESC, w.name ASC`
     )
     .all(...params);
@@ -2423,6 +2518,8 @@ operationsRouter.post('/attendance/approve', requireAuth, requireRole('admin', '
     id: number;
     worker_id: number;
     location_id: number;
+    contract_id: number | null;
+    worker_contract_id: number | null;
     attendance_date: string;
     status: string;
     approval_status: string;
@@ -2437,9 +2534,10 @@ operationsRouter.post('/attendance/approve', requireAuth, requireRole('admin', '
     }
     targetRows = db
       .prepare(
-        `SELECT id, worker_id, location_id, attendance_date, status, approval_status, overtime_hours
-         FROM attendance
-         WHERE id IN (${cleanIds.map(() => '?').join(',')}) AND approval_status IN ('Submitted', 'Draft')`
+        `SELECT a.id, a.worker_id, a.location_id, a.contract_id, w.contract_id as worker_contract_id, a.attendance_date, a.status, a.approval_status, a.overtime_hours
+         FROM attendance a
+         JOIN workers w ON w.id = a.worker_id
+         WHERE a.id IN (${cleanIds.map(() => '?').join(',')}) AND a.approval_status IN ('Submitted', 'Draft')`
       )
       .all(...cleanIds) as typeof targetRows;
   } else {
@@ -2452,18 +2550,25 @@ operationsRouter.post('/attendance/approve', requireAuth, requireRole('admin', '
     const params: unknown[] = [locId, cleanMonth];
     let conClause = '';
     if (contract_id !== undefined && contract_id !== '' && Number(contract_id) > 0) {
-      conClause = ' AND contract_id = ?';
+      conClause = ' AND a.contract_id = ?';
       params.push(Number(contract_id));
     } else if (exact_contract) {
-      conClause = ' AND contract_id IS NULL';
+      conClause = ' AND a.contract_id IS NULL';
     }
+    const woScope = buildWorkOrderScopeSql(req.user!, 'COALESCE(a.contract_id, w.contract_id)', params);
     targetRows = db
       .prepare(
-        `SELECT id, worker_id, location_id, attendance_date, status, approval_status, overtime_hours
-         FROM attendance
-         WHERE location_id = ? AND substr(attendance_date, 1, 7) = ?${conClause} AND approval_status IN ('Submitted', 'Draft')`
+        `SELECT a.id, a.worker_id, a.location_id, a.contract_id, w.contract_id as worker_contract_id, a.attendance_date, a.status, a.approval_status, a.overtime_hours
+         FROM attendance a
+         JOIN workers w ON w.id = a.worker_id
+         WHERE a.location_id = ? AND substr(a.attendance_date, 1, 7) = ?${conClause} AND ${woScope} AND a.approval_status IN ('Submitted', 'Draft')`
       )
       .all(...params) as typeof targetRows;
+  }
+
+  if (req.user!.role !== 'admin' && targetRows.some((r) => !canAccessContract(req.user!, r.contract_id ?? r.worker_contract_id))) {
+    res.status(403).json({ error: 'Access denied: cannot approve attendance outside your assigned Work Orders.' });
+    return;
   }
 
   if (targetRows.length === 0) {
@@ -2542,6 +2647,7 @@ operationsRouter.post('/attendance/reject', requireAuth, requireRole('admin', 'm
     worker_id: number;
     location_id: number;
     contract_id: number | null;
+    worker_contract_id: number | null;
     attendance_date: string;
     status: string;
     approval_status: string;
@@ -2555,8 +2661,10 @@ operationsRouter.post('/attendance/reject', requireAuth, requireRole('admin', 'm
     }
     targetRows = db
       .prepare(
-        `SELECT id, worker_id, location_id, contract_id, attendance_date, status, approval_status
-         FROM attendance WHERE id IN (${cleanIds.map(() => '?').join(',')})`
+        `SELECT a.id, a.worker_id, a.location_id, a.contract_id, w.contract_id as worker_contract_id, a.attendance_date, a.status, a.approval_status
+         FROM attendance a
+         JOIN workers w ON w.id = a.worker_id
+         WHERE a.id IN (${cleanIds.map(() => '?').join(',')})`
       )
       .all(...cleanIds) as typeof targetRows;
   } else {
@@ -2569,17 +2677,25 @@ operationsRouter.post('/attendance/reject', requireAuth, requireRole('admin', 'm
     const params: unknown[] = [locId, cleanMonth];
     let conClause = '';
     if (contract_id !== undefined && contract_id !== '' && Number(contract_id) > 0) {
-      conClause = ' AND contract_id = ?';
+      conClause = ' AND a.contract_id = ?';
       params.push(Number(contract_id));
     } else if (exact_contract) {
-      conClause = ' AND contract_id IS NULL';
+      conClause = ' AND a.contract_id IS NULL';
     }
+    const woScope = buildWorkOrderScopeSql(req.user!, 'COALESCE(a.contract_id, w.contract_id)', params);
     targetRows = db
       .prepare(
-        `SELECT id, worker_id, location_id, contract_id, attendance_date, status, approval_status
-         FROM attendance WHERE location_id = ? AND substr(attendance_date, 1, 7) = ?${conClause}`
+        `SELECT a.id, a.worker_id, a.location_id, a.contract_id, w.contract_id as worker_contract_id, a.attendance_date, a.status, a.approval_status
+         FROM attendance a
+         JOIN workers w ON w.id = a.worker_id
+         WHERE a.location_id = ? AND substr(a.attendance_date, 1, 7) = ?${conClause} AND ${woScope}`
       )
       .all(...params) as typeof targetRows;
+  }
+
+  if (req.user!.role !== 'admin' && targetRows.some((r) => !canAccessContract(req.user!, r.contract_id ?? r.worker_contract_id))) {
+    res.status(403).json({ error: 'Access denied: cannot reject attendance outside your assigned Work Orders.' });
+    return;
   }
 
   if (targetRows.length === 0) {
@@ -2660,12 +2776,16 @@ operationsRouter.post('/attendance/reject', requireAuth, requireRole('admin', 'm
 // ================= DAILY LABOUR PAYMENTS =================
 
 operationsRouter.get('/labour-payments', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 'w.location_id');
-  const params: unknown[] = [...scope.params];
+  const params: unknown[] = [];
+  const scopeClause = buildWorkOrderScopeSql(req.user!, 'w.contract_id', params);
   let extra = '';
   if (req.query.location_id) {
     extra += ' AND w.location_id = ?';
     params.push(Number(req.query.location_id));
+  }
+  if (req.query.contract_id) {
+    extra += ' AND w.contract_id = ?';
+    params.push(Number(req.query.contract_id));
   }
 
   const allowFullBank = canViewFullBankDetails(req.user!);
@@ -2698,7 +2818,7 @@ operationsRouter.get('/labour-payments', requireAuth, requireRole('admin', 'mana
        FROM workers w
        JOIN locations l ON l.id = w.location_id
        LEFT JOIN worker_bank_accounts wba ON wba.worker_id = w.id AND COALESCE(wba.is_deleted, 0) = 0
-       WHERE COALESCE(w.is_deleted, 0) = 0 AND ${scope.clause}${extra}
+       WHERE COALESCE(w.is_deleted, 0) = 0 AND ${scopeClause}${extra}
        ORDER BY w.name ASC`
     )
     .all(...params) as Array<{
@@ -2752,8 +2872,8 @@ operationsRouter.get('/labour-payments', requireAuth, requireRole('admin', 'mana
     };
   });
 
-  const payScope = locationScopeSql(req, 'lp.location_id');
-  const payParams: unknown[] = [...payScope.params];
+  const payParams: unknown[] = [];
+  const payScopeClause = buildWorkOrderScopeSql(req.user!, 'COALESCE(lp.contract_id, w.contract_id)', payParams);
   let payExtra = '';
   if (req.query.worker_id) {
     payExtra += ' AND lp.worker_id = ?';
@@ -2762,6 +2882,10 @@ operationsRouter.get('/labour-payments', requireAuth, requireRole('admin', 'mana
   if (req.query.location_id) {
     payExtra += ' AND lp.location_id = ?';
     payParams.push(Number(req.query.location_id));
+  }
+  if (req.query.contract_id) {
+    payExtra += ' AND COALESCE(lp.contract_id, w.contract_id) = ?';
+    payParams.push(Number(req.query.contract_id));
   }
 
   const rawPayments = db
@@ -2785,7 +2909,7 @@ operationsRouter.get('/labour-payments', requireAuth, requireRole('admin', 'mana
          lp.bank_account_id,
          (SELECT id FROM worker_bank_accounts WHERE worker_id = lp.worker_id AND COALESCE(is_deleted, 0) = 0 LIMIT 1)
        )
-       WHERE COALESCE(lp.is_deleted, 0) = 0 AND ${payScope.clause}${payExtra}
+       WHERE COALESCE(lp.is_deleted, 0) = 0 AND ${payScopeClause}${payExtra}
        ORDER BY lp.payment_date DESC, lp.id DESC`
     )
     .all(...payParams) as Array<Record<string, unknown>>;
@@ -2835,8 +2959,8 @@ operationsRouter.post('/labour-payments', requireAuth, requireRole('admin', 'man
     res.status(404).json({ error: 'Worker not found' });
     return;
   }
-  if (!canAccessLocation(req.user!, worker.location_id)) {
-    res.status(403).json({ error: 'Access denied for this worker location' });
+  if (!canAccessWorkerRow(req.user!, worker)) {
+    res.status(403).json({ error: 'Access denied: worker does not belong to your assigned Work Order' });
     return;
   }
 
@@ -2891,12 +3015,16 @@ operationsRouter.post('/labour-payments', requireAuth, requireRole('admin', 'man
 // ================= MATERIAL MANAGEMENT =================
 
 operationsRouter.get('/materials', requireAuth, requireRole('admin', 'manager'), requirePermission('materials_view', 'materials_manage'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 'm.location_id');
-  const params: unknown[] = [...scope.params];
+  const params: unknown[] = [];
+  const scopeClause = buildWorkOrderScopeSql(req.user!, 'm.contract_id', params);
   let extra = '';
   if (req.query.location_id) {
     extra += ' AND m.location_id = ?';
     params.push(Number(req.query.location_id));
+  }
+  if (req.query.contract_id) {
+    extra += ' AND m.contract_id = ?';
+    params.push(Number(req.query.contract_id));
   }
 
   const records = db
@@ -2906,7 +3034,7 @@ operationsRouter.get('/materials', requireAuth, requireRole('admin', 'manager'),
        JOIN locations l ON l.id = m.location_id
        LEFT JOIN contracts c ON c.id = m.contract_id
        LEFT JOIN locations cl ON cl.id = m.counterpart_location_id
-       WHERE m.is_deleted = 0 AND ${scope.clause}${extra}
+       WHERE m.is_deleted = 0 AND ${scopeClause}${extra}
        ORDER BY m.entry_date DESC, m.id DESC`
     )
     .all(...params) as Array<{
@@ -2934,7 +3062,7 @@ operationsRouter.get('/materials', requireAuth, requireRole('admin', 'manager'),
               SUM(CASE WHEN m.entry_type = 'Consumption' THEN m.amount ELSE 0 END) as consumption_value
        FROM materials m
        JOIN locations l ON l.id = m.location_id
-       WHERE m.is_deleted = 0 AND ${scope.clause}${extra}
+       WHERE m.is_deleted = 0 AND ${scopeClause}${extra}
        GROUP BY m.location_id, m.description, m.unit
        ORDER BY l.name, m.description`
     )
@@ -3030,14 +3158,17 @@ operationsRouter.post('/materials', requireAuth, requireRole('admin', 'manager')
     remarks = '',
   } = req.body ?? {};
 
-  if (!location_id || !['Inward', 'Outward', 'Consumption', 'Return', 'Transfer'].includes(entry_type) || !description || !entry_date) {
-    res.status(400).json({ error: 'Location, entry type (Inward/Outward/Consumption/Return/Transfer), description, and date are required' });
+  const conId = contract_id ? Number(contract_id) : null;
+  const srcLocId = (conId ? resolveContractLocationId(conId) : null) || Number(location_id);
+  if (!srcLocId || !['Inward', 'Outward', 'Consumption', 'Return', 'Transfer'].includes(entry_type) || !description || !entry_date) {
+    res.status(400).json({ error: 'Work order/location, entry type (Inward/Outward/Consumption/Return/Transfer), description, and date are required' });
     return;
   }
-  const srcLocId = Number(location_id);
-  if (!canAccessLocation(req.user!, srcLocId)) {
-    res.status(403).json({ error: 'Access denied for this location' });
-    return;
+  if (req.user!.role !== 'admin') {
+    if (!conId || !canAccessContract(req.user!, conId)) {
+      res.status(403).json({ error: 'Access denied: please select an assigned Work Order for material entries' });
+      return;
+    }
   }
 
   const numQty = Number(quantity) || 0;
@@ -3051,9 +3182,10 @@ operationsRouter.post('/materials', requireAuth, requireRole('admin', 'manager')
   const validPayStatus = payment_status === 'Pending' ? 'Pending' : 'Paid';
 
   if (entry_type === 'Transfer') {
-    const destLocId = Number(destination_location_id);
-    if (!destLocId || destLocId === srcLocId) {
-      res.status(400).json({ error: 'A different destination site is required for site-to-site transfers' });
+    const destConId = req.body?.destination_contract_id ? Number(req.body.destination_contract_id) : null;
+    const destLocId = (destConId ? resolveContractLocationId(destConId) : null) || Number(destination_location_id);
+    if (!destLocId || (destLocId === srcLocId && (!destConId || destConId === conId))) {
+      res.status(400).json({ error: 'A different destination site/Work Order is required for transfers' });
       return;
     }
     const destExists = db.prepare(`SELECT id, name FROM locations WHERE id = ?`).get(destLocId) as
@@ -3063,9 +3195,11 @@ operationsRouter.post('/materials', requireAuth, requireRole('admin', 'manager')
       res.status(404).json({ error: 'Destination site not found' });
       return;
     }
-    if (req.user!.role === 'manager' && !canAccessLocation(req.user!, destLocId)) {
-      res.status(403).json({ error: 'Managers can only transfer between assigned sites; ask Admin for cross-site transfer' });
-      return;
+    if (req.user!.role === 'manager') {
+      if (!destConId || !canAccessContract(req.user!, destConId)) {
+        res.status(403).json({ error: 'Managers can only transfer to an assigned destination Work Order; ask Admin for cross-site transfer' });
+        return;
+      }
     }
 
     const transferGroupId = `TRF-${Date.now()}`;
@@ -3078,7 +3212,7 @@ operationsRouter.post('/materials', requireAuth, requireRole('admin', 'manager')
         )
         .run(
           srcLocId,
-          contract_id ? Number(contract_id) : null,
+          conId,
           String(description).trim(),
           numQty,
           String(unit).trim() || 'Nos',
@@ -3097,10 +3231,11 @@ operationsRouter.post('/materials', requireAuth, requireRole('admin', 'manager')
         .prepare(
           `INSERT INTO materials
            (location_id, contract_id, entry_type, description, quantity, unit, unit_rate, entry_date, supplier, challan_number, amount, payment_status, transfer_group_id, counterpart_location_id, remarks, created_by)
-           VALUES (?, NULL, 'Transfer In', ?, ?, ?, ?, ?, ?, ?, ?, 'Paid', ?, ?, ?, ?)`
+           VALUES (?, ?, 'Transfer In', ?, ?, ?, ?, ?, ?, ?, ?, 'Paid', ?, ?, ?, ?)`
         )
         .run(
           destLocId,
+          destConId,
           String(description).trim(),
           numQty,
           String(unit).trim() || 'Nos',
@@ -3180,18 +3315,21 @@ operationsRouter.put('/materials/:id', requireAuth, requireRole('admin', 'manage
     res.status(404).json({ error: 'Material record not found' });
     return;
   }
-  if (!canAccessLocation(req.user!, existing.location_id)) {
-    res.status(403).json({ error: 'Access denied' });
+  if (req.user!.role !== 'admin' && !canAccessContract(req.user!, existing.contract_id)) {
+    res.status(403).json({ error: 'Access denied: material entry does not belong to your assigned Work Order' });
     return;
   }
   const body = (req.body ?? {}) as Record<string, unknown>;
   const clearFields = parseClearFields(body);
-  const nextLoc = mergeNullableId(body.location_id, existing.location_id, 'location_id', new Set()) ?? existing.location_id;
-  if (!canAccessLocation(req.user!, nextLoc)) {
-    res.status(403).json({ error: 'Access denied for target location' });
+  const nextContract = mergeNullableId(body.contract_id, existing.contract_id, 'contract_id', clearFields);
+  if (req.user!.role !== 'admin' && !canAccessContract(req.user!, nextContract)) {
+    res.status(403).json({ error: 'Access denied for target Work Order' });
     return;
   }
-  const nextContract = mergeNullableId(body.contract_id, existing.contract_id, 'contract_id', clearFields);
+  const nextLoc =
+    (nextContract ? resolveContractLocationId(nextContract) : null) ??
+    mergeNullableId(body.location_id, existing.location_id, 'location_id', new Set()) ??
+    existing.location_id;
   const nextType = mergeEnum(
     body.entry_type,
     existing.entry_type,
@@ -3251,10 +3389,6 @@ operationsRouter.delete('/materials/:id', requireAuth, requireRole('admin'), (re
     | undefined;
   if (!row) {
     res.status(404).json({ error: 'Record not found' });
-    return;
-  }
-  if (!canAccessLocation(req.user!, row.location_id)) {
-    res.status(403).json({ error: 'Access denied' });
     return;
   }
   const reason = String(req.body?.reason || req.query.reason || 'Archived by user').trim().slice(0, 300);
@@ -3501,7 +3635,8 @@ operationsRouter.post('/staff/correction-request', requireAuth, requireRole('sta
 });
 
 operationsRouter.get('/worker-corrections', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 'wcr.location_id');
+  const params: unknown[] = [];
+  const scopeClause = buildWorkOrderScopeSql(req.user!, 'w.contract_id', params);
   const requests = db
     .prepare(
       `SELECT wcr.*, w.name as worker_name, w.staff_code, w.mobile, l.name as location_name, ru.full_name as resolved_by_name
@@ -3509,11 +3644,11 @@ operationsRouter.get('/worker-corrections', requireAuth, requireRole('admin', 'm
        JOIN workers w ON w.id = wcr.worker_id
        JOIN locations l ON l.id = wcr.location_id
        LEFT JOIN users ru ON ru.id = wcr.resolved_by
-       WHERE ${scope.clause}
+       WHERE ${scopeClause}
        ORDER BY CASE WHEN wcr.status = 'Pending' THEN 0 ELSE 1 END, wcr.id DESC
        LIMIT 100`
     )
-    .all(...scope.params);
+    .all(...params);
   res.json({ requests });
 });
 
@@ -3524,15 +3659,20 @@ operationsRouter.patch('/worker-corrections/:id', requireAuth, requireRole('admi
     res.status(400).json({ error: 'Status must be Resolved or Rejected' });
     return;
   }
-  const existing = db.prepare(`SELECT id, location_id FROM worker_correction_requests WHERE id = ?`).get(id) as
-    | { id: number; location_id: number }
-    | undefined;
+  const existing = db
+    .prepare(
+      `SELECT wcr.id, wcr.location_id, w.contract_id as worker_contract_id
+       FROM worker_correction_requests wcr
+       JOIN workers w ON w.id = wcr.worker_id
+       WHERE wcr.id = ?`
+    )
+    .get(id) as { id: number; location_id: number; worker_contract_id: number | null } | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Correction request not found' });
     return;
   }
-  if (!canAccessLocation(req.user!, existing.location_id)) {
-    res.status(403).json({ error: 'Access denied for this site' });
+  if (!canAccessContract(req.user!, existing.worker_contract_id)) {
+    res.status(403).json({ error: 'Access denied: worker does not belong to your assigned Work Order' });
     return;
   }
   db.prepare(

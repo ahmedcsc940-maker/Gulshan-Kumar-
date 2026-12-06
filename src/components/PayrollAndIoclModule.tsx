@@ -303,9 +303,13 @@ export function PayrollModule({
         apiFetch<{ workers: WorkerOpt[] }>('/api/workers'),
       ]);
       setLocations(locRes.locations || []);
-      setContracts(conRes.contracts || []);
+      const cons = conRes.contracts || [];
+      setContracts(cons);
       setWorkers(wRes.workers || []);
-      if (locRes.locations?.length && !genLocation) {
+      if (!isAdmin && !genContract && cons.length > 0) {
+        setGenContract(String(cons[0].id));
+        setGenLocation(String(cons[0].location_id));
+      } else if (locRes.locations?.length && !genLocation) {
         setGenLocation(String(locRes.locations[0].id));
       }
     } catch (err: unknown) {
@@ -1914,11 +1918,15 @@ export function IoclFormsModule({ user }: { user: AuthUser }) {
         apiFetch<{ submissions: IoclSubmissionRow[]; templates: IoclTemplateRow[] }>('/api/iocl-forms/history'),
       ]);
       setLocations(locRes.locations || []);
-      setContracts(conRes.contracts || []);
+      const cons = conRes.contracts || [];
+      setContracts(cons);
       setWorkers(wRes.workers || []);
       setSubmissions(histRes.submissions || []);
       setTemplates(histRes.templates || []);
-      if (locRes.locations?.length) {
+      if (!isAdmin && cons.length > 0) {
+        setContractId(String(cons[0].id));
+        setLocationId(String(cons[0].location_id));
+      } else if (locRes.locations?.length) {
         setLocationId(String(locRes.locations[0].id));
       }
     } catch (err: unknown) {

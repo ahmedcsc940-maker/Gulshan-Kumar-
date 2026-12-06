@@ -33,6 +33,8 @@ export interface MaterialStockRow {
   category: string;
   location_id: number;
   location_name: string;
+  contract_id?: number | null;
+  work_order_number?: string;
   opening_stock: number;
   received_qty: number;
   issued_qty: number;
@@ -141,6 +143,7 @@ export function MaterialStockOverview({
 }) {
   const [data, setData] = useState<StockOverviewResponse | null>(null);
   const [locations, setLocations] = useState<Array<{ id: number; name: string }>>([]);
+  const [contracts, setContracts] = useState<Array<{ id: number; location_id: number; work_order_number: string }>>([]);
   const [locationFilter, setLocationFilter] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('All');
   const [statusFilter, setStatusFilter] = useState('');
@@ -159,6 +162,7 @@ export function MaterialStockOverview({
   const [newCode, setNewCode] = useState('');
   const [newCategory, setNewCategory] = useState('Paints & Primers');
   const [newLocationId, setNewLocationId] = useState('');
+  const [newContractId, setNewContractId] = useState('');
   const [newOpeningStock, setNewOpeningStock] = useState('0');
   const [newMinLevel, setNewMinLevel] = useState('5');
   const [newUnit, setNewUnit] = useState('Litre');
@@ -217,13 +221,19 @@ export function MaterialStockOverview({
       if (dateFrom) qs.set('date_from', dateFrom);
       if (dateTo) qs.set('date_to', dateTo);
 
-      const [ov, locRes] = await Promise.all([
+      const [ov, locRes, conRes] = await Promise.all([
         apiFetch<StockOverviewResponse>(`/api/material-stock/overview?${qs.toString()}`),
         apiFetch<{ locations: Array<{ id: number; name: string }> }>('/api/locations'),
+        apiFetch<{ contracts: Array<{ id: number; location_id: number; work_order_number: string }> }>('/api/contracts'),
       ]);
       setData(ov);
       setLocations(locRes.locations || []);
-      if (!newLocationId && locRes.locations?.[0]) {
+      const cons = conRes.contracts || [];
+      setContracts(cons);
+      if (!newContractId && user.role !== 'admin' && cons[0]) {
+        setNewContractId(String(cons[0].id));
+        setNewLocationId(String(cons[0].location_id));
+      } else if (!newLocationId && locRes.locations?.[0]) {
         setNewLocationId(String(locRes.locations[0].id));
       }
     } catch (err: unknown) {
@@ -278,6 +288,7 @@ export function MaterialStockOverview({
           material_code: newCode.trim().toUpperCase(),
           category: newCategory,
           location_id: Number(newLocationId),
+          contract_id: newContractId ? Number(newContractId) : null,
           opening_stock: Number(newOpeningStock || 0),
           min_stock_level: Number(newMinLevel || 0),
           unit: newUnit,
@@ -775,7 +786,12 @@ export function MaterialStockOverview({
                   <td className="px-3 py-2.5 font-medium text-slate-900 whitespace-nowrap">{r.material_name}</td>
                   <td className="px-3 py-2.5 font-mono text-slate-600 whitespace-nowrap">{r.material_code}</td>
                   <td className="px-3 py-2.5 text-slate-600 whitespace-nowrap">{r.category}</td>
-                  <td className="px-3 py-2.5 text-slate-700 whitespace-nowrap">{r.location_name}</td>
+                  <td className="px-3 py-2.5 text-slate-700 whitespace-nowrap">
+                    <div>{r.location_name}</div>
+                    {r.work_order_number && (
+                      <div className="text-[11px] font-mono text-[#0B4EA2]">{r.work_order_number}</div>
+                    )}
+                  </td>
                   <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-600">{r.opening_stock}</td>
                   <td className="px-3 py-2.5 text-right font-mono tabular-nums text-emerald-700">{r.received_qty}</td>
                   <td className="px-3 py-2.5 text-right font-mono tabular-nums text-amber-800">{r.issued_qty}</td>
@@ -879,7 +895,17 @@ export function MaterialStockOverview({
               <select
                 required
                 value={newLocationId}
-                onChange={(e) => setNewLocationId(e.target.value)}
+                onChange={(e) => {
+                  const nextLoc = e.target.value;
+                  setNewLocationId(nextLoc);
+                  const matchingCon = contracts.find((c) => String(c.location_id) === nextLoc);
+                  if (user.role !== 'admin') {
+                    setNewContractId(matchingCon ? String(matchingCon.id) : '');
+                  } else if (newContractId) {
+                    const cur = contracts.find((c) => String(c.id) === newContractId);
+                    if (cur && String(cur.location_id) !== nextLoc) setNewContractId('');
+                  }
+                }}
                 className={inputCls}
               >
                 <option value="">Select Site</option>
@@ -888,6 +914,32 @@ export function MaterialStockOverview({
                     {loc.name}
                   </option>
                 ))}
+              </select>
+            </div>
+            <div>
+              <label className={labelCls}>
+                Work Order {user.role !== 'admin' ? '*' : '(Optional)'}
+              </label>
+              <select
+                required={user.role !== 'admin'}
+                value={newContractId}
+                onChange={(e) => {
+                  const cid = e.target.value;
+                  setNewContractId(cid);
+                  const matched = contracts.find((c) => String(c.id) === cid);
+                  if (matched) setNewLocationId(String(matched.location_id));
+                }}
+                className={inputCls}
+              >
+                {user.role === 'admin' && <option value="">-- Site-Level / General --</option>}
+                {user.role !== 'admin' && <option value="">Select Assigned Work Order</option>}
+                {contracts
+                  .filter((c) => !newLocationId || String(c.location_id) === newLocationId)
+                  .map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.work_order_number}
+                    </option>
+                  ))}
               </select>
             </div>
             <div>

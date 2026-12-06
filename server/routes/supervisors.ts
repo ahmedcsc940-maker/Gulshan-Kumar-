@@ -2,7 +2,7 @@ import { Router, type Response } from 'express';
 import { checkpointDatabase, db } from '../db.ts';
 import {
   DEFAULT_SUPERVISOR_PERMISSIONS,
-  getManagerLocationIds,
+  getUserWorkOrderIds,
   hashPassword,
   isSupervisorUser,
   logActivity,
@@ -493,12 +493,8 @@ supervisorsRouter.get('/supervisor/dashboard', requireAuth, requireRole('admin',
         can_upload_site_docs: true,
       };
 
-  const assignedLocationIds =
-    user.role === 'admin'
-      ? (db.prepare(`SELECT id FROM locations WHERE COALESCE(is_deleted, 0) = 0`).all() as Array<{ id: number }>).map(
-          (r) => r.id
-        )
-      : getManagerLocationIds(user.id);
+  const isAdmin = user.role === 'admin';
+  const assignedWoIds = isAdmin ? [] : getUserWorkOrderIds(user.id);
 
   const profile =
     user.supervisor_id
@@ -510,7 +506,7 @@ supervisorsRouter.get('/supervisor/dashboard', requireAuth, requireRole('admin',
           .get(user.supervisor_id) as Record<string, unknown> | undefined) || null
       : null;
 
-  if (assignedLocationIds.length === 0) {
+  if (!isAdmin && assignedWoIds.length === 0) {
     res.json({
       profile,
       permissions,
@@ -530,12 +526,21 @@ supervisorsRouter.get('/supervisor/dashboard', requireAuth, requireRole('admin',
     return;
   }
 
-  const placeholders = assignedLocationIds.map(() => '?').join(',');
-  const assignedLocations = db
-    .prepare(
-      `SELECT id, name, work_type, is_active FROM locations WHERE id IN (${placeholders}) AND COALESCE(is_deleted, 0) = 0 ORDER BY name ASC`
-    )
-    .all(...assignedLocationIds);
+  const woPh = assignedWoIds.map(() => '?').join(',');
+  const woClause = (col: string) => (isAdmin ? '1=1' : `${col} IN (${woPh})`);
+  const woParams = isAdmin ? [] : assignedWoIds;
+
+  const assignedLocations = isAdmin
+    ? db.prepare(`SELECT id, name, work_type, is_active FROM locations WHERE COALESCE(is_deleted, 0) = 0 ORDER BY name ASC`).all()
+    : db
+        .prepare(
+          `SELECT DISTINCT l.id, l.name, l.work_type, l.is_active
+           FROM locations l
+           JOIN contracts c ON c.location_id = l.id
+           WHERE COALESCE(l.is_deleted, 0) = 0 AND COALESCE(c.is_deleted, 0) = 0 AND c.id IN (${woPh})
+           ORDER BY l.name ASC`
+        )
+        .all(...assignedWoIds);
 
   const today = new Date().toISOString().slice(0, 10);
 
@@ -545,14 +550,16 @@ supervisorsRouter.get('/supervisor/dashboard', requireAuth, requireRole('admin',
     workers = db
       .prepare(
         `SELECT w.id, COALESCE(NULLIF(w.staff_code, ''), 'W-' || w.id) as staff_code,
-                w.name, w.designation, w.work_type, w.mobile, w.is_active, w.location_id, l.name as location_name
+                w.name, w.designation, w.work_type, w.mobile, w.is_active, w.location_id, w.contract_id,
+                l.name as location_name, c.work_order_number
          FROM workers w
          JOIN locations l ON l.id = w.location_id
-         WHERE COALESCE(w.is_deleted, 0) = 0 AND w.location_id IN (${placeholders})
+         LEFT JOIN contracts c ON c.id = w.contract_id
+         WHERE COALESCE(w.is_deleted, 0) = 0 AND ${woClause('w.contract_id')}
          ORDER BY w.name ASC
          LIMIT 200`
       )
-      .all(...assignedLocationIds) as Array<Record<string, unknown>>;
+      .all(...woParams) as Array<Record<string, unknown>>;
     totalWorkers = workers.length;
   }
 
@@ -564,20 +571,23 @@ supervisorsRouter.get('/supervisor/dashboard', requireAuth, requireRole('admin',
       .prepare(
         `SELECT
            COUNT(*) as marked,
-           SUM(CASE WHEN status IN ('Present', 'Half-Day') THEN 1 ELSE 0 END) as present_cnt
-         FROM attendance
-         WHERE location_id IN (${placeholders}) AND attendance_date = ?`
+           SUM(CASE WHEN a.status IN ('Present', 'Half-Day') THEN 1 ELSE 0 END) as present_cnt
+         FROM attendance a
+         JOIN workers w ON w.id = a.worker_id
+         WHERE ${woClause('COALESCE(a.contract_id, w.contract_id)')} AND a.attendance_date = ?`
       )
-      .get(...assignedLocationIds, today) as { marked: number; present_cnt: number };
+      .get(...woParams, today) as { marked: number; present_cnt: number };
     todayMarked = Number(attRow?.marked || 0);
     todayPresent = Number(attRow?.present_cnt || 0);
 
     const draftRow = db
       .prepare(
-        `SELECT COUNT(*) as cnt FROM attendance
-         WHERE location_id IN (${placeholders}) AND approval_status IN ('Draft', 'Rejected')`
+        `SELECT COUNT(*) as cnt
+         FROM attendance a
+         JOIN workers w ON w.id = a.worker_id
+         WHERE ${woClause('COALESCE(a.contract_id, w.contract_id)')} AND a.approval_status IN ('Draft', 'Rejected')`
       )
-      .get(...assignedLocationIds) as { cnt: number };
+      .get(...woParams) as { cnt: number };
     pendingDrafts = Number(draftRow?.cnt || 0);
   }
 
@@ -595,9 +605,9 @@ supervisorsRouter.get('/supervisor/dashboard', requireAuth, requireRole('admin',
                   FROM material_stock_transactions t
                   WHERE t.material_item_id = mi.id AND COALESCE(t.is_deleted, 0) = 0 AND t.approval_status = 'Approved'), 0) as net_delta
          FROM material_items mi
-         WHERE COALESCE(mi.is_deleted, 0) = 0 AND mi.location_id IN (${placeholders})`
+         WHERE COALESCE(mi.is_deleted, 0) = 0 AND ${woClause('mi.contract_id')}`
       )
-      .all(...assignedLocationIds) as Array<{ opening_stock: number; min_stock_level: number; net_delta: number }>;
+      .all(...woParams) as Array<{ opening_stock: number; min_stock_level: number; net_delta: number }>;
     materialItemsCount = items.length;
     lowStockCount = items.filter((it) => {
       const avail = Number(it.opening_stock || 0) + Number(it.net_delta || 0);
@@ -618,14 +628,16 @@ supervisorsRouter.get('/supervisor/dashboard', requireAuth, requireRole('admin',
                   WHEN COALESCE(pw.progress_percent, 0) > 0 THEN (CAST(ROUND(pw.progress_percent) AS TEXT) || '% Done')
                   ELSE 'In Progress'
                 END as status,
-                l.name as location_name
+                l.name as location_name,
+                c.work_order_number
          FROM painting_works pw
          JOIN locations l ON l.id = pw.location_id
-         WHERE COALESCE(pw.is_deleted, 0) = 0 AND pw.location_id IN (${placeholders})
+         LEFT JOIN contracts c ON c.id = pw.contract_id
+         WHERE COALESCE(pw.is_deleted, 0) = 0 AND ${woClause('pw.contract_id')}
          ORDER BY pw.work_date DESC, pw.id DESC
          LIMIT 10`
       )
-      .all(...assignedLocationIds) as Array<Record<string, unknown>>;
+      .all(...woParams) as Array<Record<string, unknown>>;
     workProgressEntries = recentWorkProgress.length;
   }
 

@@ -6,11 +6,15 @@ import nodemailer from 'nodemailer';
 import { Router, type NextFunction, type Response } from 'express';
 import { DATA_DIR, UPLOADS_BACKUP_DIR, UPLOADS_DIR, checkpointDatabase, db } from '../db.ts';
 import {
+  buildWorkOrderScopeSql,
+  canAccessContract,
   canAccessLocation,
   getManagerLocationIds,
+  getUserWorkOrderIds,
   logActivity,
   requireAuth,
   requireRole,
+  resolveContractLocationId,
   type AuthedRequest,
 } from '../auth.ts';
 import { memoryUpload, resolveAuthorizedFile, savePrivateFile } from '../fileStorage.ts';
@@ -765,18 +769,16 @@ emailAndRationRouter.get('/ration-files', requireAuth, requireRole('admin', 'man
   let scopeClause = '1=1';
 
   if (user.role === 'manager') {
-    const ids = getManagerLocationIds(user.id);
-    if (ids.length === 0) {
-      res.json({ files: [] });
-      return;
-    }
-    scopeClause = `rf.location_id IN (${ids.map(() => '?').join(',')})`;
-    params.push(...ids);
+    scopeClause = buildWorkOrderScopeSql(user, 'rf.contract_id', params);
   }
 
   if (req.query.location_id) {
     scopeClause += ' AND rf.location_id = ?';
     params.push(Number(req.query.location_id));
+  }
+  if (req.query.contract_id) {
+    scopeClause += ' AND rf.contract_id = ?';
+    params.push(Number(req.query.contract_id));
   }
   if (req.query.file_month) {
     scopeClause += ' AND rf.file_month = ?';
@@ -829,15 +831,21 @@ emailAndRationRouter.post(
       res.status(400).json({ error: 'Please select a Ration file (PDF, Excel, CSV, or Image) to upload.' });
       return;
     }
-    const locId = Number(location_id);
+    let locId = Number(location_id);
+    const conId = contract_id ? Number(contract_id) : null;
     const monthNum = Number(file_month);
     const yearNum = Number(file_year);
-    if (!locId || !monthNum || monthNum < 1 || monthNum > 12 || !yearNum || yearNum < 2000 || yearNum > 2100) {
-      res.status(400).json({ error: 'Valid location, month (1-12), and year are required.' });
-      return;
+    if (req.user!.role !== 'admin') {
+      if (!conId || !canAccessContract(req.user!, conId)) {
+        res.status(403).json({ error: 'Not authorized: select one of your assigned Work Orders.' });
+        return;
+      }
+      locId = resolveContractLocationId(conId) ?? locId;
+    } else if (conId && !locId) {
+      locId = resolveContractLocationId(conId) ?? locId;
     }
-    if (!canAccessLocation(req.user!, locId)) {
-      res.status(403).json({ error: 'Not authorized to upload Ration files for this location.' });
+    if (!locId || !monthNum || monthNum < 1 || monthNum > 12 || !yearNum || yearNum < 2000 || yearNum > 2100) {
+      res.status(400).json({ error: 'Valid location/work order, month (1-12), and year are required.' });
       return;
     }
 
@@ -847,6 +855,7 @@ emailAndRationRouter.post(
         module: 'ration_file',
         uploadedBy: req.user!.id,
         locationId: locId,
+        contractId: conId,
       });
 
       const info = db
@@ -856,7 +865,7 @@ emailAndRationRouter.post(
         )
         .run(
           locId,
-          contract_id ? Number(contract_id) : null,
+          conId,
           monthNum,
           yearNum,
           String(file_category).trim().slice(0, 80) || 'Ration Bill / Voucher',
@@ -1173,7 +1182,8 @@ function getAuthorizedRecipients(user: NonNullable<AuthedRequest['user']>): {
     return { recipients, locations };
   }
 
-  // Manager / Site Staff: strictly Admin accounts + Staff/Workers belonging to THIS manager's assigned locations
+  // Manager / Site Staff: strictly Admin accounts + Staff/Workers assigned to THIS user's Work Orders
+  const assignedWoIds = getUserWorkOrderIds(user.id);
   const assignedLocIds = getManagerLocationIds(user.id);
   const locations =
     assignedLocIds.length > 0
@@ -1206,23 +1216,26 @@ function getAuthorizedRecipients(user: NonNullable<AuthedRequest['user']>): {
     });
   }
 
-  if (assignedLocIds.length > 0) {
-    const placeholders = assignedLocIds.map(() => '?').join(',');
+  if (assignedWoIds.length > 0) {
+    const woPlaceholders = assignedWoIds.map(() => '?').join(',');
 
-    // Co-assigned site staff/managers on the same locations
+    // Co-assigned team members on the SAME assigned Work Orders only
     const siteStaffRows = db
       .prepare(
-        `SELECT u.id, u.full_name, u.email, u.role, u.sub_role, lm.location_id, l.name as location_name
-         FROM location_managers lm
-         JOIN users u ON u.id = lm.manager_id
-         JOIN locations l ON l.id = lm.location_id
-         WHERE lm.location_id IN (${placeholders})
+        `SELECT DISTINCT u.id, u.full_name, u.email, u.role, u.sub_role, c.location_id, l.name as location_name
+         FROM work_order_assignments woa
+         JOIN users u ON u.id = woa.user_id
+         JOIN contracts c ON c.id = woa.contract_id
+         JOIN locations l ON l.id = c.location_id
+         WHERE woa.contract_id IN (${woPlaceholders})
+           AND woa.status = 'Active'
+           AND c.is_deleted = 0
            AND u.is_active = 1
            AND u.id != ?
            AND u.email IS NOT NULL AND TRIM(u.email) != ''
          ORDER BY u.full_name`
       )
-      .all(...assignedLocIds, user.id) as Array<{
+      .all(...assignedWoIds, user.id) as Array<{
       id: number;
       full_name: string;
       email: string;
@@ -1252,19 +1265,20 @@ function getAuthorizedRecipients(user: NonNullable<AuthedRequest['user']>): {
       }
     }
 
-    // Workers / Staff accounts assigned to these locations
+    // Workers / Staff accounts belonging to THIS user's assigned Work Orders only
     const siteWorkerUsers = db
       .prepare(
         `SELECT u.id, u.full_name, u.email, u.role, u.sub_role, w.location_id, l.name as location_name
          FROM users u
          JOIN workers w ON w.id = u.worker_id
          JOIN locations l ON l.id = w.location_id
-         WHERE w.location_id IN (${placeholders})
+         WHERE w.contract_id IN (${woPlaceholders})
+           AND w.is_deleted = 0
            AND u.is_active = 1
            AND u.email IS NOT NULL AND TRIM(u.email) != ''
          ORDER BY u.full_name`
       )
-      .all(...assignedLocIds) as Array<{
+      .all(...assignedWoIds) as Array<{
       id: number;
       full_name: string;
       email: string;

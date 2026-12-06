@@ -2,12 +2,14 @@ import crypto from 'crypto';
 import { Router } from 'express';
 import { checkpointDatabase, db } from '../db.ts';
 import {
-  canAccessLocation,
+  buildWorkOrderScopeSql,
+  canAccessContract,
+  canAccessWorkerRow,
   canViewFullBankDetails,
-  getManagerLocationIds,
   logActivity,
   requireAuth,
   requireRole,
+  resolveContractLocationId,
   type AuthedRequest,
 } from '../auth.ts';
 import { decryptBankSecret, maskAccountNumber } from '../bankCrypto.ts';
@@ -37,18 +39,10 @@ interface StatutoryConfigRow {
   updated_at: string;
 }
 
-function locationScopeSql(req: AuthedRequest, columnAlias: string): { clause: string; params: unknown[] } {
-  const user = req.user!;
-  if (user.role === 'admin') return { clause: '1=1', params: [] };
-  if (user.role === 'manager') {
-    const ids = getManagerLocationIds(user.id);
-    if (ids.length === 0) return { clause: '1=0', params: [] };
-    return {
-      clause: `${columnAlias} IN (${ids.map(() => '?').join(',')})`,
-      params: ids,
-    };
-  }
-  return { clause: '1=0', params: [] };
+function workOrderScopeSql(req: AuthedRequest, contractCol: string): { clause: string; params: unknown[] } {
+  const params: unknown[] = [];
+  const clause = buildWorkOrderScopeSql(req.user!, contractCol, params);
+  return { clause, params };
 }
 
 function getEffectiveStatutoryConfig(locationId: number | null): StatutoryConfigRow {
@@ -100,11 +94,12 @@ function getEffectiveStatutoryConfig(locationId: number | null): StatutoryConfig
 // ================= STATUTORY & IOCL CONFIGURATION =================
 
 payrollIoclRouter.get('/statutory-config', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const locationId = req.query.location_id ? Number(req.query.location_id) : null;
-  if (locationId && !canAccessLocation(req.user!, locationId)) {
-    res.status(403).json({ error: 'Access denied for this location' });
+  const contractId = req.query.contract_id ? Number(req.query.contract_id) : null;
+  if (req.user!.role !== 'admin' && contractId && !canAccessContract(req.user!, contractId)) {
+    res.status(403).json({ error: 'Access denied for this work order' });
     return;
   }
+  const locationId = (contractId ? resolveContractLocationId(contractId) : null) ?? (req.query.location_id ? Number(req.query.location_id) : null);
 
   const effective = getEffectiveStatutoryConfig(locationId);
   const configs =
@@ -239,13 +234,17 @@ payrollIoclRouter.put('/statutory-config', requireAuth, requireRole('admin'), (r
 // ================= MONTHLY RATION DEDUCTIONS & ADVANCE RECOVERY =================
 
 payrollIoclRouter.get('/deductions', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 'wd.location_id');
+  const scope = workOrderScopeSql(req, 'COALESCE(wd.contract_id, w.contract_id)');
   const params: unknown[] = [...scope.params];
   let where = scope.clause;
 
   if (req.query.location_id) {
     where += ' AND wd.location_id = ?';
     params.push(Number(req.query.location_id));
+  }
+  if (req.query.contract_id) {
+    where += ' AND COALESCE(wd.contract_id, w.contract_id) = ?';
+    params.push(Number(req.query.contract_id));
   }
   if (req.query.month) {
     where += ' AND wd.deduction_month = ?';
@@ -274,7 +273,7 @@ payrollIoclRouter.get('/deductions', requireAuth, requireRole('admin', 'manager'
     .all(...params);
 
   // Worker advance & deduction outstanding summary
-  const wScope = locationScopeSql(req, 'w.location_id');
+  const wScope = workOrderScopeSql(req, 'w.contract_id');
   const wParams: unknown[] = [...wScope.params];
   let wExtra = '';
   if (req.query.location_id) {
@@ -358,8 +357,8 @@ payrollIoclRouter.post('/deductions', requireAuth, requireRole('admin', 'manager
     res.status(404).json({ error: 'Worker not found' });
     return;
   }
-  if (!canAccessLocation(req.user!, worker.location_id)) {
-    res.status(403).json({ error: 'Not authorized for this worker location' });
+  if (!canAccessWorkerRow(req.user!, worker)) {
+    res.status(403).json({ error: 'Not authorized: worker is outside your assigned work orders' });
     return;
   }
 
@@ -521,13 +520,17 @@ payrollIoclRouter.post('/deductions/:id/reverse', requireAuth, requireRole('admi
 // ================= AUTOMATIC MONTHLY PAYROLL & WAGE REGISTER =================
 
 payrollIoclRouter.get('/payroll', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 'pr.location_id');
+  const scope = workOrderScopeSql(req, 'pr.contract_id');
   const params: unknown[] = [...scope.params];
   let where = scope.clause;
 
   if (req.query.location_id) {
     where += ' AND pr.location_id = ?';
     params.push(Number(req.query.location_id));
+  }
+  if (req.query.contract_id) {
+    where += ' AND pr.contract_id = ?';
+    params.push(Number(req.query.contract_id));
   }
   if (req.query.month) {
     where += ' AND pr.payroll_month = ?';
@@ -554,10 +557,10 @@ payrollIoclRouter.get('/payroll', requireAuth, requireRole('admin', 'manager'), 
   let adjustments: unknown[] = [];
   const runId = req.query.run_id ? Number(req.query.run_id) : null;
   if (runId) {
-    const targetRun = db.prepare(`SELECT location_id FROM payroll_runs WHERE id = ?`).get(runId) as
-      | { location_id: number }
+    const targetRun = db.prepare(`SELECT location_id, contract_id FROM payroll_runs WHERE id = ?`).get(runId) as
+      | { location_id: number; contract_id: number | null }
       | undefined;
-    if (targetRun && canAccessLocation(req.user!, targetRun.location_id)) {
+    if (targetRun && canAccessContract(req.user!, targetRun.contract_id)) {
       const rawItems = db
         .prepare(
           `SELECT pi.*, w.name as worker_name, w.staff_code, w.mobile, w.work_type,
@@ -630,16 +633,22 @@ payrollIoclRouter.get('/payroll', requireAuth, requireRole('admin', 'manager'), 
 });
 
 payrollIoclRouter.get('/payroll/attendance-readiness', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const locId = Number(req.query.location_id);
   const conId = req.query.contract_id ? Number(req.query.contract_id) : null;
+  let locId = req.query.location_id ? Number(req.query.location_id) : 0;
   const month = typeof req.query.month === 'string' ? req.query.month.trim() : '';
 
-  if (!locId || !/^\d{4}-\d{2}$/.test(month)) {
-    res.status(400).json({ error: 'Valid location_id and month (YYYY-MM) are required.' });
-    return;
+  if (req.user!.role !== 'admin') {
+    if (!conId || !canAccessContract(req.user!, conId)) {
+      res.status(403).json({ error: 'Select one of your assigned Work Orders to check attendance readiness.' });
+      return;
+    }
+    locId = resolveContractLocationId(conId) ?? locId;
+  } else if (conId && !locId) {
+    locId = resolveContractLocationId(conId) ?? locId;
   }
-  if (!canAccessLocation(req.user!, locId)) {
-    res.status(403).json({ error: 'Not authorized to view attendance readiness for this site.' });
+
+  if (!locId || !/^\d{4}-\d{2}$/.test(month)) {
+    res.status(400).json({ error: 'Valid location/work order and month (YYYY-MM) are required.' });
     return;
   }
 
@@ -759,15 +768,21 @@ payrollIoclRouter.get('/payroll/attendance-readiness', requireAuth, requireRole(
 
 payrollIoclRouter.post('/payroll/generate', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
   const { location_id, contract_id = null, payroll_month, worker_allowances = {} } = req.body ?? {};
-  if (!location_id || !payroll_month || !/^\d{4}-\d{2}$/.test(String(payroll_month))) {
-    res.status(400).json({ error: 'Site/Location and valid YYYY-MM payroll month are required' });
-    return;
+  const conId = contract_id ? Number(contract_id) : null;
+  let locId = location_id ? Number(location_id) : 0;
+
+  if (req.user!.role !== 'admin') {
+    if (!conId || !canAccessContract(req.user!, conId)) {
+      res.status(403).json({ error: 'Not authorized: select one of your assigned Work Orders to generate payroll' });
+      return;
+    }
+    locId = resolveContractLocationId(conId) ?? locId;
+  } else if (conId && !locId) {
+    locId = resolveContractLocationId(conId) ?? locId;
   }
 
-  const locId = Number(location_id);
-  const conId = contract_id ? Number(contract_id) : null;
-  if (!canAccessLocation(req.user!, locId)) {
-    res.status(403).json({ error: 'Not authorized to generate payroll for this site' });
+  if (!locId || !payroll_month || !/^\d{4}-\d{2}$/.test(String(payroll_month))) {
+    res.status(400).json({ error: 'Site/Work Order and valid YYYY-MM payroll month are required' });
     return;
   }
 
@@ -1264,7 +1279,7 @@ payrollIoclRouter.get('/payroll/items/:itemId/payslip', requireAuth, (req: Authe
               wba.account_holder_name as bank_account_holder_name,
               wba.account_number_enc as bank_account_number_enc,
               COALESCE(NULLIF(wba.account_number_masked, ''), CASE WHEN NULLIF(pi.account_last4_snapshot, '') IS NOT NULL THEN 'XXXX' || pi.account_last4_snapshot ELSE '' END) as account_number_masked,
-              w.uan_number, w.esic_ip_number,
+              w.uan_number, w.esic_ip_number, w.contract_id as worker_contract_id,
               l.name as location_name, l.address as location_address,
               c.work_order_number, c.client_name
        FROM payroll_items pi
@@ -1283,6 +1298,8 @@ payrollIoclRouter.get('/payroll/items/:itemId/payslip', requireAuth, (req: Authe
         id: number;
         worker_id: number;
         location_id: number;
+        contract_id: number | null;
+        worker_contract_id: number | null;
         status: string;
         bank_account_number_enc?: string | null;
         legacy_bank_account_number?: string | null;
@@ -1307,8 +1324,8 @@ payrollIoclRouter.get('/payroll/items/:itemId/payslip', requireAuth, (req: Authe
       return;
     }
   } else if (user.role === 'manager') {
-    if (!canAccessLocation(user, rawItem.location_id)) {
-      res.status(403).json({ error: 'Access denied for this site' });
+    if (!canAccessContract(user, rawItem.contract_id ?? rawItem.worker_contract_id)) {
+      res.status(403).json({ error: 'Access denied: payslip belongs to an unassigned work order' });
       return;
     }
   }
@@ -1924,17 +1941,23 @@ function buildIoclFormData(params: {
 
 payrollIoclRouter.get('/iocl-forms/preview', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
   const formType = String(req.query.form_type || 'Annexure IV') as IoclFormType;
-  const locationId = Number(req.query.location_id);
   const contractId = req.query.contract_id ? Number(req.query.contract_id) : null;
+  let locationId = req.query.location_id ? Number(req.query.location_id) : 0;
   const workerId = req.query.worker_id ? Number(req.query.worker_id) : null;
   const periodMonth = String(req.query.month || new Date().toISOString().slice(0, 7));
 
-  if (!VALID_IOCL_FORMS.includes(formType) || !locationId || !/^\d{4}-\d{2}$/.test(periodMonth)) {
-    res.status(400).json({ error: 'Valid form_type, location_id, and YYYY-MM month are required' });
-    return;
+  if (req.user!.role !== 'admin') {
+    if (!contractId || !canAccessContract(req.user!, contractId)) {
+      res.status(403).json({ error: 'Access denied: select one of your assigned Work Orders for IOCL forms' });
+      return;
+    }
+    locationId = resolveContractLocationId(contractId) ?? locationId;
+  } else if (contractId && !locationId) {
+    locationId = resolveContractLocationId(contractId) ?? locationId;
   }
-  if (!canAccessLocation(req.user!, locationId)) {
-    res.status(403).json({ error: 'Access denied for this site' });
+
+  if (!VALID_IOCL_FORMS.includes(formType) || !locationId || !/^\d{4}-\d{2}$/.test(periodMonth)) {
+    res.status(400).json({ error: 'Valid form_type, location/work order, and YYYY-MM month are required' });
     return;
   }
 
@@ -1943,7 +1966,7 @@ payrollIoclRouter.get('/iocl-forms/preview', requireAuth, requireRole('admin', '
 });
 
 payrollIoclRouter.get('/iocl-forms/history', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 's.location_id');
+  const scope = workOrderScopeSql(req, 's.contract_id');
   const submissions = db
     .prepare(
       `SELECT s.*, l.name as location_name, c.work_order_number,

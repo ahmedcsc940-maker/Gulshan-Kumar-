@@ -1,8 +1,9 @@
 import { Router } from 'express';
 import { db } from '../db.ts';
 import {
-  canAccessLocation,
-  getManagerLocationIds,
+  buildWorkOrderScopeSql,
+  canAccessContract,
+  canAccessWorkerRow,
   logActivity,
   requireAuth,
   requireRole,
@@ -44,18 +45,10 @@ function enumerateDatesInclusive(fromDate: string, toDate: string): string[] {
   return out;
 }
 
-function locationScopeSql(req: AuthedRequest, columnAlias: string): { clause: string; params: unknown[] } {
-  const user = req.user!;
-  if (user.role === 'admin') return { clause: '1=1', params: [] };
-  if (user.role === 'manager') {
-    const ids = getManagerLocationIds(user.id);
-    if (ids.length === 0) return { clause: '1=0', params: [] };
-    return {
-      clause: `${columnAlias} IN (${ids.map(() => '?').join(',')})`,
-      params: ids,
-    };
-  }
-  return { clause: '1=0', params: [] };
+function workOrderScopeSql(req: AuthedRequest, contractCol: string): { clause: string; params: unknown[] } {
+  const params: unknown[] = [];
+  const clause = buildWorkOrderScopeSql(req.user!, contractCol, params);
+  return { clause, params };
 }
 
 function syncApprovedLeaveToAttendance(opts: {
@@ -154,7 +147,7 @@ function syncApprovedLeaveToAttendance(opts: {
 // ================= LEAVE REQUESTS: LIST & SUMMARY =================
 
 leaveRequestsRouter.get('/leave-requests/pending-count', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const scope = locationScopeSql(req, 'lr.location_id');
+  const scope = workOrderScopeSql(req, 'w.contract_id');
   const row = db
     .prepare(
       `SELECT COUNT(*) as cnt
@@ -182,7 +175,7 @@ leaveRequestsRouter.get('/leave-requests', requireAuth, (req: AuthedRequest, res
     where += ' AND lr.worker_id = ?';
     params.push(user.worker_id);
   } else {
-    const scope = locationScopeSql(req, 'lr.location_id');
+    const scope = workOrderScopeSql(req, 'w.contract_id');
     where += ` AND ${scope.clause}`;
     params.push(...scope.params);
   }
@@ -194,6 +187,10 @@ leaveRequestsRouter.get('/leave-requests', requireAuth, (req: AuthedRequest, res
   if (req.query.location_id && user.role !== 'staff') {
     where += ' AND lr.location_id = ?';
     params.push(Number(req.query.location_id));
+  }
+  if (req.query.contract_id && user.role !== 'staff') {
+    where += ' AND w.contract_id = ?';
+    params.push(Number(req.query.contract_id));
   }
   if (req.query.worker_id && user.role !== 'staff') {
     where += ' AND lr.worker_id = ?';
@@ -351,8 +348,8 @@ leaveRequestsRouter.post('/leave-requests', requireAuth, (req: AuthedRequest, re
     res.status(404).json({ error: 'Worker not found' });
     return;
   }
-  if (user.role === 'manager' && !canAccessLocation(user, worker.location_id)) {
-    res.status(403).json({ error: 'You are not authorized to record leave for workers at this location' });
+  if (user.role === 'manager' && !canAccessWorkerRow(user, worker)) {
+    res.status(403).json({ error: 'You are not authorized to record leave for workers outside your assigned work orders' });
     return;
   }
 
@@ -485,8 +482,8 @@ leaveRequestsRouter.patch('/leave-requests/:id/review', requireAuth, requireRole
     res.status(404).json({ error: 'Leave request not found' });
     return;
   }
-  if (!canAccessLocation(req.user!, leave.location_id)) {
-    res.status(403).json({ error: 'Access denied for this site location' });
+  if (!canAccessContract(req.user!, leave.contract_id)) {
+    res.status(403).json({ error: 'Access denied: worker is outside your assigned work orders' });
     return;
   }
   if (leave.status !== 'Pending') {
@@ -564,7 +561,7 @@ leaveRequestsRouter.post('/leave-requests/:id/cancel', requireAuth, (req: Authed
 
   const leave = db
     .prepare(
-      `SELECT lr.*, w.name as worker_name
+      `SELECT lr.*, w.name as worker_name, w.contract_id
        FROM worker_leave_requests lr
        JOIN workers w ON w.id = lr.worker_id
        WHERE lr.id = ? AND lr.is_deleted = 0`
@@ -574,6 +571,7 @@ leaveRequestsRouter.post('/leave-requests/:id/cancel', requireAuth, (req: Authed
         id: number;
         worker_id: number;
         location_id: number;
+        contract_id: number | null;
         from_date: string;
         to_date: string;
         status: string;
@@ -598,8 +596,8 @@ leaveRequestsRouter.post('/leave-requests/:id/cancel', requireAuth, (req: Authed
       return;
     }
   } else {
-    if (!canAccessLocation(user, leave.location_id)) {
-      res.status(403).json({ error: 'Access denied for this site location' });
+    if (!canAccessContract(user, leave.contract_id)) {
+      res.status(403).json({ error: 'Access denied: worker is outside your assigned work orders' });
       return;
     }
     if (leave.status !== 'Pending' && leave.status !== 'Approved') {
@@ -687,10 +685,6 @@ leaveRequestsRouter.post('/workers/:id/mark-left', requireAuth, requireRole('adm
     res.status(404).json({ error: 'Worker not found' });
     return;
   }
-  if (!canAccessLocation(req.user!, worker.location_id)) {
-    res.status(403).json({ error: 'Access denied for this site location' });
-    return;
-  }
 
   const leavingDate = String(req.body?.leaving_date || new Date().toISOString().slice(0, 10)).trim();
   const exitReason = String(req.body?.exit_reason || '').trim().slice(0, 400);
@@ -733,10 +727,6 @@ leaveRequestsRouter.post('/workers/:id/rejoin', requireAuth, requireRole('admin'
 
   if (!worker) {
     res.status(404).json({ error: 'Worker not found' });
-    return;
-  }
-  if (!canAccessLocation(req.user!, worker.location_id)) {
-    res.status(403).json({ error: 'Access denied for this site location' });
     return;
   }
 

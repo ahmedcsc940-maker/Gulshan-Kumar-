@@ -4,7 +4,6 @@ import { db } from '../db.ts';
 import {
   buildScopeFilterSql,
   canAccessContract,
-  canAccessLocation,
   hasGranularPermission,
   logActivity,
   requireAuth,

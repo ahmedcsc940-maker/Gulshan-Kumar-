@@ -820,6 +820,69 @@ export function buildScopeFilterSql(
   return `${locCol} IN (${locPlaceholders})`;
 }
 
+/**
+ * Strictly scopes a SQL query to the non-admin user's assigned Work Orders ONLY.
+ * Never falls back to location_id — prevents any leakage between Work Orders at the same location.
+ */
+export function buildWorkOrderScopeSql(
+  user: AuthUser,
+  contractExpr: string,
+  paramsOut: unknown[]
+): string {
+  if (user.role === 'admin') return '1 = 1';
+  if (user.role !== 'manager') return '1 = 0';
+  const allowedWos = getUserWorkOrderIds(user.id);
+  if (allowedWos.length === 0) return '1 = 0';
+  const ph = allowedWos.map(() => '?').join(',');
+  paramsOut.push(...allowedWos);
+  return `${contractExpr} IN (${ph})`;
+}
+
+/**
+ * Checks whether the authenticated user can access a specific worker row strictly by assigned Work Order.
+ */
+export function canAccessWorkerRow(
+  user: AuthUser,
+  worker: { id?: number; contract_id?: number | null } | null | undefined
+): boolean {
+  if (user.role === 'admin') return true;
+  if (!worker) return false;
+  if (user.role === 'staff') {
+    return Boolean(user.worker_id && worker.id && Number(worker.id) === Number(user.worker_id));
+  }
+  if (user.role === 'manager') {
+    return canAccessContract(user, worker.contract_id);
+  }
+  return false;
+}
+
+export function canAccessWorker(user: AuthUser, workerId: number | null | undefined): boolean {
+  if (user.role === 'admin') return true;
+  if (!workerId) return false;
+  const wid = Number(workerId);
+  if (!Number.isFinite(wid) || wid <= 0) return false;
+  if (user.role === 'staff') {
+    return Boolean(user.worker_id && Number(user.worker_id) === wid);
+  }
+  if (user.role === 'manager') {
+    const worker = db
+      .prepare(`SELECT id, contract_id FROM workers WHERE id = ?`)
+      .get(wid) as { id: number; contract_id: number | null } | undefined;
+    return canAccessWorkerRow(user, worker);
+  }
+  return false;
+}
+
+export function resolveContractLocationId(contractId: number | null | undefined): number | null {
+  if (!contractId) return null;
+  const cid = Number(contractId);
+  if (!Number.isFinite(cid) || cid <= 0) return null;
+  const row = db
+    .prepare(`SELECT location_id FROM contracts WHERE id = ? AND is_deleted = 0`)
+    .get(cid) as { location_id: number } | undefined;
+  return row ? Number(row.location_id) : null;
+}
+
 export function generateNextStaffCode(): string {
   const year = new Date().getFullYear();
   const row = db

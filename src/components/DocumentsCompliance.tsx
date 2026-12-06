@@ -398,9 +398,9 @@ export function HrDocumentsModule({ user }: { user: AuthUser }) {
 
   function resetFormDefaults() {
     setForm({
-      location_id: '',
+      location_id: !isAdmin && contracts[0] ? String(contracts[0].location_id) : '',
       manual_location: '',
-      contract_id: '',
+      contract_id: !isAdmin && contracts[0] ? String(contracts[0].id) : '',
       manual_work_order: '',
       doc_month: String(now.getMonth() + 1),
       doc_year: String(now.getFullYear()),

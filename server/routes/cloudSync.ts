@@ -14,7 +14,7 @@ import {
   setServerSyncState,
 } from '../db.ts';
 import {
-  getManagerLocationIds,
+  getUserWorkOrderIds,
   logActivity,
   requireAuth,
   requireRole,
@@ -203,7 +203,7 @@ function sanitizeFieldsForFirestore(row: Record<string, unknown>): Record<string
   return out;
 }
 
-function buildExportRecords(requestedTables?: string[], managerLocationIds?: number[]) {
+function buildExportRecords(requestedTables?: string[], managerWorkOrderIds?: number[]) {
   const existingTableSet = new Set(
     (
       db
@@ -218,6 +218,26 @@ function buildExportRecords(requestedTables?: string[], managerLocationIds?: num
       : BACKUP_DATA_TABLES
   ).filter((t) => existingTableSet.has(t));
 
+  let allowedWoSet: Set<number> | null = null;
+  let allowedWorkerSet: Set<number> | null = null;
+  let allowedLocSet: Set<number> | null = null;
+  if (managerWorkOrderIds) {
+    allowedWoSet = new Set(managerWorkOrderIds);
+    allowedWorkerSet = new Set<number>();
+    allowedLocSet = new Set<number>();
+    if (managerWorkOrderIds.length > 0) {
+      const ph = managerWorkOrderIds.map(() => '?').join(',');
+      const workerRows = db
+        .prepare(`SELECT id FROM workers WHERE contract_id IN (${ph})`)
+        .all(...managerWorkOrderIds) as Array<{ id: number }>;
+      for (const w of workerRows) allowedWorkerSet.add(Number(w.id));
+      const locRows = db
+        .prepare(`SELECT DISTINCT location_id FROM contracts WHERE id IN (${ph}) AND is_deleted = 0`)
+        .all(...managerWorkOrderIds) as Array<{ location_id: number }>;
+      for (const l of locRows) allowedLocSet.add(Number(l.location_id));
+    }
+  }
+
   const records: Array<{
     recordKey: string;
     tableName: string;
@@ -229,22 +249,26 @@ function buildExportRecords(requestedTables?: string[], managerLocationIds?: num
   }> = [];
 
   for (const table of tablesToExport) {
-    // Non-admin managers only export tables scoped to their assigned locations (never users/email_settings)
-    if (managerLocationIds) {
+    // Non-admin managers only export tables strictly scoped to their assigned Work Orders (never users/email_settings/activity_logs)
+    if (allowedWoSet) {
       if (table === 'users' || table === 'email_settings' || table === 'activity_logs') continue;
     }
 
     const cols = (db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>).map((c) => c.name);
     let rows = db.prepare(`SELECT * FROM "${table}"`).all() as Array<Record<string, unknown>>;
 
-    if (managerLocationIds && cols.includes('location_id')) {
-      const allowed = new Set(managerLocationIds);
-      rows = rows.filter((r) => r.location_id !== null && allowed.has(Number(r.location_id)));
-    } else if (managerLocationIds && table === 'locations') {
-      const allowed = new Set(managerLocationIds);
-      rows = rows.filter((r) => allowed.has(Number(r.id)));
-    } else if (managerLocationIds) {
-      continue;
+    if (allowedWoSet) {
+      if (table === 'contracts') {
+        rows = rows.filter((r) => allowedWoSet!.has(Number(r.id)));
+      } else if (table === 'locations') {
+        rows = rows.filter((r) => allowedLocSet!.has(Number(r.id)));
+      } else if (cols.includes('contract_id')) {
+        rows = rows.filter((r) => r.contract_id !== null && allowedWoSet!.has(Number(r.contract_id)));
+      } else if (cols.includes('worker_id')) {
+        rows = rows.filter((r) => r.worker_id !== null && allowedWorkerSet!.has(Number(r.worker_id)));
+      } else {
+        continue;
+      }
     }
 
     for (const row of rows) {
@@ -266,13 +290,13 @@ function buildExportRecords(requestedTables?: string[], managerLocationIds?: num
   return records;
 }
 
-// 1. Export live SQLite records for cloud persistence (Admin: all 33 tables; Manager: assigned-site tables)
+// 1. Export live SQLite records for cloud persistence (Admin: all tables; Manager: strictly assigned Work Order records)
 cloudSyncRouter.get('/sync/export', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res: Response) => {
   const rawTables = typeof req.query.tables === 'string' ? req.query.tables.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
-  const managerLocs = req.user!.role === 'manager' ? getManagerLocationIds(req.user!.id) : undefined;
+  const managerWoIds = req.user!.role === 'manager' ? getUserWorkOrderIds(req.user!.id) : undefined;
 
   checkpointDatabase();
-  const records = buildExportRecords(rawTables, managerLocs);
+  const records = buildExportRecords(rawTables, managerWoIds);
   const summary = getDatabaseVerificationSummary(db);
 
   res.json({

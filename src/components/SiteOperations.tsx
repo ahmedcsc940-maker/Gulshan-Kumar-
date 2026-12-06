@@ -1281,9 +1281,14 @@ export function MaterialsModule({ isAdmin = false, user }: { isAdmin?: boolean; 
             onClick={() => {
               setEditing(null);
               setForm({
-                location_id: locations[0] ? String(locations[0].id) : '',
+                location_id:
+                  !isAdmin && contracts[0]
+                    ? String(contracts[0].location_id)
+                    : locations[0]
+                      ? String(locations[0].id)
+                      : '',
                 destination_location_id: locations[1] ? String(locations[1].id) : '',
-                contract_id: '',
+                contract_id: !isAdmin && contracts[0] ? String(contracts[0].id) : '',
                 entry_type: 'Inward',
                 description: '',
                 quantity: '',

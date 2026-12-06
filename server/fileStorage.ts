@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import multer from 'multer';
 import { checkpointDatabase, db, UPLOADS_BACKUP_DIR, UPLOADS_DIR } from './db.ts';
-import { canAccessLocation, isSupervisorUser, logActivity, type AuthUser } from './auth.ts';
+import { canAccessContract, isSupervisorUser, logActivity, type AuthUser } from './auth.ts';
 
 const MIME_BY_EXT: Record<string, string> = {
   '.pdf': 'application/pdf',
@@ -250,17 +250,53 @@ export function resolveAuthorizedFile(
         return { error: 'Access denied: Supervisors cannot download private worker KYC or bank passbook documents.', status: 403 };
       }
       const worker = db
-        .prepare(`SELECT location_id FROM workers WHERE id = ?`)
-        .get(record.worker_id) as { location_id: number } | undefined;
-      if (!worker || !canAccessLocation(user, worker.location_id)) {
-        return { error: 'You do not have access to this worker document', status: 403 };
+        .prepare(`SELECT contract_id FROM workers WHERE id = ?`)
+        .get(record.worker_id) as { contract_id: number | null } | undefined;
+      if (!worker || !canAccessContract(user, worker.contract_id)) {
+        return { error: 'You do not have access to this worker document (outside your assigned work orders)', status: 403 };
       }
-    } else if (record.location_id) {
-      if (!canAccessLocation(user, record.location_id)) {
-        return { error: 'You do not have access to files for this location', status: 403 };
+    } else if (record.contract_id) {
+      if (!canAccessContract(user, record.contract_id)) {
+        return { error: 'You do not have access to files outside your assigned work orders', status: 403 };
       }
-    } else if (record.uploaded_by !== user.id) {
-      return { error: 'Access denied to this file', status: 403 };
+    } else {
+      // Legacy files without direct contract_id: resolve via owning work-order record; NEVER grant access by location alone
+      const linkedRows = [
+        db.prepare(`SELECT contract_id FROM expenses WHERE receipt_file_id = ? AND contract_id IS NOT NULL LIMIT 1`).get(record.id),
+        db.prepare(`SELECT contract_id FROM daily_credits WHERE receipt_file_id = ? AND contract_id IS NOT NULL LIMIT 1`).get(record.id),
+        db.prepare(`SELECT contract_id FROM ra_bills WHERE file_id = ? AND contract_id IS NOT NULL LIMIT 1`).get(record.id),
+        db.prepare(`SELECT contract_id FROM hr_documents WHERE file_id = ? AND contract_id IS NOT NULL LIMIT 1`).get(record.id),
+        db.prepare(`SELECT contract_id FROM measurement_files WHERE file_id = ? AND contract_id IS NOT NULL LIMIT 1`).get(record.id),
+        db.prepare(`SELECT contract_id FROM ration_files WHERE file_id = ? AND contract_id IS NOT NULL LIMIT 1`).get(record.id),
+      ] as Array<{ contract_id: number | null } | undefined>;
+
+      const linkedContractIds = linkedRows
+        .map((r) => r?.contract_id)
+        .filter((cid): cid is number => typeof cid === 'number' && cid > 0);
+
+      if (linkedContractIds.length > 0) {
+        if (!linkedContractIds.some((cid) => canAccessContract(user, cid))) {
+          return { error: 'You do not have access to files outside your assigned work orders', status: 403 };
+        }
+      } else if (record.module === 'bank_statement') {
+        const bankContracts = db
+          .prepare(
+            `SELECT DISTINCT bt.contract_id
+             FROM bank_transactions bt
+             JOIN bank_uploads bu ON bu.id = bt.upload_id
+             WHERE bu.file_id = ? AND bt.contract_id IS NOT NULL`
+          )
+          .all(record.id) as Array<{ contract_id: number }>;
+        if (bankContracts.length > 0) {
+          if (!bankContracts.some((r) => canAccessContract(user, r.contract_id))) {
+            return { error: 'You do not have access to this bank statement', status: 403 };
+          }
+        } else if (record.uploaded_by !== user.id) {
+          return { error: 'Access denied to this bank statement', status: 403 };
+        }
+      } else if (record.uploaded_by !== user.id) {
+        return { error: 'Access denied to this file', status: 403 };
+      }
     }
   } else if (user.role === 'staff') {
     if (record.module !== 'worker_document' || !user.worker_id || record.worker_id !== user.worker_id) {

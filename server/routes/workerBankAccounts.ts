@@ -3,9 +3,10 @@ import multer from 'multer';
 import { Router, type Response } from 'express';
 import { checkpointDatabase, db } from '../db.ts';
 import {
-  canAccessLocation,
+  buildWorkOrderScopeSql,
+  canAccessWorker,
+  canAccessWorkerRow,
   canViewFullBankDetails,
-  getManagerLocationIds,
   isSupervisorUser,
   logActivity,
   requireAuth,
@@ -13,18 +14,10 @@ import {
   type AuthedRequest,
 } from '../auth.ts';
 
-function locationScopeSql(req: AuthedRequest, columnAlias: string): { clause: string; params: unknown[] } {
-  const user = req.user!;
-  if (user.role === 'admin') return { clause: '1=1', params: [] };
-  if (user.role === 'manager') {
-    const ids = getManagerLocationIds(user.id);
-    if (ids.length === 0) return { clause: '1=0', params: [] };
-    return {
-      clause: `${columnAlias} IN (${ids.map(() => '?').join(',')})`,
-      params: ids,
-    };
-  }
-  return { clause: '1=0', params: [] };
+function workOrderScopeSql(req: AuthedRequest, contractCol: string): { clause: string; params: unknown[] } {
+  const params: unknown[] = [];
+  const clause = buildWorkOrderScopeSql(req.user!, contractCol, params);
+  return { clause, params };
 }
 import { savePrivateFile } from '../fileStorage.ts';
 import {
@@ -250,18 +243,17 @@ workerBankAccountsRouter.get(
       // non-fatal backfill guard
     }
 
-    const scope = locationScopeSql(req, 'w.location_id');
+    const scope = workOrderScopeSql(req, 'w.contract_id');
     const params: unknown[] = [...scope.params];
     let extra = '';
 
     if (req.query.location_id) {
-      const reqLoc = Number(req.query.location_id);
-      if (!canAccessLocation(req.user!, reqLoc)) {
-        res.status(403).json({ error: 'Access denied for the requested site/location.' });
-        return;
-      }
       extra += ' AND w.location_id = ?';
-      params.push(reqLoc);
+      params.push(Number(req.query.location_id));
+    }
+    if (req.query.contract_id) {
+      extra += ' AND w.contract_id = ?';
+      params.push(Number(req.query.contract_id));
     }
 
     const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
@@ -421,7 +413,7 @@ workerBankAccountsRouter.get(
     const worker = db
       .prepare(
         `SELECT w.id, COALESCE(NULLIF(w.staff_code, ''), 'W-' || w.id) as staff_code,
-                w.name, w.mobile, w.designation, w.work_type, w.location_id,
+                w.name, w.mobile, w.designation, w.work_type, w.location_id, w.contract_id,
                 l.name as location_name, c.work_order_number
          FROM workers w
          JOIN locations l ON l.id = w.location_id
@@ -437,6 +429,7 @@ workerBankAccountsRouter.get(
           designation: string;
           work_type: string;
           location_id: number;
+          contract_id: number | null;
           location_name: string;
           work_order_number: string | null;
         }
@@ -446,8 +439,8 @@ workerBankAccountsRouter.get(
       res.status(404).json({ error: 'Worker not found' });
       return;
     }
-    if (!canAccessLocation(req.user!, worker.location_id)) {
-      res.status(403).json({ error: 'Not authorized to access workers outside your assigned locations.' });
+    if (!canAccessWorkerRow(req.user!, worker)) {
+      res.status(403).json({ error: 'Not authorized to access workers outside your assigned work orders.' });
       return;
     }
 
@@ -567,8 +560,8 @@ workerBankAccountsRouter.post(
       res.status(404).json({ error: 'Worker not found' });
       return;
     }
-    if (!canAccessLocation(req.user!, worker.location_id)) {
-      res.status(403).json({ error: 'Not authorized to manage bank details for workers outside your assigned locations.' });
+    if (!canAccessWorkerRow(req.user!, worker)) {
+      res.status(403).json({ error: 'Not authorized to manage bank details for workers outside your assigned work orders.' });
       return;
     }
 
@@ -1118,8 +1111,8 @@ workerBankAccountsRouter.get(
       res.status(404).json({ error: 'Bank account record not found' });
       return;
     }
-    if (!canAccessLocation(req.user!, bankRow.location_id)) {
-      res.status(403).json({ error: 'Access denied for this location.' });
+    if (!canAccessWorker(req.user!, bankRow.worker_id)) {
+      res.status(403).json({ error: 'Access denied: worker is outside your assigned work orders.' });
       return;
     }
 
@@ -1153,18 +1146,17 @@ workerBankAccountsRouter.get(
       // non-fatal
     }
 
-    const scope = locationScopeSql(req, 'w.location_id');
+    const scope = workOrderScopeSql(req, 'w.contract_id');
     const params: unknown[] = [...scope.params];
     let extra = '';
 
     if (req.query.location_id) {
-      const reqLoc = Number(req.query.location_id);
-      if (!canAccessLocation(req.user!, reqLoc)) {
-        res.status(403).json({ error: 'Access denied for the requested site/location.' });
-        return;
-      }
       extra += ' AND w.location_id = ?';
-      params.push(reqLoc);
+      params.push(Number(req.query.location_id));
+    }
+    if (req.query.contract_id) {
+      extra += ' AND w.contract_id = ?';
+      params.push(Number(req.query.contract_id));
     }
 
     const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
@@ -1356,8 +1348,8 @@ workerBankAccountsRouter.post(
       res.status(404).json({ error: 'Bank account record not found.' });
       return;
     }
-    if (!canAccessLocation(req.user!, existing.location_id)) {
-      res.status(403).json({ error: 'Access denied for this worker location.' });
+    if (!canAccessWorker(req.user!, existing.worker_id)) {
+      res.status(403).json({ error: 'Access denied: worker is outside your assigned work orders.' });
       return;
     }
 
@@ -1421,8 +1413,8 @@ workerBankAccountsRouter.post(
       res.status(404).json({ error: 'Bank account record not found.' });
       return;
     }
-    if (!canAccessLocation(req.user!, existing.location_id)) {
-      res.status(403).json({ error: 'Access denied for this worker location.' });
+    if (!canAccessWorker(req.user!, existing.worker_id)) {
+      res.status(403).json({ error: 'Access denied: worker is outside your assigned work orders.' });
       return;
     }
 

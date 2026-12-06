@@ -544,8 +544,8 @@ export function ExpensesModule({
   async function handleOcrFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (!isAdmin && !ocrLocationId) {
-      setError('Staff must select an assigned site before extracting expenses from a PDF.');
+    if (!isAdmin && !ocrContractId) {
+      setError('Please select an assigned Work Order before extracting expenses from a PDF.');
       e.target.value = '';
       return;
     }
@@ -555,6 +555,7 @@ export function ExpensesModule({
       const fd = new FormData();
       fd.append('file', file);
       if (ocrLocationId) fd.append('location_id', ocrLocationId);
+      if (ocrContractId) fd.append('contract_id', ocrContractId);
       const res = await apiFetch<{
         file_id: string;
         original_filename: string;
@@ -769,8 +770,13 @@ export function ExpensesModule({
                 <button
                   type="button"
                   onClick={() => {
-                    setOcrLocationId(locations[0] ? String(locations[0].id) : '');
-                    setOcrContractId('');
+                    if (!isAdmin && contracts[0]) {
+                      setOcrLocationId(String(contracts[0].location_id));
+                      setOcrContractId(String(contracts[0].id));
+                    } else {
+                      setOcrLocationId(locations[0] ? String(locations[0].id) : '');
+                      setOcrContractId('');
+                    }
                     setOcrResult(null);
                     setOcrOpen(true);
                   }}
@@ -1735,13 +1741,18 @@ export function ExpensesModule({
               </select>
             </div>
             <div>
-              <label className={labelCls}>Work Order (Optional)</label>
+              <label className={labelCls}>Work Order {!isAdmin ? '(Required)' : '(Optional)'}</label>
               <select
                 value={ocrContractId}
-                onChange={(e) => setOcrContractId(e.target.value)}
+                onChange={(e) => {
+                  const cid = e.target.value;
+                  setOcrContractId(cid);
+                  const matched = contracts.find((c) => String(c.id) === cid);
+                  if (matched) setOcrLocationId(String(matched.location_id));
+                }}
                 className={inputCls}
               >
-                <option value="">-- Site-Level --</option>
+                {isAdmin ? <option value="">-- Site-Level --</option> : <option value="">Select Assigned Work Order</option>}
                 {contracts
                   .filter((c) => !ocrLocationId || c.location_id === Number(ocrLocationId))
                   .map((c) => (
@@ -1759,7 +1770,7 @@ export function ExpensesModule({
                   type="file"
                   accept=".pdf,.jpg,.jpeg,.png,.webp,.csv,.xlsx,.xls"
                   onChange={handleOcrFileUpload}
-                  disabled={ocrExtracting || (!isAdmin && !ocrLocationId)}
+                  disabled={ocrExtracting || (!isAdmin && !ocrContractId)}
                   className="hidden"
                 />
               </label>
@@ -2145,6 +2156,7 @@ export function BankStatementsModule({ user }: { user: AuthUser }) {
   // Upload options
   const [bankAccount, setBankAccount] = useState('');
   const [defaultLocationId, setDefaultLocationId] = useState('');
+  const [defaultContractId, setDefaultContractId] = useState('');
 
   const [preview, setPreview] = useState<{
     file_id: string;
@@ -2152,6 +2164,7 @@ export function BankStatementsModule({ user }: { user: AuthUser }) {
     file_type: string;
     bank_account?: string;
     location_id?: number | null;
+    contract_id?: number | null;
     rows: PreviewBankRow[];
     balance_validation?: {
       opening_balance: number | null;
@@ -2187,9 +2200,13 @@ export function BankStatementsModule({ user }: { user: AuthUser }) {
       ]);
       setTransactions(bRes.transactions || []);
       const locs = lRes.locations || [];
+      const cons = cRes.contracts || [];
       setLocations(locs);
-      setContracts(cRes.contracts || []);
-      if (!isAdmin && !defaultLocationId && locs.length > 0) {
+      setContracts(cons);
+      if (!isAdmin && !defaultContractId && cons.length > 0) {
+        setDefaultContractId(String(cons[0].id));
+        setDefaultLocationId(String(cons[0].location_id));
+      } else if (!isAdmin && !defaultLocationId && locs.length > 0) {
         setDefaultLocationId(String(locs[0].id));
       }
     } catch (err: unknown) {
@@ -2206,8 +2223,8 @@ export function BankStatementsModule({ user }: { user: AuthUser }) {
   async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (!isAdmin && !defaultLocationId) {
-      setError('Staff must select an assigned Site / Location before uploading a bank statement.');
+    if (!isAdmin && !defaultContractId) {
+      setError('Please select an assigned Work Order before uploading a bank statement.');
       e.target.value = '';
       return;
     }
@@ -2219,6 +2236,7 @@ export function BankStatementsModule({ user }: { user: AuthUser }) {
       fd.append('statement', file);
       if (bankAccount.trim()) fd.append('bank_account', bankAccount.trim());
       if (defaultLocationId) fd.append('location_id', defaultLocationId);
+      if (defaultContractId) fd.append('contract_id', defaultContractId);
 
       const res = await apiFetch<NonNullable<typeof preview>>('/api/bank-statements/preview', {
         method: 'POST',
@@ -2250,6 +2268,7 @@ export function BankStatementsModule({ user }: { user: AuthUser }) {
           file_type: preview.file_type,
           bank_account: preview.bank_account || bankAccount.trim(),
           location_id: preview.location_id || (defaultLocationId ? Number(defaultLocationId) : null),
+          contract_id: preview.contract_id || (defaultContractId ? Number(defaultContractId) : null),
           rows: preview.rows,
         },
       });
@@ -2390,11 +2409,16 @@ export function BankStatementsModule({ user }: { user: AuthUser }) {
         </div>
         <div className="flex-1">
           <label className={labelCls}>
-            Default Site / Location {!isAdmin ? '(Required for Staff)' : '(Optional)'}
+            Default Site / Location {!isAdmin ? '(From Work Order)' : '(Optional)'}
           </label>
           <select
             value={defaultLocationId}
-            onChange={(e) => setDefaultLocationId(e.target.value)}
+            onChange={(e) => {
+              const nextLoc = e.target.value;
+              setDefaultLocationId(nextLoc);
+              const matched = contracts.find((c) => String(c.location_id) === nextLoc);
+              if (!isAdmin) setDefaultContractId(matched ? String(matched.id) : '');
+            }}
             className={inputCls}
           >
             {isAdmin && <option value="">-- Company General / Allocate per Row --</option>}
@@ -2406,6 +2430,31 @@ export function BankStatementsModule({ user }: { user: AuthUser }) {
             ))}
           </select>
         </div>
+        <div className="flex-1">
+          <label className={labelCls}>
+            Work Order {!isAdmin ? '(Required)' : '(Optional)'}
+          </label>
+          <select
+            value={defaultContractId}
+            onChange={(e) => {
+              const cid = e.target.value;
+              setDefaultContractId(cid);
+              const matched = contracts.find((c) => String(c.id) === cid);
+              if (matched) setDefaultLocationId(String(matched.location_id));
+            }}
+            className={inputCls}
+          >
+            {isAdmin && <option value="">-- Optional Work Order --</option>}
+            {!isAdmin && contracts.length === 0 && <option value="">No Work Orders assigned</option>}
+            {contracts
+              .filter((c) => !defaultLocationId || String(c.location_id) === defaultLocationId)
+              .map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.work_order_number}
+                </option>
+              ))}
+          </select>
+        </div>
         <div>
           <label className={`${primaryBtnCls} cursor-pointer w-full lg:w-auto`}>
             <Upload className="w-4 h-4" />
@@ -2414,7 +2463,7 @@ export function BankStatementsModule({ user }: { user: AuthUser }) {
               type="file"
               accept=".pdf,.xls,.xlsx,.csv"
               onChange={handleFileSelect}
-              disabled={uploading || (!isAdmin && !defaultLocationId)}
+              disabled={uploading || (!isAdmin && !defaultContractId)}
               className="hidden"
             />
           </label>

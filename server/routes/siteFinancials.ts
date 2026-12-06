@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import { db } from '../db.ts';
 import {
-  canAccessLocation,
-  getManagerLocationIds,
+  buildWorkOrderScopeSql,
+  canAccessContract,
   logActivity,
   requireAuth,
   requireRole,
@@ -132,21 +132,21 @@ siteFinancialsRouter.get('/customer-receipts', requireAuth, requireRole('admin',
   let where = '1=1';
 
   if (user.role === 'manager') {
-    const ids = getManagerLocationIds(user.id);
-    if (ids.length === 0) {
-      res.json({ receipts: [] });
-      return;
-    }
-    where += ` AND cr.location_id IN (${ids.map(() => '?').join(',')})`;
-    params.push(...ids);
+    const woSql = buildWorkOrderScopeSql(user, 'cr.contract_id', params);
+    where += ` AND ${woSql}`;
   }
   if (req.query.location_id) {
     where += ' AND cr.location_id = ?';
     params.push(Number(req.query.location_id));
   }
   if (req.query.contract_id) {
+    const reqConId = Number(req.query.contract_id);
+    if (user.role === 'manager' && !canAccessContract(user, reqConId)) {
+      res.json({ receipts: [] });
+      return;
+    }
     where += ' AND cr.contract_id = ?';
-    params.push(Number(req.query.contract_id));
+    params.push(reqConId);
   }
 
   const receipts = db
@@ -279,20 +279,23 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
   const bankAccount = typeof req.query.bank_account === 'string' ? req.query.bank_account : '';
   const approvalStatus = typeof req.query.status === 'string' ? req.query.status : '';
 
-  if (mode === 'site' && siteId && !canAccessLocation(user, siteId)) {
-    res.status(403).json({ error: 'You do not have access to this site' });
+  if (!isAdmin && contractId && !canAccessContract(user, contractId)) {
+    res.status(403).json({ error: 'You do not have access to this work order' });
     return;
   }
 
-  const allowedSiteIds = isAdmin ? null : getManagerLocationIds(user.id);
-  const siteClause = (col: string) => {
-    if (mode === 'site' && siteId) return { clause: `${col} = ?`, params: [siteId] as unknown[] };
-    if (isAdmin) return { clause: '1=1', params: [] as unknown[] };
-    if (!allowedSiteIds || allowedSiteIds.length === 0) return { clause: '1=0', params: [] as unknown[] };
-    return {
-      clause: `${col} IN (${allowedSiteIds.map(() => '?').join(',')})`,
-      params: [...allowedSiteIds] as unknown[],
-    };
+  const woClause = (contractCol: string, locCol: string) => {
+    const p: unknown[] = [];
+    if (isAdmin) {
+      if (mode === 'site' && siteId) return { clause: `${locCol} = ?`, params: [siteId] as unknown[] };
+      return { clause: '1=1', params: [] as unknown[] };
+    }
+    const woSql = buildWorkOrderScopeSql(user, contractCol, p);
+    if (mode === 'site' && siteId) {
+      p.push(siteId);
+      return { clause: `(${woSql}) AND ${locCol} = ?`, params: p };
+    }
+    return { clause: woSql, params: p };
   };
 
   const dateFilter = (col: string, params: unknown[]) => {
@@ -309,7 +312,7 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
   };
 
   // A. Expenses
-  const expScope = siteClause('e.location_id');
+  const expScope = woClause('e.contract_id', 'e.location_id');
   const expParams = [...expScope.params];
   let expExtra = dateFilter('e.expense_date', expParams);
   if (contractId) {
@@ -336,7 +339,7 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
     .all(...expParams) as Array<{ amount: number; status: string; category: string }>;
 
   // B. Materials (Purchase cost vs Available Stock Value distinctly calculated)
-  const matScope = siteClause('m.location_id');
+  const matScope = woClause('m.contract_id', 'm.location_id');
   const matParams = [...matScope.params];
   let matExtra = dateFilter('m.entry_date', matParams);
   if (contractId) {
@@ -397,7 +400,7 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
   }
 
   // C. Bank Transactions
-  const bankScope = siteClause('bt.location_id');
+  const bankScope = woClause('bt.contract_id', 'bt.location_id');
   const bankParams = [...bankScope.params];
   let bankExtra = dateFilter('bt.tx_date', bankParams);
   if (contractId) {
@@ -437,7 +440,7 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
     : 0;
 
   // D. Customer Receipts & RA Bills (preventing duplicate income counting)
-  const recScope = siteClause('cr.location_id');
+  const recScope = woClause('cr.contract_id', 'cr.location_id');
   const recParams = [...recScope.params];
   let recExtra = dateFilter('cr.receipt_date', recParams);
   if (contractId) {
@@ -456,7 +459,7 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
     )
     .all(...recParams) as Array<{ amount: number; ra_bill_id: number | null }>;
 
-  const raScope = siteClause('rb.location_id');
+  const raScope = woClause('rb.contract_id', 'rb.location_id');
   const raParams = [...raScope.params];
   let raExtra = dateFilter('rb.submission_date', raParams);
   if (contractId) {
@@ -487,7 +490,7 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
   const totalMoneyReceived = Math.round((raAgg.ra_received + unlinkedDirectReceipts) * 100) / 100;
 
   // Contract Value (distinct from Income Received!)
-  const conScope = siteClause('c.location_id');
+  const conScope = woClause('c.id', 'c.location_id');
   const conParams = [...conScope.params];
   let conExtra = '';
   if (contractId) {
@@ -503,30 +506,37 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
     : 0;
 
   // Labour Payments & Pending Labour Wages
-  const lpScope = siteClause('lp.location_id');
+  const lpScope = woClause('COALESCE(lp.contract_id, w.contract_id)', 'lp.location_id');
   const lpParams = [...lpScope.params];
   let lpExtra = dateFilter('lp.payment_date', lpParams);
   if (contractId) {
-    lpExtra += ' AND lp.contract_id = ?';
+    lpExtra += ' AND COALESCE(lp.contract_id, w.contract_id) = ?';
     lpParams.push(contractId);
   }
   const labourPaid = (
     db
       .prepare(
         `SELECT COALESCE(SUM(lp.amount), 0) as s FROM labour_payments lp
+         JOIN workers w ON w.id = lp.worker_id
          WHERE ${lpScope.clause}${lpExtra} AND lp.payment_type IN ('Wage', 'Advance')`
       )
       .get(...lpParams) as { s: number }
   ).s;
 
-  const wScope = siteClause('w.location_id');
+  const wScope = woClause('w.contract_id', 'w.location_id');
+  const wParams = [...wScope.params];
+  let wExtra = '';
+  if (contractId) {
+    wExtra += ' AND w.contract_id = ?';
+    wParams.push(contractId);
+  }
   const pendingLabourRows = db
     .prepare(
       `SELECT COALESCE((SELECT SUM(CASE WHEN a.status='Present' THEN a.wage_snapshot WHEN a.status='Half-Day' THEN a.wage_snapshot*0.5 ELSE 0 END) FROM attendance a WHERE a.worker_id = w.id AND a.is_approved = 1), 0) -
               COALESCE((SELECT SUM(lp.amount) FROM labour_payments lp WHERE lp.worker_id = w.id AND lp.payment_type IN ('Wage', 'Recovery')), 0) as pending
-       FROM workers w WHERE w.is_deleted = 0 AND ${wScope.clause}`
+       FROM workers w WHERE w.is_deleted = 0 AND ${wScope.clause}${wExtra}`
     )
-    .all(...wScope.params) as Array<{ pending: number }>;
+    .all(...wParams) as Array<{ pending: number }>;
   const pendingLabourPayments = pendingLabourRows.reduce((s, r) => s + Math.max(0, r.pending), 0);
 
   const totalApprovedExpenses = expenses
@@ -556,10 +566,12 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
           .all()
       : [];
 
+  const bankAcctParams: unknown[] = [];
+  const bankAcctWoSql = isAdmin ? '1=1' : buildWorkOrderScopeSql(user, 'contract_id', bankAcctParams);
   const bankAccounts = (
     db
-      .prepare(`SELECT DISTINCT bank_account FROM bank_transactions WHERE bank_account != '' ORDER BY bank_account ASC`)
-      .all() as Array<{ bank_account: string }>
+      .prepare(`SELECT DISTINCT bank_account FROM bank_transactions WHERE bank_account != '' AND ${bankAcctWoSql} ORDER BY bank_account ASC`)
+      .all(...bankAcctParams) as Array<{ bank_account: string }>
   ).map((b) => b.bank_account);
 
   res.json({

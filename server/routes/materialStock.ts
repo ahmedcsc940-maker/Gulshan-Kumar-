@@ -4,18 +4,30 @@ import multer from 'multer';
 import { Router, type Response } from 'express';
 import { checkpointDatabase, db } from '../db.ts';
 import {
-  canAccessLocation,
-  getManagerLocationIds,
+  buildWorkOrderScopeSql,
+  canAccessContract,
   hasSupervisorPermission,
   isSupervisorUser,
   logActivity,
   requireAuth,
   requireRole,
+  resolveContractLocationId,
   type AuthedRequest,
 } from '../auth.ts';
 import { savePrivateFile } from '../fileStorage.ts';
 
 export const materialStockRouter = Router();
+
+// Safe non-destructive schema migration: ensure material_items has contract_id for strict Work-Order isolation
+try {
+  const cols = db.prepare(`PRAGMA table_info(material_items)`).all() as Array<{ name: string }>;
+  if (cols.length > 0 && !cols.some((c) => c.name === 'contract_id')) {
+    db.exec(`ALTER TABLE material_items ADD COLUMN contract_id INTEGER REFERENCES contracts(id) ON DELETE SET NULL`);
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_material_items_contract ON material_items(contract_id)`);
+  }
+} catch {
+  // Ignore if table not yet initialized
+}
 
 const ALLOWED_MAT_DOC_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.xls', '.xlsx', '.csv']);
 const materialDocUpload = multer({
@@ -23,18 +35,10 @@ const materialDocUpload = multer({
   limits: { fileSize: 12 * 1024 * 1024, files: 1 },
 });
 
-function materialLocationScopeSql(req: AuthedRequest, columnAlias: string): { clause: string; params: unknown[] } {
-  const user = req.user!;
-  if (user.role === 'admin') return { clause: '1=1', params: [] };
-  if (user.role === 'manager') {
-    const ids = getManagerLocationIds(user.id);
-    if (ids.length === 0) return { clause: '1=0', params: [] };
-    return {
-      clause: `${columnAlias} IN (${ids.map(() => '?').join(',')})`,
-      params: ids,
-    };
-  }
-  return { clause: '1=0', params: [] };
+function materialWorkOrderScopeSql(req: AuthedRequest, contractCol: string): { clause: string; params: unknown[] } {
+  const params: unknown[] = [];
+  const clause = buildWorkOrderScopeSql(req.user!, contractCol, params);
+  return { clause, params };
 }
 
 function roundQty(v: number): number {
@@ -110,12 +114,13 @@ function ensureLegacyMaterialsReconciled(): void {
   const checkFp = db.prepare(`SELECT id FROM material_stock_transactions WHERE fingerprint = ? LIMIT 1`);
   const findItem = db.prepare(
     `SELECT id FROM material_items
-     WHERE location_id = ? AND LOWER(name) = LOWER(?) AND LOWER(unit) = LOWER(?) AND COALESCE(is_deleted, 0) = 0
+     WHERE location_id = ? AND COALESCE(contract_id, 0) = COALESCE(?, 0)
+       AND LOWER(name) = LOWER(?) AND LOWER(unit) = LOWER(?) AND COALESCE(is_deleted, 0) = 0
      LIMIT 1`
   );
   const insertItem = db.prepare(
-    `INSERT INTO material_items (material_code, name, category, location_id, opening_stock, min_stock_level, unit, created_by, updated_by, created_at, updated_at)
-     VALUES (?, ?, 'General', ?, 0, 0, ?, ?, ?, ?, ?)`
+    `INSERT INTO material_items (material_code, name, category, location_id, contract_id, opening_stock, min_stock_level, unit, created_by, updated_by, created_at, updated_at)
+     VALUES (?, ?, 'General', ?, ?, 0, 0, ?, ?, ?, ?, ?)`
   );
   const insertTx = db.prepare(
     `INSERT INTO material_stock_transactions (
@@ -133,13 +138,14 @@ function ensureLegacyMaterialsReconciled(): void {
 
       const name = String(row.description || 'Material Item').trim().slice(0, 140);
       const unit = String(row.unit || 'Nos').trim().slice(0, 30) || 'Nos';
-      let item = findItem.get(row.location_id, name, unit) as { id: number } | undefined;
+      let item = findItem.get(row.location_id, row.contract_id, name, unit) as { id: number } | undefined;
       if (!item) {
         const code = generateMaterialCode(name, row.location_id);
         const info = insertItem.run(
           code,
           name,
           row.location_id,
+          row.contract_id,
           unit,
           row.created_by,
           row.created_by,
@@ -193,18 +199,22 @@ materialStockRouter.get(
       // non-fatal guard
     }
 
-    const scope = materialLocationScopeSql(req, 'mi.location_id');
+    const scope = materialWorkOrderScopeSql(req, 'mi.contract_id');
     const params: unknown[] = [...scope.params];
     let itemWhere = `COALESCE(mi.is_deleted, 0) = 0 AND ${scope.clause}`;
 
     if (req.query.location_id) {
-      const locId = Number(req.query.location_id);
-      if (!canAccessLocation(req.user!, locId)) {
-        res.status(403).json({ error: 'Access denied for the requested site/location.' });
+      itemWhere += ' AND mi.location_id = ?';
+      params.push(Number(req.query.location_id));
+    }
+    if (req.query.contract_id) {
+      const reqConId = Number(req.query.contract_id);
+      if (req.user!.role !== 'admin' && !canAccessContract(req.user!, reqConId)) {
+        res.status(403).json({ error: 'Access denied for the requested work order.' });
         return;
       }
-      itemWhere += ' AND mi.location_id = ?';
-      params.push(locId);
+      itemWhere += ' AND mi.contract_id = ?';
+      params.push(reqConId);
     }
 
     const categoryFilter = typeof req.query.category === 'string' ? req.query.category.trim() : '';
@@ -216,8 +226,8 @@ materialStockRouter.get(
     const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
     if (search) {
       const like = `%${search}%`;
-      itemWhere += ` AND (LOWER(mi.name) LIKE ? OR LOWER(mi.material_code) LIKE ? OR LOWER(mi.category) LIKE ? OR LOWER(l.name) LIKE ?)`;
-      params.push(like, like, like, like);
+      itemWhere += ` AND (LOWER(mi.name) LIKE ? OR LOWER(mi.material_code) LIKE ? OR LOWER(mi.category) LIKE ? OR LOWER(l.name) LIKE ? OR LOWER(COALESCE(c.work_order_number, '')) LIKE ?)`;
+      params.push(like, like, like, like, like);
     }
 
     const dateFrom = typeof req.query.date_from === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date_from)
@@ -229,10 +239,12 @@ materialStockRouter.get(
 
     const items = db
       .prepare(
-        `SELECT mi.id, mi.material_code, mi.name, mi.category, mi.location_id, l.name as location_name,
+        `SELECT mi.id, mi.material_code, mi.name, mi.category, mi.location_id, mi.contract_id,
+                l.name as location_name, c.work_order_number,
                 mi.opening_stock, mi.min_stock_level, mi.unit, mi.remarks, mi.created_at, mi.updated_at
          FROM material_items mi
          JOIN locations l ON l.id = mi.location_id
+         LEFT JOIN contracts c ON c.id = mi.contract_id
          WHERE ${itemWhere}
          ORDER BY l.name ASC, mi.name ASC`
       )
@@ -242,7 +254,9 @@ materialStockRouter.get(
       name: string;
       category: string;
       location_id: number;
+      contract_id: number | null;
       location_name: string;
+      work_order_number: string | null;
       opening_stock: number;
       min_stock_level: number;
       unit: string;
@@ -386,6 +400,8 @@ materialStockRouter.get(
         category: item.category,
         location_id: item.location_id,
         location_name: item.location_name,
+        contract_id: item.contract_id,
+        work_order_number: item.work_order_number || '',
         opening_stock: opening,
         received_qty: received,
         issued_qty: issued,
@@ -455,7 +471,8 @@ materialStockRouter.post(
     const name = String(req.body?.name || '').trim().slice(0, 140);
     const rawCode = String(req.body?.material_code || '').trim().toUpperCase().slice(0, 40);
     const category = String(req.body?.category || 'General').trim().slice(0, 80) || 'General';
-    const locationId = Number(req.body?.location_id);
+    const contractId = req.body?.contract_id ? Number(req.body.contract_id) : null;
+    let locationId = req.body?.location_id ? Number(req.body.location_id) : 0;
     const openingStock = roundQty(Number(req.body?.opening_stock || 0));
     const minStockLevel = Math.max(0, roundQty(Number(req.body?.min_stock_level || 0)));
     const unit = String(req.body?.unit || 'Nos').trim().slice(0, 30) || 'Nos';
@@ -465,12 +482,17 @@ materialStockRouter.post(
       res.status(400).json({ error: 'Material Name is required (at least 2 characters).' });
       return;
     }
-    if (!Number.isInteger(locationId) || locationId <= 0) {
-      res.status(400).json({ error: 'Valid Site/Location is required.' });
-      return;
+    if (req.user!.role !== 'admin') {
+      if (!contractId || !canAccessContract(req.user!, contractId)) {
+        res.status(403).json({ error: 'You must select one of your assigned Work Orders.' });
+        return;
+      }
+      locationId = resolveContractLocationId(contractId) ?? locationId;
+    } else if (contractId && !locationId) {
+      locationId = resolveContractLocationId(contractId) ?? locationId;
     }
-    if (!canAccessLocation(req.user!, locationId)) {
-      res.status(403).json({ error: 'You do not have access to this site/location.' });
+    if (!Number.isInteger(locationId) || locationId <= 0) {
+      res.status(400).json({ error: 'Valid Site/Location or Work Order is required.' });
       return;
     }
 
@@ -479,23 +501,23 @@ materialStockRouter.post(
     const dup = db
       .prepare(
         `SELECT id FROM material_items
-         WHERE location_id = ? AND LOWER(material_code) = LOWER(?) AND COALESCE(is_deleted, 0) = 0
+         WHERE location_id = ? AND COALESCE(contract_id, 0) = COALESCE(?, 0) AND LOWER(material_code) = LOWER(?) AND COALESCE(is_deleted, 0) = 0
          LIMIT 1`
       )
-      .get(locationId, materialCode);
+      .get(locationId, contractId, materialCode);
     if (dup) {
-      res.status(409).json({ error: `Material code "${materialCode}" already exists at this site.` });
+      res.status(409).json({ error: `Material code "${materialCode}" already exists for this work order/site.` });
       return;
     }
 
     const info = db
       .prepare(
         `INSERT INTO material_items (
-          material_code, name, category, location_id, opening_stock, min_stock_level, unit, remarks,
+          material_code, name, category, location_id, contract_id, opening_stock, min_stock_level, unit, remarks,
           created_by, updated_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`
       )
-      .run(materialCode, name, category, locationId, openingStock, minStockLevel, unit, remarks, req.user!.id, req.user!.id);
+      .run(materialCode, name, category, locationId, contractId, openingStock, minStockLevel, unit, remarks, req.user!.id, req.user!.id);
 
     checkpointDatabase();
     const item = db.prepare(`SELECT * FROM material_items WHERE id = ?`).get(info.lastInsertRowid);
@@ -532,6 +554,7 @@ materialStockRouter.patch(
           name: string;
           category: string;
           location_id: number;
+          contract_id: number | null;
           opening_stock: number;
           min_stock_level: number;
           unit: string;
@@ -544,8 +567,8 @@ materialStockRouter.patch(
       res.status(404).json({ error: 'Material item not found' });
       return;
     }
-    if (!canAccessLocation(req.user!, existing.location_id)) {
-      res.status(403).json({ error: 'Access denied for this location.' });
+    if (!canAccessContract(req.user!, existing.contract_id)) {
+      res.status(403).json({ error: 'Access denied: you are not assigned to this Work Order.' });
       return;
     }
 
@@ -661,6 +684,7 @@ materialStockRouter.post(
           name: string;
           category: string;
           location_id: number;
+          contract_id: number | null;
           location_name: string;
           opening_stock: number;
           min_stock_level: number;
@@ -672,8 +696,12 @@ materialStockRouter.post(
       res.status(404).json({ error: 'Material item not found.' });
       return;
     }
-    if (!canAccessLocation(req.user!, item.location_id)) {
-      res.status(403).json({ error: 'You do not have access to this site/location.' });
+    if (!canAccessContract(req.user!, item.contract_id)) {
+      res.status(403).json({ error: 'You do not have access to this material item (outside your assigned work orders).' });
+      return;
+    }
+    if (req.user!.role !== 'admin' && contractId && !canAccessContract(req.user!, contractId)) {
+      res.status(403).json({ error: 'You do not have access to the selected work order.' });
       return;
     }
 
@@ -682,9 +710,12 @@ materialStockRouter.post(
         res.status(400).json({ error: 'Select a different destination Site/Location for inter-site Transfer.' });
         return;
       }
-      if (!canAccessLocation(req.user!, targetLocationId) && req.user!.role !== 'admin') {
-        res.status(403).json({ error: 'You do not have access to the destination site/location.' });
-        return;
+      if (req.user!.role !== 'admin') {
+        const targetContractId = req.body?.target_contract_id ? Number(req.body.target_contract_id) : null;
+        if (!targetContractId || !canAccessContract(req.user!, targetContractId)) {
+          res.status(403).json({ error: 'Only Admin or users assigned to the destination Work Order can perform inter-site transfers.' });
+          return;
+        }
       }
       const destLoc = db.prepare(`SELECT id FROM locations WHERE id = ? AND COALESCE(is_deleted, 0) = 0`).get(targetLocationId);
       if (!destLoc) {
@@ -1060,6 +1091,7 @@ materialStockRouter.get(
           name: string;
           category: string;
           location_id: number;
+          contract_id: number | null;
           location_name: string;
           opening_stock: number;
           min_stock_level: number;
@@ -1071,8 +1103,8 @@ materialStockRouter.get(
       res.status(404).json({ error: 'Material item not found.' });
       return;
     }
-    if (!canAccessLocation(req.user!, item.location_id)) {
-      res.status(403).json({ error: 'Access denied for this site/location.' });
+    if (!canAccessContract(req.user!, item.contract_id)) {
+      res.status(403).json({ error: 'Access denied: material item belongs to an unassigned work order.' });
       return;
     }
 
