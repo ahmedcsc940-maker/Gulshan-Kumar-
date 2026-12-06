@@ -1074,7 +1074,12 @@ operationsRouter.put('/workers/:id', requireAuth, requireRole('admin', 'manager'
   const nextDailyWage = mergeNumber(body.daily_wage, existing.daily_wage, 'daily_wage', clearFields, { min: 0, round2: true });
   const nextContractId = mergeNullableId(body.contract_id, existing.contract_id, 'contract_id', clearFields);
   const nextWorkType = mergeText(body.work_type, existing.work_type, 'work_type', clearFields, { required: true }) || 'Manpower';
-  const nextIsActive = mergeBoolInt(body.is_active, existing.is_active);
+  const requestedIsActive = mergeBoolInt(body.is_active, existing.is_active);
+  if (req.user!.role !== 'admin' && requestedIsActive !== existing.is_active) {
+    res.status(403).json({ error: 'Only Admin has authority to remove, deactivate, or reactivate manpower' });
+    return;
+  }
+  const nextIsActive = req.user!.role === 'admin' ? requestedIsActive : existing.is_active;
   const finalAadhaarStatus = mergeEnum(
     body.aadhaar_status,
     existing.aadhaar_status,

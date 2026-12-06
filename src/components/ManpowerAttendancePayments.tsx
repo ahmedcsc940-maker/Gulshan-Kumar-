@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Plus, Pencil, Check, Upload, MessageSquare, Send, ShieldCheck, ArrowRight, AlertTriangle, Clock, CheckCircle2, Landmark, Copy } from 'lucide-react';
+import { Plus, Pencil, Check, Upload, MessageSquare, Send, ShieldCheck, ArrowRight, AlertTriangle, Clock, CheckCircle2, Landmark, Copy, Trash2 } from 'lucide-react';
 import { apiFetch, computeClearFields, isSupervisorUser, type AuthUser } from '../lib/api';
 import { WorkerBankDetailsPanel } from './WorkerBankAccountsModule';
 import {
@@ -114,6 +114,7 @@ interface WorkerCorrectionRow {
 }
 
 export function ManpowerModule({ user }: { user: AuthUser }) {
+  const isAdmin = user.role === 'admin';
   const [workers, setWorkers] = useState<WorkerRow[]>([]);
   const [locations, setLocations] = useState<LocOpt[]>([]);
   const [contracts, setContracts] = useState<ConOpt[]>([]);
@@ -123,6 +124,9 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
   const [success, setSuccess] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<WorkerRow | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<WorkerRow | null>(null);
+  const [removeReason, setRemoveReason] = useState('');
+  const [removingWorker, setRemovingWorker] = useState(false);
   const [profileTab, setProfileTab] = useState<'profile' | 'bank'>('profile');
   const canAccessBankDetails = !isSupervisorUser(user) && (user.role === 'admin' || user.role === 'manager');
 
@@ -384,6 +388,7 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
         : [];
       const payload = {
         ...form,
+        is_active: isAdmin ? form.is_active : editing ? Boolean(editing.is_active) : true,
         daily_wage: form.daily_wage === '' && editing ? editing.daily_wage : Number(form.daily_wage) || 0,
         location_id: Number(form.location_id),
         contract_id: nextContractId,
@@ -400,6 +405,29 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
       await loadAll();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to save worker');
+    }
+  }
+
+  async function confirmRemoveWorker(e: React.FormEvent) {
+    e.preventDefault();
+    if (!removeTarget || !isAdmin || removingWorker) return;
+    setRemovingWorker(true);
+    setError('');
+    try {
+      await apiFetch(`/api/workers/${removeTarget.id}`, {
+        method: 'DELETE',
+        body: { reason: removeReason.trim() || 'Removed by Admin from Manpower Registry' },
+      });
+      setSuccess(
+        `Removed worker ${removeTarget.name} (${removeTarget.staff_code || `W-${removeTarget.id}`}) from active manpower (archived safely & recoverable by Admin).`
+      );
+      setRemoveTarget(null);
+      setRemoveReason('');
+      await loadAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to remove worker');
+    } finally {
+      setRemovingWorker(false);
     }
   }
 
@@ -544,7 +572,7 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                 <th className="py-3 px-4">KYC &amp; Statutory (UAN/ESIC)</th>
                 <th className="py-3 px-4 text-right">Daily Wage</th>
                 <th className="py-3 px-4">Status</th>
-                <th className="py-3 px-4 text-right">Edit</th>
+                <th className="py-3 px-4 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
@@ -616,6 +644,20 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                         <Pencil className="w-3.5 h-3.5" />
                         Edit
                       </button>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRemoveTarget(w);
+                            setRemoveReason('');
+                          }}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:underline"
+                          title="Remove worker (Admin only)"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Remove
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -1003,15 +1045,21 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
           </div>
 
           {editing && (
-            <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={form.is_active}
-                onChange={(e) => setForm({ ...form, is_active: e.target.checked })}
-                className="rounded border-slate-300"
-              />
-              Worker is currently active
-            </label>
+            isAdmin ? (
+              <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.is_active}
+                  onChange={(e) => setForm({ ...form, is_active: e.target.checked })}
+                  className="rounded border-slate-300"
+                />
+                Worker is currently active (Admin only)
+              </label>
+            ) : (
+              <div className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-md px-3 py-2">
+                Worker Status: <strong className="text-slate-700">{editing.is_active ? 'Active' : 'Inactive'}</strong> — Only Admin has authority to remove or deactivate manpower.
+              </div>
+            )
           )}
 
           <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
@@ -1024,6 +1072,56 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
           </div>
         </form>
         )}
+      </Modal>
+
+      {/* Admin-Only Remove Manpower Modal */}
+      <Modal
+        open={Boolean(removeTarget) && isAdmin}
+        title="Remove Manpower Record (Admin Only)"
+        onClose={() => {
+          setRemoveTarget(null);
+          setRemoveReason('');
+        }}
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={confirmRemoveWorker} className="space-y-4">
+          <div className="bg-red-50 border border-red-200 rounded-md p-3 text-xs text-red-900">
+            Are you sure you want to remove{' '}
+            <strong>{removeTarget?.name}</strong> ({removeTarget?.staff_code || `W-${removeTarget?.id}`}) from active
+            manpower? All historical attendance, payroll, bank, and document records are safely archived and recoverable
+            by Admin.
+          </div>
+          <div>
+            <label className={labelCls}>Removal Reason (Optional)</label>
+            <input
+              type="text"
+              value={removeReason}
+              onChange={(e) => setRemoveReason(e.target.value)}
+              placeholder="e.g. Left site / contract completed / duplicate entry"
+              className={inputCls}
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
+            <button
+              type="button"
+              onClick={() => {
+                setRemoveTarget(null);
+                setRemoveReason('');
+              }}
+              className={secondaryBtnCls}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={removingWorker}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-md disabled:opacity-50"
+            >
+              <Trash2 className="w-4 h-4" />
+              {removingWorker ? 'Removing...' : 'Remove Worker'}
+            </button>
+          </div>
+        </form>
       </Modal>
 
       {/* Bulk Worker Master Excel/CSV Import Modal */}

@@ -107,6 +107,7 @@ export function LeaveManagementModule({
   user: AuthUser;
   onPendingCountChanged?: (count: number) => void;
 }) {
+  const isAdmin = user.role === 'admin';
   const [tab, setTab] = useState<'applications' | 'exits'>('applications');
   const [requests, setRequests] = useState<LeaveRequestRow[]>([]);
   const [summary, setSummary] = useState<LeaveSummary>({
@@ -819,7 +820,9 @@ export function LeaveManagementModule({
                       </td>
                       <td className="px-4 py-3 text-xs text-slate-600 max-w-xs">{w.exit_reason || '—'}</td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
-                        {w.is_active ? (
+                        {!isAdmin ? (
+                          <span className="text-xs text-slate-400">Admin Only</span>
+                        ) : w.is_active ? (
                           <button
                             type="button"
                             onClick={() => {

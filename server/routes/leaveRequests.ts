@@ -675,7 +675,7 @@ leaveRequestsRouter.post('/leave-requests/:id/cancel', requireAuth, (req: Authed
 
 // ================= WORKER EXIT / LEFT-JOB & REJOIN (PRESERVES ALL HISTORY) =================
 
-leaveRequestsRouter.post('/workers/:id/mark-left', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
+leaveRequestsRouter.post('/workers/:id/mark-left', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
   const worker = db
     .prepare(`SELECT id, name, staff_code, location_id, is_active FROM workers WHERE id = ? AND is_deleted = 0`)
@@ -723,7 +723,7 @@ leaveRequestsRouter.post('/workers/:id/mark-left', requireAuth, requireRole('adm
   res.json({ ok: true, is_active: 0, leaving_date: leavingDate, exit_reason: exitReason });
 });
 
-leaveRequestsRouter.post('/workers/:id/rejoin', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
+leaveRequestsRouter.post('/workers/:id/rejoin', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
   const worker = db
     .prepare(`SELECT id, name, staff_code, location_id, is_active FROM workers WHERE id = ? AND is_deleted = 0`)
