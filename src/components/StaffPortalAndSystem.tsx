@@ -434,7 +434,7 @@ export function StaffPortalModule({ user }: { user: AuthUser }) {
         },
       });
       setSuccess(
-        `Leave application #${res.id} (${res.total_days} day(s)) submitted for Admin / Site Manager approval.`
+        `Leave application #${res.id} (${res.total_days} day(s)) submitted for Admin approval.`
       );
       setLeaveModalOpen(false);
       setLeaveForm({
@@ -1184,7 +1184,7 @@ export function StaffPortalModule({ user }: { user: AuthUser }) {
             {(data.leaveRequests || []).length === 0 ? (
               <EmptyState
                 title="No leave requests yet"
-                description="Need time off for medical, family, or personal reasons? Submit a leave request here for Site Manager or Admin approval."
+                description="Need time off for medical, family, or personal reasons? Submit a leave request here for Admin approval."
                 actionLabel="Apply for Leave"
                 onAction={() => setLeaveModalOpen(true)}
               />
@@ -1198,7 +1198,7 @@ export function StaffPortalModule({ user }: { user: AuthUser }) {
                       <th className="px-4 py-3 text-right">Days</th>
                       <th className="px-4 py-3">Reason</th>
                       <th className="px-4 py-3">Status</th>
-                      <th className="px-4 py-3">Admin / Manager Remarks</th>
+                      <th className="px-4 py-3">Admin Remarks</th>
                       <th className="px-4 py-3 text-right">Action</th>
                     </tr>
                   </thead>
@@ -1262,7 +1262,7 @@ export function StaffPortalModule({ user }: { user: AuthUser }) {
       <Modal
         open={leaveModalOpen}
         title="Apply for Leave"
-        subtitle="Submit your leave dates and reason for Site Manager / Admin review"
+        subtitle="Submit your leave dates and reason for Admin approval"
         onClose={() => !leaveBusy && setLeaveModalOpen(false)}
         maxWidth="max-w-md"
       >

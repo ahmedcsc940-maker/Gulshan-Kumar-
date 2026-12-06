@@ -277,8 +277,8 @@ leaveRequestsRouter.post('/leave-requests', requireAuth, (req: AuthedRequest, re
   const toDate = String(body.to_date || body.from_date || '').trim();
   const isHalfDay = Boolean(body.is_half_day);
   const reason = String(body.reason || '').trim();
-  const autoApproveRequested = Boolean(body.auto_approve) && (user.role === 'admin' || user.role === 'manager');
-  const overwritePresent = Boolean(body.overwrite_present);
+  const autoApproveRequested = Boolean(body.auto_approve) && user.role === 'admin';
+  const overwritePresent = Boolean(body.overwrite_present) && user.role === 'admin';
 
   if (!(VALID_LEAVE_TYPES as readonly string[]).includes(leaveType)) {
     res.status(400).json({ error: `Invalid leave type. Allowed: ${VALID_LEAVE_TYPES.join(', ')}` });
@@ -441,7 +441,7 @@ leaveRequestsRouter.post('/leave-requests', requireAuth, (req: AuthedRequest, re
 
 // ================= APPROVE / REJECT LEAVE REQUEST =================
 
-leaveRequestsRouter.patch('/leave-requests/:id/review', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
+leaveRequestsRouter.patch('/leave-requests/:id/review', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
   const { action, review_remarks = '', overwrite_present = false } = (req.body ?? {}) as Record<string, unknown>;
 
@@ -592,12 +592,16 @@ leaveRequestsRouter.post('/leave-requests/:id/cancel', requireAuth, (req: Authed
       return;
     }
     if (leave.status !== 'Pending') {
-      res.status(403).json({ error: 'Only Pending leave requests can be cancelled by staff. Contact your site manager or Admin.' });
+      res.status(403).json({ error: 'Only Pending leave requests can be cancelled by staff. Contact Admin.' });
       return;
     }
   } else {
     if (!canAccessContract(user, leave.contract_id)) {
       res.status(403).json({ error: 'Access denied: worker is outside your assigned work orders' });
+      return;
+    }
+    if (user.role !== 'admin' && leave.status === 'Approved') {
+      res.status(403).json({ error: 'Only Admin can cancel or revoke an already approved leave request.' });
       return;
     }
     if (leave.status !== 'Pending' && leave.status !== 'Approved') {

@@ -142,7 +142,7 @@ export function LeaveManagementModule({
     to_date: TODAY_ISO(),
     is_half_day: false,
     reason: '',
-    auto_approve: true,
+    auto_approve: isAdmin,
     overwrite_present: false,
   });
 
@@ -272,8 +272,8 @@ export function LeaveManagementModule({
           to_date: recordForm.to_date,
           is_half_day: singleDaySelected && recordForm.is_half_day,
           reason: recordForm.reason.trim(),
-          auto_approve: recordForm.auto_approve,
-          overwrite_present: recordForm.overwrite_present,
+          auto_approve: isAdmin && recordForm.auto_approve,
+          overwrite_present: isAdmin && recordForm.overwrite_present,
         },
       });
       const syncMsg =
@@ -293,7 +293,7 @@ export function LeaveManagementModule({
         to_date: TODAY_ISO(),
         is_half_day: false,
         reason: '',
-        auto_approve: true,
+        auto_approve: isAdmin,
         overwrite_present: false,
       });
       await loadAll();
@@ -495,7 +495,7 @@ export function LeaveManagementModule({
     <div className="space-y-6">
       <SectionHeader
         title="Staff & Worker Leave Management"
-        subtitle="Approve leave applications (auto-synced to Attendance Register) and manage worker exits or rejoining without deleting historical records"
+        subtitle="Only Admin can approve or reject leave applications (auto-synced to Attendance Register) and manage worker exits or rejoining without deleting historical records"
         actions={
           <>
             <button type="button" onClick={() => void loadAll()} className={secondaryBtnCls}>
@@ -521,7 +521,7 @@ export function LeaveManagementModule({
         <StatCell
           label="Pending Leave Approvals"
           value={summary.pending}
-          subtext="Awaiting Admin / Site Manager decision"
+          subtext="Awaiting Admin approval"
           tone={summary.pending > 0 ? 'warning' : 'default'}
         />
         <StatCell
@@ -718,7 +718,7 @@ export function LeaveManagementModule({
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
                         <div className="inline-flex items-center justify-end gap-1.5">
-                          {r.status === 'Pending' && (
+                          {isAdmin && r.status === 'Pending' && (
                             <>
                               <button
                                 type="button"
@@ -746,7 +746,10 @@ export function LeaveManagementModule({
                               </button>
                             </>
                           )}
-                          {(r.status === 'Pending' || r.status === 'Approved') && (
+                          {!isAdmin && r.status === 'Pending' && (
+                            <span className="text-xs text-amber-700 font-medium mr-1">Admin Approval Only</span>
+                          )}
+                          {(r.status === 'Pending' || (isAdmin && r.status === 'Approved')) && (
                             <button
                               type="button"
                               onClick={() => {
@@ -758,6 +761,9 @@ export function LeaveManagementModule({
                               <Ban className="w-3.5 h-3.5" />
                               Cancel
                             </button>
+                          )}
+                          {!isAdmin && r.status !== 'Pending' && (
+                            <span className="text-xs text-slate-400">Admin Only</span>
                           )}
                         </div>
                       </td>
@@ -968,28 +974,34 @@ export function LeaveManagementModule({
             />
           </div>
 
-          <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-2">
-            <label className="flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={recordForm.auto_approve}
-                onChange={(e) => setRecordForm((f) => ({ ...f, auto_approve: e.target.checked }))}
-                className="rounded border-slate-300 text-[#0B4EA2]"
-              />
-              Approve immediately and sync to Attendance Register
-            </label>
-            {recordForm.auto_approve && (
-              <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer pl-5">
+          {isAdmin ? (
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-2">
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={recordForm.overwrite_present}
-                  onChange={(e) => setRecordForm((f) => ({ ...f, overwrite_present: e.target.checked }))}
+                  checked={recordForm.auto_approve}
+                  onChange={(e) => setRecordForm((f) => ({ ...f, auto_approve: e.target.checked }))}
                   className="rounded border-slate-300 text-[#0B4EA2]"
                 />
-                Overwrite existing &quot;Present&quot; attendance entries (leave unchecked to protect worked days)
+                Approve immediately and sync to Attendance Register
               </label>
-            )}
-          </div>
+              {recordForm.auto_approve && (
+                <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer pl-5">
+                  <input
+                    type="checkbox"
+                    checked={recordForm.overwrite_present}
+                    onChange={(e) => setRecordForm((f) => ({ ...f, overwrite_present: e.target.checked }))}
+                    className="rounded border-slate-300 text-[#0B4EA2]"
+                  />
+                  Overwrite existing &quot;Present&quot; attendance entries (leave unchecked to protect worked days)
+                </label>
+              )}
+            </div>
+          ) : (
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-md text-xs text-amber-900">
+              This leave request will be submitted as <strong>Pending</strong>. Only Admin can grant or reject leave approval.
+            </div>
+          )}
 
           <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
             <button type="button" disabled={recordBusy} onClick={() => setRecordOpen(false)} className={secondaryBtnCls}>
