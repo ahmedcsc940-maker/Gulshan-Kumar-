@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, Pencil, Trash2, Search, RotateCcw, History } from 'lucide-react';
-import { apiFetch, computeClearFields, getRoleLabel, isHrUser, type AuthUser, type LoginPortal, type UserRole } from '../lib/api';
+import { Plus, Pencil, Trash2, Search, RotateCcw, History, FileCheck2 } from 'lucide-react';
+import { apiFetch, computeClearFields, getRoleLabel, isHrUser, isSupervisorUser, type AuthUser, type LoginPortal, type UserRole } from '../lib/api';
 import { formatINR, TODAY_ISO } from '../lib/exportUtils';
+import { WorkerGatePassPanel } from './WorkerGatePassPanel';
 import {
   ConfirmDeleteModal,
   dangerBtnCls,
@@ -1217,6 +1218,7 @@ interface ContractRow {
 
 export function ContractsModule({ user }: { user: AuthUser }) {
   const isAdmin = user.role === 'admin';
+  const canManageGatePass = user.role === 'admin' || (user.role === 'manager' && !isSupervisorUser(user));
   const [contracts, setContracts] = useState<ContractRow[]>([]);
   const [locations, setLocations] = useState<LocationOption[]>([]);
   const [managers, setManagers] = useState<Array<{ id: number; full_name: string; email: string; sub_role?: string }>>([]);
@@ -1229,6 +1231,13 @@ export function ContractsModule({ user }: { user: AuthUser }) {
   const [deleteTarget, setDeleteTarget] = useState<ContractRow | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [teamSearch, setTeamSearch] = useState('');
+  const [gatePassContract, setGatePassContract] = useState<ContractRow | null>(null);
+  const [gatePassWorkers, setGatePassWorkers] = useState<
+    Array<{ id: number; staff_code: string; name: string; contract_id: number | null; designation?: string }>
+  >([]);
+  const [gatePassWorkerId, setGatePassWorkerId] = useState<number | null>(null);
+  const [gatePassWorkerSearch, setGatePassWorkerSearch] = useState('');
+  const [loadingGatePassWorkers, setLoadingGatePassWorkers] = useState(false);
   const [form, setForm] = useState({
     location_id: '',
     work_order_number: '',
@@ -1297,6 +1306,32 @@ export function ContractsModule({ user }: { user: AuthUser }) {
       assigned_user_ids: (c.assigned_team || []).map((m) => m.id),
     });
     setModalOpen(true);
+  }
+
+  async function openGatePassForContract(c: ContractRow) {
+    setGatePassContract(c);
+    setGatePassWorkerSearch('');
+    setLoadingGatePassWorkers(true);
+    try {
+      const res = await apiFetch<{
+        workers: Array<{ id: number; staff_code: string; name: string; contract_id: number | null; designation?: string }>;
+      }>('/api/workers');
+      const list = (res.workers || []).slice().sort((a, b) => {
+        const aMatch = a.contract_id === c.id ? 0 : 1;
+        const bMatch = b.contract_id === c.id ? 0 : 1;
+        if (aMatch !== bMatch) return aMatch - bMatch;
+        return a.name.localeCompare(b.name);
+      });
+      setGatePassWorkers(list);
+      const firstAssigned = list.find((w) => w.contract_id === c.id) || list[0] || null;
+      setGatePassWorkerId(firstAssigned ? firstAssigned.id : null);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to load workers for Gate Pass');
+      setGatePassWorkers([]);
+      setGatePassWorkerId(null);
+    } finally {
+      setLoadingGatePassWorkers(false);
+    }
   }
 
   function toggleTeamMember(userId: number) {
@@ -1453,6 +1488,17 @@ export function ContractsModule({ user }: { user: AuthUser }) {
                     <StatusText status={c.status} />
                   </td>
                   <td className="py-3 px-4 text-right whitespace-nowrap space-x-2">
+                    {canManageGatePass && (
+                      <button
+                        type="button"
+                        onClick={() => void openGatePassForContract(c)}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:underline"
+                        title="Generate or manage IOCL Gate Pass / Character Verification Forms for this Work Order"
+                      >
+                        <FileCheck2 className="w-3.5 h-3.5" />
+                        Gate Pass
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => openEdit(c)}
@@ -1675,6 +1721,82 @@ export function ContractsModule({ user }: { user: AuthUser }) {
             </button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(gatePassContract)}
+        title={
+          gatePassContract
+            ? `IOCL Gate Pass / Character Verification — WO ${gatePassContract.work_order_number}`
+            : 'IOCL Gate Pass'
+        }
+        onClose={() => {
+          setGatePassContract(null);
+          setGatePassWorkerId(null);
+        }}
+        maxWidth="max-w-5xl"
+      >
+        {gatePassContract && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+              <div>
+                <label className={labelCls}>Search Worker</label>
+                <input
+                  type="text"
+                  value={gatePassWorkerSearch}
+                  onChange={(e) => setGatePassWorkerSearch(e.target.value)}
+                  placeholder="Filter by name or ID..."
+                  className={inputCls}
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className={labelCls}>
+                  Select Worker for Work Order {gatePassContract.work_order_number}
+                </label>
+                {loadingGatePassWorkers ? (
+                  <div className="py-2 text-xs text-slate-500">Loading workers...</div>
+                ) : gatePassWorkers.length === 0 ? (
+                  <div className="py-2 text-xs text-slate-500">No active workers found in GK CMS.</div>
+                ) : (
+                  <select
+                    value={gatePassWorkerId ?? ''}
+                    onChange={(e) => setGatePassWorkerId(e.target.value ? Number(e.target.value) : null)}
+                    className={inputCls}
+                  >
+                    {gatePassWorkers
+                      .filter((w) => {
+                        if (!gatePassWorkerSearch.trim()) return true;
+                        const q = gatePassWorkerSearch.toLowerCase();
+                        return (
+                          w.name.toLowerCase().includes(q) ||
+                          (w.staff_code || '').toLowerCase().includes(q)
+                        );
+                      })
+                      .map((w) => (
+                        <option key={w.id} value={w.id}>
+                          {w.name} ({w.staff_code || `W-${w.id}`})
+                          {w.contract_id === gatePassContract.id ? ' — Assigned to this WO' : ''}
+                        </option>
+                      ))}
+                  </select>
+                )}
+              </div>
+            </div>
+
+            {gatePassWorkerId ? (
+              <WorkerGatePassPanel
+                key={`${gatePassWorkerId}-${gatePassContract.id}`}
+                workerId={gatePassWorkerId}
+                user={user}
+                initialContractId={gatePassContract.id}
+              />
+            ) : (
+              <div className="p-6 text-center text-xs text-slate-500">
+                Select a worker above to generate or edit their IOCL Guwahati Refinery Gate Pass form for this Work Order.
+              </div>
+            )}
+          </div>
+        )}
       </Modal>
 
       <ConfirmDeleteModal

@@ -9,13 +9,18 @@ import {
   FileCheck2,
   FilePlus2,
   FileText,
+  FolderOpen,
   History,
   Loader2,
+  Paperclip,
+  Pencil,
   Printer,
+  RefreshCw,
   Save,
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { apiFetch, downloadPrivateFile, getAuthToken, type AuthUser } from '../lib/api';
 import {
@@ -29,6 +34,8 @@ import {
 const selectCls = inputCls;
 const btnPrimary = `${primaryBtnCls} !px-3 !py-1.5 !text-xs`;
 const btnSecondary = `${secondaryBtnCls} !px-3 !py-1.5 !text-xs`;
+
+type GatePassStatus = 'Draft' | 'Ready for Review' | 'Submitted' | 'Approved' | 'Rejected';
 
 function GatePassStatusBadge({ status }: { status: GatePassStatus }) {
   const cls =
@@ -68,6 +75,7 @@ interface GatePassFormData {
   location_name: string;
   work_order_number: string;
 
+  // Particulars 1–6
   full_name: string;
   father_name: string;
   date_of_birth: string;
@@ -75,9 +83,9 @@ interface GatePassFormData {
   blood_group: string;
   identification_mark: string;
 
+  // Particular 7(A): Present Address (Period of Stay)
   present_address: string;
   present_period_of_stay: string;
-  past_address: string;
   village_town: string;
   post_office: string;
   police_station: string;
@@ -85,20 +93,41 @@ interface GatePassFormData {
   pin_code: string;
   state: string;
   mobile_number: string;
-  permanent_address: string;
 
+  // Particular 7(B): Past Address (Period)
+  past_address: string;
+  past_period_of_stay: string;
+  past_village_town: string;
+  past_post_office: string;
+  past_police_station: string;
+  past_district: string;
+  past_pin_code: string;
+  past_state: string;
+  past_mobile_number: string;
+
+  // Particulars 8–9
   id_proof_type: string;
   other_govt_id_number: string;
   aadhaar_number: string;
   pan_number: string;
-  place_of_birth: string;
-  previous_contract_employment: string;
 
+  // Particular 10: Permanent Address & Place of Birth
+  permanent_address: string;
+  perm_village_town: string;
+  perm_post_office: string;
+  perm_police_station: string;
+  perm_district_pin: string;
+  perm_state: string;
+  place_of_birth: string;
+
+  // Particulars 11–14
+  previous_contract_employment: string;
   residence_history: ResidenceHistoryEntry[];
   arrest_prosecution_flag: 'No' | 'Yes' | '';
   arrest_prosecution_details: string;
   references: [ReferencePerson, ReferencePerson];
 
+  // Particulars 15–18
   uan_number: string;
   previous_pf_number: string;
   bank_name: string;
@@ -107,18 +136,22 @@ interface GatePassFormData {
   bank_ifsc: string;
   previous_pass_reference: string;
 
+  // Particular 19: For TT Crew
   tt_driving_licence_no: string;
   tt_dl_validity: string;
   tt_issuing_authority: string;
   tt_vehicle_reg_no: string;
 
+  // Particular 20: For Security Guards
   sg_esm_status: '' | 'ESM' | 'Non-ESM';
   sg_service_book_ref: string;
   sg_rank_unit: string;
 
+  // Particular 21: Declaration
   declaration_place: string;
   declaration_date: string;
 
+  // Particular 22: Details of Contractor Engaging the Above Person
   contractor_name: string;
   contractor_father_name: string;
   contractor_mobile: string;
@@ -137,8 +170,6 @@ interface MissingFieldItem {
   label: string;
   section: string;
 }
-
-type GatePassStatus = 'Draft' | 'Ready for Review' | 'Submitted' | 'Approved' | 'Rejected';
 
 interface SavedGatePassForm {
   id: number;
@@ -166,6 +197,20 @@ interface SavedGatePassForm {
   updated_at: string;
   approved_by_name: string;
   approved_at: string | null;
+}
+
+interface SupportingDocRow {
+  id: number;
+  document_type: string;
+  document_number: string;
+  file_id: string;
+  original_name: string | null;
+  mime_type: string | null;
+  size_bytes: number | null;
+  upload_date: string;
+  expiry_date: string;
+  verification_status: string;
+  remarks: string;
 }
 
 interface GatePassAuditRow {
@@ -208,6 +253,7 @@ interface GatePassListResponse {
   };
   prefill: GatePassFormData;
   forms: SavedGatePassForm[];
+  supporting_docs: SupportingDocRow[];
   audit: GatePassAuditRow[];
   locations: LocationOption[];
   contracts: ContractOption[];
@@ -224,6 +270,20 @@ const ID_PROOF_TYPES = [
   'PAN Card',
   'Other Govt. Approved ID',
 ];
+const SUPPORTING_DOC_TYPES = [
+  'Aadhaar',
+  'PAN',
+  'Police Verification',
+  'Medical Certificate',
+  'Bank Passbook',
+  'Cancelled Cheque',
+  'UAN Card',
+  'ESIC Card',
+  'Driving Licence (Other)',
+  'Discharge Book / ESM (Other)',
+  'Voter ID / Govt ID (Other)',
+  'Other',
+];
 
 function computeAgeClient(dob: string): string {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dob)) return '';
@@ -236,12 +296,11 @@ function computeAgeClient(dob: string): string {
   return age >= 14 && age <= 100 ? String(age) : '';
 }
 
-function fmtDate(iso: string): string {
-  if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) {
-    const [y, m, d] = iso.split('-');
-    return `${d}-${m}-${y}`;
-  }
-  return iso || '';
+function fmtSize(bytes: number | null): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 function computeClientMissing(data: GatePassFormData, hasPhoto: boolean): MissingFieldItem[] {
@@ -249,49 +308,61 @@ function computeClientMissing(data: GatePassFormData, hasPhoto: boolean): Missin
   const req = (val: string | undefined, key: string, label: string, section: string) => {
     if (!String(val || '').trim()) missing.push({ key, label, section });
   };
-  req(data.full_name, 'full_name', 'Worker Full Name', 'Personal');
-  req(data.father_name, 'father_name', "Father's / Husband's Name", 'Personal');
-  req(data.date_of_birth, 'date_of_birth', 'Date of Birth', 'Personal');
-  req(data.blood_group, 'blood_group', 'Blood Group', 'Personal');
-  req(data.identification_mark, 'identification_mark', 'Identification Mark', 'Personal');
-  req(data.present_address, 'present_address', 'Present Address', 'Address');
-  req(data.present_period_of_stay, 'present_period_of_stay', 'Period of Stay', 'Address');
-  req(data.police_station, 'police_station', 'Police Station', 'Address');
-  req(data.district, 'district', 'District', 'Address');
-  req(data.pin_code, 'pin_code', 'PIN Code', 'Address');
-  req(data.state, 'state', 'State', 'Address');
-  req(data.mobile_number, 'mobile_number', 'Mobile Number', 'Address');
-  req(data.permanent_address, 'permanent_address', 'Permanent Address', 'Address');
+
+  req(data.full_name, 'full_name', '1. Name in Full', 'Personal');
+  req(data.father_name, 'father_name', "2. Father's Name", 'Personal');
+  req(data.date_of_birth, 'date_of_birth', '3. Date of Birth', 'Personal');
+  req(data.blood_group, 'blood_group', '5. Blood Group', 'Personal');
+  req(data.identification_mark, 'identification_mark', '6. Identification Mark', 'Personal');
+
+  req(data.present_period_of_stay, 'present_period_of_stay', '7(A). Period of Stay', 'Address');
+  if (!data.village_town.trim() && !data.present_address.trim()) {
+    missing.push({ key: 'village_town', label: '7(A). Present Village/Town or Address', section: 'Address' });
+  }
+  req(data.police_station, 'police_station', '7(A). Present Police Station', 'Address');
+  req(data.district, 'district', '7(A). Present District', 'Address');
+  req(data.pin_code, 'pin_code', '7(A). Present Pin Code', 'Address');
+  req(data.state, 'state', '7(A). Present State', 'Address');
+  req(data.mobile_number, 'mobile_number', '7(A). Present Mobile No.', 'Address');
+
   if (!data.aadhaar_number.trim() && !data.other_govt_id_number.trim()) {
-    missing.push({ key: 'aadhaar_number', label: 'Aadhaar or Other Govt. ID', section: 'Identity' });
+    missing.push({ key: 'aadhaar_number', label: '8. Aadhar No. or Govt. ID', section: 'Identity' });
   }
-  req(data.place_of_birth, 'place_of_birth', 'Place of Birth', 'Identity');
-  req(data.arrest_prosecution_flag, 'arrest_prosecution_flag', 'Arrest/Prosecution Declaration', 'Verification');
+  if (!data.perm_village_town.trim() && !data.permanent_address.trim()) {
+    missing.push({ key: 'permanent_address', label: '10. Permanent Address / Village-Town', section: 'Address' });
+  }
+  req(data.place_of_birth, 'place_of_birth', '10. Place of Birth', 'Address');
+
+  req(data.arrest_prosecution_flag, 'arrest_prosecution_flag', '13. Arrest/Prosecution Declaration', 'Antecedent');
   if (data.arrest_prosecution_flag === 'Yes') {
-    req(data.arrest_prosecution_details, 'arrest_prosecution_details', 'Arrest/Prosecution Details', 'Verification');
+    req(data.arrest_prosecution_details, 'arrest_prosecution_details', '13. Arrest/Prosecution Details', 'Antecedent');
   }
-  req(data.references?.[0]?.name, 'ref_1_name', 'Reference 1 Name', 'References');
-  req(data.references?.[0]?.mobile, 'ref_1_mobile', 'Reference 1 Mobile', 'References');
-  req(data.references?.[1]?.name, 'ref_2_name', 'Reference 2 Name', 'References');
-  req(data.references?.[1]?.mobile, 'ref_2_mobile', 'Reference 2 Mobile', 'References');
+  req(data.references?.[0]?.name, 'ref_1_name', '14. Reference 1 Name', 'References');
+  req(data.references?.[0]?.mobile, 'ref_1_mobile', '14. Reference 1 Mobile', 'References');
+  req(data.references?.[1]?.name, 'ref_2_name', '14. Reference 2 Name', 'References');
+  req(data.references?.[1]?.mobile, 'ref_2_mobile', '14. Reference 2 Mobile', 'References');
+
   if (data.category_type === 'TT Crew') {
-    req(data.tt_driving_licence_no, 'tt_driving_licence_no', 'Driving Licence No.', 'TT Crew');
-    req(data.tt_dl_validity, 'tt_dl_validity', 'DL Validity', 'TT Crew');
-    req(data.tt_issuing_authority, 'tt_issuing_authority', 'DL Issuing Authority', 'TT Crew');
-    req(data.tt_vehicle_reg_no, 'tt_vehicle_reg_no', 'Vehicle Registration No.', 'TT Crew');
+    req(data.tt_driving_licence_no, 'tt_driving_licence_no', '19(a). Driving License No.', 'TT Crew');
+    req(data.tt_dl_validity, 'tt_dl_validity', '19(a). DL Validity', 'TT Crew');
+    req(data.tt_issuing_authority, 'tt_issuing_authority', '19(b). Issuing Authority', 'TT Crew');
+    req(data.tt_vehicle_reg_no, 'tt_vehicle_reg_no', '19(c). Operating Vehicle Reg. No.', 'TT Crew');
   }
+
   if (data.category_type === 'Security Guard') {
-    req(data.sg_esm_status, 'sg_esm_status', 'ESM / Non-ESM Status', 'Security Guard');
+    req(data.sg_esm_status, 'sg_esm_status', '20. ESM / Non-ESM Status', 'Security Guard');
     if (data.sg_esm_status === 'ESM') {
-      req(data.sg_service_book_ref, 'sg_service_book_ref', 'Service Book Ref.', 'Security Guard');
+      req(data.sg_service_book_ref, 'sg_service_book_ref', '20. Conduct & Discharge Book Ref. No.', 'Security Guard');
     }
   }
-  req(data.contractor_name, 'contractor_name', 'Contractor Name', 'Contractor');
-  req(data.contractor_mobile, 'contractor_mobile', 'Contractor Mobile', 'Contractor');
-  req(data.contractor_address, 'contractor_address', 'Contractor Address', 'Contractor');
-  req(data.work_order_number, 'work_order_number', 'Work Order No.', 'Contractor');
-  req(data.name_of_work, 'name_of_work', 'Name of Work', 'Contractor');
-  req(data.work_order_completion_date, 'work_order_completion_date', 'WO Completion Date', 'Contractor');
+
+  req(data.contractor_name, 'contractor_name', '22(a). Name of Contractor', 'Contractor');
+  req(data.contractor_mobile, 'contractor_mobile', '22(c). Contractor Mobile No.', 'Contractor');
+  req(data.contractor_address, 'contractor_address', '22(d). Full Address of Contractor', 'Contractor');
+  req(data.work_order_number, 'work_order_number', '22(g). Work Order No.', 'Contractor');
+  req(data.name_of_work, 'name_of_work', '22(h). Name of Work', 'Contractor');
+  req(data.work_order_completion_date, 'work_order_completion_date', '22(i). Date of Completion of WO', 'Contractor');
+
   if (!hasPhoto) {
     missing.push({ key: 'photo_file_id', label: 'Colour Passport Photograph', section: 'Photo' });
   }
@@ -301,26 +372,31 @@ function computeClientMissing(data: GatePassFormData, hasPhoto: boolean): Missin
 export function WorkerGatePassPanel({
   workerId,
   user,
+  initialContractId,
   onSaved,
 }: {
   workerId: number;
   user: AuthUser;
+  initialContractId?: number | null;
   onSaved?: () => void;
 }) {
   const isAdmin = user.role === 'admin';
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [generatingPdf, setGeneratingPdf] = useState(false);
+  const [loadingLivePreview, setLoadingLivePreview] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [uploadingDoc, setUploadingDoc] = useState(false);
   const [savingDefaults, setSavingDefaults] = useState(false);
 
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
-  const [subView, setSubView] = useState<'form' | 'preview' | 'history'>('form');
+  const [subView, setSubView] = useState<'form' | 'preview' | 'docs' | 'history'>('form');
   const [workerMeta, setWorkerMeta] = useState<GatePassListResponse['worker'] | null>(null);
   const [prefillData, setPrefillData] = useState<GatePassFormData | null>(null);
   const [forms, setForms] = useState<SavedGatePassForm[]>([]);
+  const [supportingDocs, setSupportingDocs] = useState<SupportingDocRow[]>([]);
   const [auditLogs, setAuditLogs] = useState<GatePassAuditRow[]>([]);
   const [locations, setLocations] = useState<LocationOption[]>([]);
   const [contracts, setContracts] = useState<ContractOption[]>([]);
@@ -338,10 +414,16 @@ export function WorkerGatePassPanel({
   const [pendingPhotoFile, setPendingPhotoFile] = useState<File | null>(null);
   const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string>('');
   const [pdfFileId, setPdfFileId] = useState<string | null>(null);
-  const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string>('');
+  const [livePreviewPdfUrl, setLivePreviewPdfUrl] = useState<string>('');
   const [form, setForm] = useState<GatePassFormData | null>(null);
 
-  // Status / Delete prompt state
+  // Supporting document upload state
+  const [docType, setDocType] = useState<string>('Aadhaar');
+  const [docNumber, setDocNumber] = useState<string>('');
+  const [docExpiry, setDocExpiry] = useState<string>('');
+  const [docRemarks, setDocRemarks] = useState<string>('');
+
+  // Status / Delete modal state
   const [statusModalForm, setStatusModalForm] = useState<SavedGatePassForm | null>(null);
   const [nextStatusChoice, setNextStatusChoice] = useState<GatePassStatus>('Ready for Review');
   const [statusRemarks, setStatusRemarks] = useState('');
@@ -349,6 +431,7 @@ export function WorkerGatePassPanel({
   const [deleteReason, setDeleteReason] = useState('');
 
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const supportingDocInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadPhotoBlobUrl = useCallback(async (fileId: string | null) => {
     if (!fileId) {
@@ -367,31 +450,6 @@ export function WorkerGatePassPanel({
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       setPhotoPreviewUrl((prev) => {
-        if (prev.startsWith('blob:')) URL.revokeObjectURL(prev);
-        return url;
-      });
-    } catch {
-      // ignore preview error
-    }
-  }, []);
-
-  const loadPdfBlobUrl = useCallback(async (fileId: string | null) => {
-    if (!fileId) {
-      setPdfPreviewUrl((prev) => {
-        if (prev.startsWith('blob:')) URL.revokeObjectURL(prev);
-        return '';
-      });
-      return;
-    }
-    try {
-      const token = getAuthToken();
-      const res = await fetch(`/api/files/${encodeURIComponent(fileId)}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
-      if (!res.ok) return;
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      setPdfPreviewUrl((prev) => {
         if (prev.startsWith('blob:')) URL.revokeObjectURL(prev);
         return url;
       });
@@ -428,27 +486,59 @@ export function WorkerGatePassPanel({
         ],
       });
       void loadPhotoBlobUrl(f.photo_file_id);
-      void loadPdfBlobUrl(f.pdf_file_id);
     },
-    [loadPdfBlobUrl, loadPhotoBlobUrl]
+    [loadPhotoBlobUrl]
   );
 
+  const applyContractToPrefill = (
+    base: GatePassFormData,
+    contractId: number | null | undefined,
+    contractList: ContractOption[],
+    locList: LocationOption[]
+  ): { data: GatePassFormData; locId: string; conId: string } => {
+    const cloned = JSON.parse(JSON.stringify(base)) as GatePassFormData;
+    const con = contractId ? contractList.find((c) => c.id === contractId) : undefined;
+    if (!con) {
+      return { data: cloned, locId: '', conId: '' };
+    }
+    cloned.work_order_number = con.work_order_number || cloned.work_order_number;
+    cloned.work_order_date = con.start_date || cloned.work_order_date;
+    cloned.work_order_completion_date = con.end_date || cloned.work_order_completion_date;
+    cloned.name_of_work = con.description || cloned.name_of_work;
+    let locId = '';
+    if (con.location_id) {
+      locId = String(con.location_id);
+      const loc = locList.find((l) => l.id === con.location_id);
+      if (loc) cloned.location_name = loc.name;
+    }
+    return { data: cloned, locId, conId: String(con.id) };
+  };
+
   const startNewApplication = useCallback(
-    (prefill: GatePassFormData, wMeta: GatePassListResponse['worker'], nextVer: number) => {
+    (
+      prefill: GatePassFormData,
+      wMeta: GatePassListResponse['worker'],
+      nextVer: number,
+      overrideContractId?: number | null,
+      contractList?: ContractOption[],
+      locList?: LocationOption[]
+    ) => {
       setActiveFormId(null);
-      setActiveCode(`GP-${wMeta.staff_code || `W${wMeta.id}`}-V${nextVer}`);
+      setActiveCode(`GP-${(wMeta.staff_code || `W${wMeta.id}`).replace(/[^A-Za-z0-9-]/g, '')}-V${nextVer}`);
       setActiveVersion(nextVer);
       setActiveStatus('Draft');
-      setSelectedLocationId(wMeta.location_id ? String(wMeta.location_id) : '');
-      setSelectedContractId(wMeta.contract_id ? String(wMeta.contract_id) : '');
       setPhotoFileId(wMeta.photo_file_id || null);
       setPendingPhotoFile(null);
       setPdfFileId(null);
-      setForm(JSON.parse(JSON.stringify(prefill)) as GatePassFormData);
+
+      const cid = overrideContractId ?? wMeta.contract_id;
+      const applied = applyContractToPrefill(prefill, cid, contractList || contracts, locList || locations);
+      setSelectedContractId(applied.conId || (wMeta.contract_id ? String(wMeta.contract_id) : ''));
+      setSelectedLocationId(applied.locId || (wMeta.location_id ? String(wMeta.location_id) : ''));
+      setForm(applied.data);
       void loadPhotoBlobUrl(wMeta.photo_file_id || null);
-      void loadPdfBlobUrl(null);
     },
-    [loadPdfBlobUrl, loadPhotoBlobUrl]
+    [contracts, loadPhotoBlobUrl, locations]
   );
 
   const loadAll = useCallback(
@@ -460,6 +550,7 @@ export function WorkerGatePassPanel({
         setWorkerMeta(res.worker);
         setPrefillData(res.prefill);
         setForms(res.forms);
+        setSupportingDocs(res.supporting_docs || []);
         setAuditLogs(res.audit);
         setLocations(res.locations);
         setContracts(res.contracts);
@@ -467,12 +558,19 @@ export function WorkerGatePassPanel({
         setCanDelete(res.can_delete);
 
         const targetId = keepSelectedId !== undefined ? keepSelectedId : activeFormId;
-        const matched = targetId ? res.forms.find((x) => x.id === targetId) : res.forms[0];
+        let matched = targetId ? res.forms.find((x) => x.id === targetId) : undefined;
+        if (!matched && !targetId && initialContractId) {
+          matched = res.forms.find((x) => x.contract_id === initialContractId);
+        }
+        if (!matched && !targetId && !initialContractId) {
+          matched = res.forms[0];
+        }
+
         if (matched) {
           selectSavedForm(matched);
         } else {
           const nextVer = res.forms.reduce((acc, item) => Math.max(acc, item.version_number), 0) + 1;
-          startNewApplication(res.prefill, res.worker, nextVer);
+          startNewApplication(res.prefill, res.worker, nextVer, initialContractId, res.contracts, res.locations);
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to load Gate Pass forms');
@@ -480,20 +578,20 @@ export function WorkerGatePassPanel({
         setLoading(false);
       }
     },
-    [workerId, activeFormId, selectSavedForm, startNewApplication]
+    [workerId, activeFormId, initialContractId, selectSavedForm, startNewApplication]
   );
 
   useEffect(() => {
     void loadAll(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workerId]);
+  }, [workerId, initialContractId]);
 
   useEffect(() => {
     return () => {
       if (photoPreviewUrl.startsWith('blob:')) URL.revokeObjectURL(photoPreviewUrl);
-      if (pdfPreviewUrl.startsWith('blob:')) URL.revokeObjectURL(pdfPreviewUrl);
+      if (livePreviewPdfUrl.startsWith('blob:')) URL.revokeObjectURL(livePreviewPdfUrl);
     };
-  }, [photoPreviewUrl, pdfPreviewUrl]);
+  }, [photoPreviewUrl, livePreviewPdfUrl]);
 
   const missingFields = useMemo(() => {
     if (!form) return [];
@@ -541,7 +639,10 @@ export function WorkerGatePassPanel({
     if (loc) updateField('location_name', loc.name);
   };
 
-  async function saveDraftInternal(): Promise<SavedGatePassForm | null> {
+  // =========================================================================
+  // BUTTON 1 & 2: SAVE DRAFT / SAVE DETAILS
+  // =========================================================================
+  async function saveFormInternal(label: 'Draft' | 'Details'): Promise<SavedGatePassForm | null> {
     if (!form) return null;
     setSaving(true);
     setError('');
@@ -568,7 +669,6 @@ export function WorkerGatePassPanel({
         saved = res.form;
       }
 
-      // Upload queued photo if user chose one before initial save
       if (pendingPhotoFile) {
         const fd = new FormData();
         fd.append('photo', pendingPhotoFile);
@@ -581,7 +681,11 @@ export function WorkerGatePassPanel({
         setPendingPhotoFile(null);
       }
 
-      setSuccess(`Saved Gate Pass form ${saved.application_code} (v${saved.version_number}).`);
+      setSuccess(
+        label === 'Draft'
+          ? `Saved Gate Pass draft ${saved.application_code} (v${saved.version_number}).`
+          : `Saved all worker & contractor Gate Pass details (${saved.application_code}, v${saved.version_number}).`
+      );
       await loadAll(saved.id);
       onSaved?.();
       return saved;
@@ -593,58 +697,56 @@ export function WorkerGatePassPanel({
     }
   }
 
-  async function handlePhotoSelected(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    if (!/^image\/(jpeg|jpg|png)$/i.test(file.type)) {
-      setError('Please upload a JPG or PNG colour passport-size photograph.');
-      return;
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      setError('Photograph size must be under 5 MB.');
-      return;
-    }
+  // =========================================================================
+  // BUTTON 3: PREVIEW PDF (REAL 2-PAGE A4 PDF RENDERED LIVE BY SERVER)
+  // =========================================================================
+  async function handlePreviewPdf(overrideData?: GatePassFormData, overridePhotoId?: string | null) {
+    const targetData = overrideData || form;
+    if (!targetData) return;
     setError('');
-
-    // Immediate local preview
-    const localUrl = URL.createObjectURL(file);
-    setPhotoPreviewUrl((prev) => {
-      if (prev.startsWith('blob:')) URL.revokeObjectURL(prev);
-      return localUrl;
-    });
-
-    if (!activeFormId) {
-      setPendingPhotoFile(file);
-      setSuccess('Photograph selected. Click "Save Draft" or "Generate PDF" to store it permanently.');
-      return;
-    }
-
-    setUploadingPhoto(true);
+    setSubView('preview');
+    setLoadingLivePreview(true);
     try {
-      const fd = new FormData();
-      fd.append('photo', file);
-      const res = await apiFetch<{ form: SavedGatePassForm }>(`/api/gate-pass-forms/${activeFormId}/photo`, {
+      const token = getAuthToken();
+      const res = await fetch(`/api/workers/${workerId}/gate-pass-forms/preview-pdf`, {
         method: 'POST',
-        body: fd,
-        isFormData: true,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          form_data: targetData,
+          photo_file_id: overridePhotoId !== undefined ? overridePhotoId : photoFileId,
+          application_code: activeCode,
+          version_number: activeVersion,
+        }),
       });
-      setPhotoFileId(res.form.photo_file_id);
-      setSuccess('Passport-size colour photograph uploaded and attached.');
-      await loadAll(activeFormId);
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errJson.error || 'Failed to render live 2-page PDF preview');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      setLivePreviewPdfUrl((prev) => {
+        if (prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+        return url;
+      });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to upload photograph');
+      setError(err instanceof Error ? err.message : 'Failed to render PDF preview');
     } finally {
-      setUploadingPhoto(false);
+      setLoadingLivePreview(false);
     }
   }
 
+  // =========================================================================
+  // BUTTON 4: GENERATE FINAL PDF (SAVES + EMBEDS PHOTO + LINKS TO DOCUMENTS)
+  // =========================================================================
   async function handleGeneratePdf(allowIncomplete: boolean) {
     setError('');
     setSuccess('');
     setGeneratingPdf(true);
     try {
-      const saved = await saveDraftInternal();
+      const saved = await saveFormInternal('Details');
       if (!saved) {
         setGeneratingPdf(false);
         return;
@@ -661,22 +763,30 @@ export function WorkerGatePassPanel({
         body: { allow_incomplete: allowIncomplete },
       });
       setSuccess(
-        `Generated 2-page A4 IOCL Gate Pass PDF (${res.filename}) and saved it to the worker's Gate Pass / Documents section.`
+        `Generated 2-page A4 IOCL Gate Pass PDF (${res.filename}) and linked it to the worker's documents without duplicates.`
       );
       await loadAll(res.form.id);
-      setSubView('preview');
+      await handlePreviewPdf(res.form.form_data, res.form.photo_file_id);
       onSaved?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to generate PDF');
+      setError(err instanceof Error ? err.message : 'Failed to generate Final PDF');
     } finally {
       setGeneratingPdf(false);
     }
   }
 
-  async function handleDownloadPdf(targetFileId: string, code: string) {
+  // =========================================================================
+  // BUTTON 5: DOWNLOAD PDF
+  // =========================================================================
+  async function handleDownloadPdf(targetFileId?: string | null, code?: string) {
     setError('');
+    const fid = targetFileId ?? pdfFileId;
+    if (!fid) {
+      setError('No saved PDF exists for this version yet. Click "Generate Final PDF" first to save and download.');
+      return;
+    }
     try {
-      await downloadPrivateFile(targetFileId, `IOCL_GatePass_${code}.pdf`, 'download');
+      await downloadPrivateFile(fid, `IOCL_GatePass_${code || activeCode}.pdf`, 'download');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to download Gate Pass PDF');
     }
@@ -705,7 +815,7 @@ export function WorkerGatePassPanel({
           iframe.contentWindow?.focus();
           iframe.contentWindow?.print();
         } catch {
-          // Fallback: user can print from preview iframe
+          // user can print from embedded preview toolbar
         }
         setTimeout(() => {
           document.body.removeChild(iframe);
@@ -718,6 +828,34 @@ export function WorkerGatePassPanel({
     }
   }
 
+  // =========================================================================
+  // BUTTON 6: REOPEN AND EDIT DRAFT (OPENS LATEST DRAFT OR CREATES EDITABLE VERSION)
+  // =========================================================================
+  async function handleReopenAndEditDraft(targetForm?: SavedGatePassForm) {
+    setError('');
+    setSuccess('');
+    const candidate =
+      targetForm ||
+      forms.find((f) => f.status === 'Draft' || f.status === 'Ready for Review') ||
+      forms[0];
+
+    if (!candidate) {
+      setSubView('form');
+      setSuccess('Ready to edit the new Gate Pass draft.');
+      return;
+    }
+
+    if ((candidate.status === 'Approved' || candidate.status === 'Submitted') && !isAdmin) {
+      // Clone into an editable draft version for non-admin managers without overwriting submitted/approved PDF
+      await handleCreateNewVersion(candidate.id);
+      return;
+    }
+
+    selectSavedForm(candidate);
+    setSubView('form');
+    setSuccess(`Reopened ${candidate.application_code} (v${candidate.version_number}) in the form editor.`);
+  }
+
   async function handleCreateNewVersion(sourceFormId: number) {
     setError('');
     setSuccess('');
@@ -727,13 +865,100 @@ export function WorkerGatePassPanel({
         `/api/gate-pass-forms/${sourceFormId}/new-version`,
         { method: 'POST' }
       );
-      setSuccess(`Created new editable version ${res.form.application_code} (v${res.form.version_number}).`);
+      setSuccess(`Created new editable draft version ${res.form.application_code} (v${res.form.version_number}).`);
       await loadAll(res.form.id);
       setSubView('form');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create new version');
+      setError(err instanceof Error ? err.message : 'Failed to create new draft version');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handlePhotoSelected(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!/^image\/(jpeg|jpg|png)$/i.test(file.type)) {
+      setError('Please upload a JPG or PNG colour passport-size photograph.');
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setError('Photograph size must be under 5 MB.');
+      return;
+    }
+    setError('');
+
+    const localUrl = URL.createObjectURL(file);
+    setPhotoPreviewUrl((prev) => {
+      if (prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+      return localUrl;
+    });
+
+    if (!activeFormId) {
+      setPendingPhotoFile(file);
+      setSuccess('Photograph selected. Click "Save Draft" or "Save Details" to attach it permanently.');
+      return;
+    }
+
+    setUploadingPhoto(true);
+    try {
+      const fd = new FormData();
+      fd.append('photo', file);
+      const res = await apiFetch<{ form: SavedGatePassForm }>(`/api/gate-pass-forms/${activeFormId}/photo`, {
+        method: 'POST',
+        body: fd,
+        isFormData: true,
+      });
+      setPhotoFileId(res.form.photo_file_id);
+      setSuccess('Passport-size colour photograph uploaded and attached.');
+      await loadAll(activeFormId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to upload photograph');
+    } finally {
+      setUploadingPhoto(false);
+    }
+  }
+
+  async function handleSupportingDocSelected(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      setError('Supporting document must be under 10 MB.');
+      return;
+    }
+    setError('');
+    setSuccess('');
+    setUploadingDoc(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('document_type', docType);
+      fd.append('document_number', docNumber);
+      fd.append('expiry_date', docExpiry);
+      fd.append('remarks', docRemarks);
+      if (selectedContractId) fd.append('contract_id', selectedContractId);
+      if (selectedLocationId) fd.append('location_id', selectedLocationId);
+
+      const res = await apiFetch<{ ok: boolean; supporting_docs: SupportingDocRow[] }>(
+        `/api/workers/${workerId}/gate-pass-forms/supporting-docs`,
+        {
+          method: 'POST',
+          body: fd,
+          isFormData: true,
+        }
+      );
+      setSupportingDocs(res.supporting_docs || []);
+      setDocNumber('');
+      setDocExpiry('');
+      setDocRemarks('');
+      setSuccess(`Attached "${file.name}" as ${docType} to the worker's profile.`);
+      onSaved?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to upload supporting document');
+    } finally {
+      setUploadingDoc(false);
     }
   }
 
@@ -816,11 +1041,24 @@ export function WorkerGatePassPanel({
     }
   }
 
+  const copyPresentToPermanent = () => {
+    if (!form) return;
+    setForm({
+      ...form,
+      permanent_address: form.present_address,
+      perm_village_town: form.village_town,
+      perm_post_office: form.post_office,
+      perm_police_station: form.police_station,
+      perm_district_pin: [form.district, form.pin_code].filter(Boolean).join(' - '),
+      perm_state: form.state,
+    });
+  };
+
   if (loading || !form) {
     return (
       <div className="py-10 flex items-center justify-center gap-2 text-sm text-slate-600">
         <Loader2 className="w-4 h-4 animate-spin text-[#0B4EA2]" />
-        Loading IOCL Gate Pass / Character Verification profile...
+        Loading IOCL Guwahati Refinery Character &amp; Antecedent Verification Form...
       </div>
     );
   }
@@ -830,39 +1068,49 @@ export function WorkerGatePassPanel({
       {error && <InlineAlert type="error" message={error} onDismiss={() => setError('')} />}
       {success && <InlineAlert type="success" message={success} onDismiss={() => setSuccess('')} />}
 
-      {/* Top Toolbar */}
+      {/* Top Navigation & Active Version Strip */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-md">
             <button
               type="button"
               onClick={() => setSubView('form')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded ${
                 subView === 'form' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <FileText className="w-3.5 h-3.5" />
-              Form Editor
+              Particulars 1–22 Form
             </button>
             <button
               type="button"
-              onClick={() => setSubView('preview')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded ${
+              onClick={() => void handlePreviewPdf()}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded ${
                 subView === 'preview' ? 'bg-white text-[#0B4EA2] shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <Eye className="w-3.5 h-3.5" />
-              2-Page A4 Preview
+              Preview PDF
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubView('docs')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded ${
+                subView === 'docs' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Paperclip className="w-3.5 h-3.5" />
+              Supporting Docs ({supportingDocs.length})
             </button>
             <button
               type="button"
               onClick={() => setSubView('history')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded ${
                 subView === 'history' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <History className="w-3.5 h-3.5" />
-              Previous Forms ({forms.length})
+              View Previously Generated Forms ({forms.length})
             </button>
           </div>
 
@@ -874,45 +1122,98 @@ export function WorkerGatePassPanel({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {prefillData && workerMeta && (
-            <button
-              type="button"
-              onClick={() => {
-                const nextVer = forms.reduce((acc, item) => Math.max(acc, item.version_number), 0) + 1;
-                startNewApplication(prefillData, workerMeta, nextVer);
-                setSubView('form');
-              }}
-              className={btnSecondary}
-              title="Start a fresh Gate Pass application for a new Work Order or renewal"
-            >
-              <FilePlus2 className="w-3.5 h-3.5" />
-              New Application
-            </button>
-          )}
+        {prefillData && workerMeta && (
           <button
             type="button"
-            disabled={saving}
-            onClick={() => void saveDraftInternal()}
+            onClick={() => {
+              const nextVer = forms.reduce((acc, item) => Math.max(acc, item.version_number), 0) + 1;
+              startNewApplication(prefillData, workerMeta, nextVer, initialContractId);
+              setSubView('form');
+            }}
             className={btnSecondary}
+            title="Start a fresh Gate Pass application version"
           >
-            {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-            Save Draft
+            <FilePlus2 className="w-3.5 h-3.5" />
+            New Application
           </button>
-          <button
-            type="button"
-            disabled={generatingPdf || saving}
-            onClick={() => void handleGeneratePdf(false)}
-            className={btnPrimary}
-          >
-            {generatingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileCheck2 className="w-3.5 h-3.5" />}
-            Generate PDF
-          </button>
-        </div>
+        )}
+      </div>
+
+      {/* Explicit 7-Action Functional Bar */}
+      <div className="flex flex-wrap items-center gap-2 p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => void saveFormInternal('Draft')}
+          className={btnSecondary}
+        >
+          {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+          Save Draft
+        </button>
+
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => void saveFormInternal('Details')}
+          className={btnSecondary}
+        >
+          {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+          Save Details
+        </button>
+
+        <button
+          type="button"
+          disabled={loadingLivePreview}
+          onClick={() => void handlePreviewPdf()}
+          className={btnSecondary}
+        >
+          {loadingLivePreview ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Eye className="w-3.5 h-3.5" />}
+          Preview PDF
+        </button>
+
+        <button
+          type="button"
+          disabled={generatingPdf || saving}
+          onClick={() => void handleGeneratePdf(false)}
+          className={btnPrimary}
+        >
+          {generatingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileCheck2 className="w-3.5 h-3.5" />}
+          Generate Final PDF
+        </button>
+
+        <button
+          type="button"
+          disabled={!pdfFileId}
+          onClick={() => void handleDownloadPdf(pdfFileId, activeCode)}
+          className={`${btnSecondary} disabled:opacity-50`}
+          title={pdfFileId ? 'Download generated 2-page A4 PDF' : 'Generate Final PDF first'}
+        >
+          <Download className="w-3.5 h-3.5" />
+          Download PDF
+        </button>
+
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => void handleReopenAndEditDraft()}
+          className={btnSecondary}
+        >
+          <Pencil className="w-3.5 h-3.5" />
+          Reopen and Edit Draft
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSubView('history')}
+          className={btnSecondary}
+        >
+          <FolderOpen className="w-3.5 h-3.5" />
+          View Previously Generated Forms
+        </button>
       </div>
 
       {/* Missing Required Fields Warning */}
-      {missingFields.length > 0 && subView !== 'history' && (
+      {missingFields.length > 0 && subView !== 'history' && subView !== 'docs' && (
         <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-semibold">
@@ -925,7 +1226,7 @@ export function WorkerGatePassPanel({
               onClick={() => void handleGeneratePdf(true)}
               className="px-2.5 py-1 bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 rounded text-[11px] font-semibold"
             >
-              Generate Draft PDF (Keep Blank Cells Empty)
+              Generate Draft PDF (Leave Blank Cells Empty)
             </button>
           </div>
           <div className="flex flex-wrap gap-1.5">
@@ -941,24 +1242,24 @@ export function WorkerGatePassPanel({
         </div>
       )}
 
-      {/* Non-Approval Compliance Disclaimer */}
+      {/* Compliance Notice */}
       {activeStatus !== 'Approved' && subView !== 'history' && (
         <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-md flex items-center gap-2 text-[11px] text-slate-600">
           <ShieldAlert className="w-3.5 h-3.5 text-slate-500 shrink-0" />
           <span>
-            Status: <strong>{activeStatus}</strong>. Generated Gate Pass PDFs are application forms only and are not
-            officially approved or police-verified until signed/stamped by IOCL &amp; CISF authorities and marked{' '}
-            <strong>Approved</strong> by Admin.
+            Status: <strong>{activeStatus}</strong>. Generated PDFs reproduce the official 2-page IOCL Guwahati
+            Refinery Character &amp; Antecedent Verification Form for printing, signature, and submission — they are
+            not police-verified or officially approved until signed/stamped by EIC/SIC, HOD, HR (Security), and CISF.
           </span>
         </div>
       )}
 
       {/* ================================================================= */}
-      {/* VIEW 1: FULL STRUCTURED FORM EDITOR                               */}
+      {/* VIEW 1: PARTICULARS 1–22 FORM EDITOR                              */}
       {/* ================================================================= */}
       {subView === 'form' && (
-        <div className="space-y-5 max-h-[65vh] overflow-y-auto pr-1">
-          {/* Application Header + Passport Photo Upload */}
+        <div className="space-y-5 max-h-[62vh] overflow-y-auto pr-1">
+          {/* Application Context + Passport Photograph */}
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4 p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
             <div className="md:col-span-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
@@ -980,7 +1281,7 @@ export function WorkerGatePassPanel({
                   className={selectCls}
                 >
                   <option value="General">General Contractor Worker</option>
-                  <option value="TT Crew">TT Crew (Tank Truck Driver/Helper)</option>
+                  <option value="TT Crew">TT Crew (Driver / Tank Truck Crew)</option>
                   <option value="Security Guard">Security Guard (ESM / Non-ESM)</option>
                 </select>
               </div>
@@ -994,7 +1295,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>Work Order (Prefills Contract Details)</label>
+                <label className={labelCls}>Work Order (Prefills Particular 22 g–i)</label>
                 <select
                   value={selectedContractId}
                   onChange={(e) => handleContractChange(e.target.value)}
@@ -1024,7 +1325,7 @@ export function WorkerGatePassPanel({
                 </select>
               </div>
               <div>
-                <label className={labelCls}>Or Enter Location Name</label>
+                <label className={labelCls}>Location Name (Printable)</label>
                 <input
                   type="text"
                   value={form.location_name}
@@ -1046,7 +1347,7 @@ export function WorkerGatePassPanel({
                   />
                 ) : (
                   <span className="text-[10px] text-center text-slate-400 px-1 leading-tight">
-                    Colour Passport Photo
+                    Affix Recent Passport Photo
                   </span>
                 )}
               </div>
@@ -1070,14 +1371,14 @@ export function WorkerGatePassPanel({
             </div>
           </div>
 
-          {/* Section 1-3: Worker Personal Details */}
+          {/* Particulars 1–6 */}
           <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-3">
             <div className="text-xs font-bold uppercase tracking-wide text-[#0B4EA2]">
-              1–3. Worker Personal Particulars
+              Particulars 1–6: Details of Contractor / Contract Worker / Drivers
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
-                <label className={labelCls}>1. Full Name *</label>
+                <label className={labelCls}>1. Name in Full *</label>
                 <input
                   type="text"
                   value={form.full_name}
@@ -1086,7 +1387,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>2. Father&apos;s / Husband&apos;s Name *</label>
+                <label className={labelCls}>2. Father&apos;s Name *</label>
                 <input
                   type="text"
                   value={form.father_name}
@@ -1095,7 +1396,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>3a. Date of Birth *</label>
+                <label className={labelCls}>3. DOB (dd/mm/yy) *</label>
                 <input
                   type="date"
                   value={form.date_of_birth}
@@ -1104,7 +1405,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>3b. Age (Years)</label>
+                <label className={labelCls}>4. Age (Years)</label>
                 <input
                   type="text"
                   value={form.age}
@@ -1114,7 +1415,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>3c. Blood Group *</label>
+                <label className={labelCls}>5. Blood Group *</label>
                 <select
                   value={form.blood_group}
                   onChange={(e) => updateField('blood_group', e.target.value)}
@@ -1128,153 +1429,246 @@ export function WorkerGatePassPanel({
                 </select>
               </div>
               <div>
-                <label className={labelCls}>3d. Identification Mark *</label>
+                <label className={labelCls}>6. Identification Mark *</label>
                 <input
                   type="text"
                   value={form.identification_mark}
                   onChange={(e) => updateField('identification_mark', e.target.value)}
-                  placeholder="e.g. Mole on right cheek / Cut mark on left hand"
+                  placeholder="e.g. Mole on right cheek"
                   className={inputCls}
                 />
               </div>
             </div>
           </div>
 
-          {/* Section 4-7: Addresses & Contact */}
+          {/* Particular 7: 7(A) Present Address & 7(B) Past Address Side-by-Side */}
           <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs font-bold uppercase tracking-wide text-[#0B4EA2]">
-                4–7. Present, Past &amp; Permanent Address Details
+                7. Present Address (A) &amp; Past Address (B)
+              </div>
+              <span className="text-[11px] text-slate-500">
+                If staying at present address &lt; 5 years, also fill 7(B) Past Address
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* 7(A) Present Address */}
+              <div className="p-3 bg-slate-50/70 border border-slate-200 rounded-md space-y-2.5">
+                <div className="text-xs font-semibold text-slate-800">
+                  7(A). Present Address (Period of Stay)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="sm:col-span-2">
+                    <label className={labelCls}>Period of Stay *</label>
+                    <input
+                      type="text"
+                      value={form.present_period_of_stay}
+                      onChange={(e) => updateField('present_period_of_stay', e.target.value)}
+                      placeholder="e.g. Jan 2022 to Present (4 Years)"
+                      className={inputCls}
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className={labelCls}>House / Street / Locality (Optional)</label>
+                    <input
+                      type="text"
+                      value={form.present_address}
+                      onChange={(e) => updateField('present_address', e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>Village / Town *</label>
+                    <input
+                      type="text"
+                      value={form.village_town}
+                      onChange={(e) => updateField('village_town', e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>Post Office</label>
+                    <input
+                      type="text"
+                      value={form.post_office}
+                      onChange={(e) => updateField('post_office', e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>Police Station *</label>
+                    <input
+                      type="text"
+                      value={form.police_station}
+                      onChange={(e) => updateField('police_station', e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>District *</label>
+                    <input
+                      type="text"
+                      value={form.district}
+                      onChange={(e) => updateField('district', e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>Pin Code *</label>
+                    <input
+                      type="text"
+                      value={form.pin_code}
+                      onChange={(e) => updateField('pin_code', e.target.value)}
+                      maxLength={10}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>State *</label>
+                    <input
+                      type="text"
+                      value={form.state}
+                      onChange={(e) => updateField('state', e.target.value)}
+                      placeholder="Assam"
+                      className={inputCls}
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className={labelCls}>Mobile No. *</label>
+                    <input
+                      type="tel"
+                      value={form.mobile_number}
+                      onChange={(e) => updateField('mobile_number', e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* 7(B) Past Address */}
+              <div className="p-3 bg-slate-50/70 border border-slate-200 rounded-md space-y-2.5">
+                <div className="text-xs font-semibold text-slate-800">
+                  7(B). Past Address (Period)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="sm:col-span-2">
+                    <label className={labelCls}>Past Period of Stay</label>
+                    <input
+                      type="text"
+                      value={form.past_period_of_stay}
+                      onChange={(e) => updateField('past_period_of_stay', e.target.value)}
+                      placeholder="e.g. 2019 to Dec 2021"
+                      className={inputCls}
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className={labelCls}>Past House / Street / Locality</label>
+                    <input
+                      type="text"
+                      value={form.past_address}
+                      onChange={(e) => updateField('past_address', e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>Village / Town</label>
+                    <input
+                      type="text"
+                      value={form.past_village_town}
+                      onChange={(e) => updateField('past_village_town', e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>Post Office</label>
+                    <input
+                      type="text"
+                      value={form.past_post_office}
+                      onChange={(e) => updateField('past_post_office', e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>Police Station</label>
+                    <input
+                      type="text"
+                      value={form.past_police_station}
+                      onChange={(e) => updateField('past_police_station', e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>District</label>
+                    <input
+                      type="text"
+                      value={form.past_district}
+                      onChange={(e) => updateField('past_district', e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>Pin Code</label>
+                    <input
+                      type="text"
+                      value={form.past_pin_code}
+                      onChange={(e) => updateField('past_pin_code', e.target.value)}
+                      maxLength={10}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>State</label>
+                    <input
+                      type="text"
+                      value={form.past_state}
+                      onChange={(e) => updateField('past_state', e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className={labelCls}>Mobile No.</label>
+                    <input
+                      type="tel"
+                      value={form.past_mobile_number}
+                      onChange={(e) => updateField('past_mobile_number', e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Particulars 8–10: Aadhaar, PAN, Permanent Address & Place of Birth */}
+          <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold uppercase tracking-wide text-[#0B4EA2]">
+                Particulars 8–10: Aadhar / Govt. ID, PAN &amp; Permanent Address
               </div>
               <button
                 type="button"
-                onClick={() => updateField('permanent_address', form.present_address)}
+                onClick={copyPresentToPermanent}
                 className="text-[11px] font-medium text-[#0B4EA2] hover:underline"
               >
-                Copy Present Address to Permanent
+                Copy 7(A) Present Address into 10. Permanent Address
               </button>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="sm:col-span-2">
-                <label className={labelCls}>4a. Present Residential Address *</label>
-                <input
-                  type="text"
-                  value={form.present_address}
-                  onChange={(e) => updateField('present_address', e.target.value)}
-                  className={inputCls}
-                />
-              </div>
               <div>
-                <label className={labelCls}>4b. Period of Stay *</label>
-                <input
-                  type="text"
-                  value={form.present_period_of_stay}
-                  onChange={(e) => updateField('present_period_of_stay', e.target.value)}
-                  placeholder="e.g. Jan 2023 to Present"
-                  className={inputCls}
-                />
-              </div>
-              <div className="sm:col-span-3">
-                <label className={labelCls}>5. Past / Previous Residential Address</label>
-                <input
-                  type="text"
-                  value={form.past_address}
-                  onChange={(e) => updateField('past_address', e.target.value)}
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label className={labelCls}>6a. Village / Town</label>
-                <input
-                  type="text"
-                  value={form.village_town}
-                  onChange={(e) => updateField('village_town', e.target.value)}
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label className={labelCls}>6b. Post Office (P.O.)</label>
-                <input
-                  type="text"
-                  value={form.post_office}
-                  onChange={(e) => updateField('post_office', e.target.value)}
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label className={labelCls}>6c. Police Station (P.S.) *</label>
-                <input
-                  type="text"
-                  value={form.police_station}
-                  onChange={(e) => updateField('police_station', e.target.value)}
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label className={labelCls}>6d. District *</label>
-                <input
-                  type="text"
-                  value={form.district}
-                  onChange={(e) => updateField('district', e.target.value)}
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label className={labelCls}>6e. PIN Code *</label>
-                <input
-                  type="text"
-                  value={form.pin_code}
-                  onChange={(e) => updateField('pin_code', e.target.value)}
-                  maxLength={10}
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label className={labelCls}>6f. State *</label>
-                <input
-                  type="text"
-                  value={form.state}
-                  onChange={(e) => updateField('state', e.target.value)}
-                  placeholder="Assam"
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label className={labelCls}>6g. Mobile Number *</label>
-                <input
-                  type="tel"
-                  value={form.mobile_number}
-                  onChange={(e) => updateField('mobile_number', e.target.value)}
-                  className={inputCls}
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className={labelCls}>7. Permanent Home Address *</label>
-                <input
-                  type="text"
-                  value={form.permanent_address}
-                  onChange={(e) => updateField('permanent_address', e.target.value)}
-                  className={inputCls}
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Section 8-10: Identity & Employment History */}
-          <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-3">
-            <div className="text-xs font-bold uppercase tracking-wide text-[#0B4EA2]">
-              8–10. Identity Proof, Place of Birth &amp; Previous Employment
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div>
-                <label className={labelCls}>8a. Aadhaar Number (Encrypted at Rest)</label>
+                <label className={labelCls}>8a. Aadhar No. (Encrypted at Rest) *</label>
                 <input
                   type="text"
                   value={form.aadhaar_number}
                   onChange={(e) => updateField('aadhaar_number', e.target.value)}
-                  placeholder={workerMeta?.aadhaar_masked ? `Profile masked: ${workerMeta.aadhaar_masked}` : '12-digit Aadhaar'}
+                  placeholder="12-digit Aadhaar Number"
                   className={inputCls}
                 />
+                {workerMeta?.aadhaar_masked && !form.aadhaar_number && (
+                  <p className="text-[10px] text-slate-500 mt-0.5">
+                    Profile has masked Aadhaar ({workerMeta.aadhaar_masked}) — enter full number manually if required.
+                  </p>
+                )}
               </div>
               <div>
                 <label className={labelCls}>8b. Other Govt.-Approved ID Type</label>
@@ -1291,7 +1685,7 @@ export function WorkerGatePassPanel({
                 </select>
               </div>
               <div>
-                <label className={labelCls}>8c. Other Govt. ID Number</label>
+                <label className={labelCls}>8c. Other Govt. ID Number (if no Aadhaar)</label>
                 <input
                   type="text"
                   value={form.other_govt_id_number}
@@ -1300,112 +1694,163 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>8d. PAN Number</label>
+                <label className={labelCls}>9. PAN No. (Encrypted at Rest)</label>
                 <input
                   type="text"
                   value={form.pan_number}
                   onChange={(e) => updateField('pan_number', e.target.value.toUpperCase())}
                   placeholder="ABCDE1234F"
+                  maxLength={12}
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label className={labelCls}>10. Permanent Village / Town *</label>
+                <input
+                  type="text"
+                  value={form.perm_village_town}
+                  onChange={(e) => updateField('perm_village_town', e.target.value)}
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label className={labelCls}>10. Permanent Post Office</label>
+                <input
+                  type="text"
+                  value={form.perm_post_office}
+                  onChange={(e) => updateField('perm_post_office', e.target.value)}
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label className={labelCls}>10. Permanent Police Station</label>
+                <input
+                  type="text"
+                  value={form.perm_police_station}
+                  onChange={(e) => updateField('perm_police_station', e.target.value)}
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label className={labelCls}>10. Permanent District and Pin Code</label>
+                <input
+                  type="text"
+                  value={form.perm_district_pin}
+                  onChange={(e) => updateField('perm_district_pin', e.target.value)}
+                  placeholder="e.g. Kamrup Metro - 781020"
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label className={labelCls}>10. Permanent State</label>
+                <input
+                  type="text"
+                  value={form.perm_state}
+                  onChange={(e) => updateField('perm_state', e.target.value)}
+                  placeholder="Assam"
                   className={inputCls}
                 />
               </div>
               <div className="sm:col-span-2">
-                <label className={labelCls}>9. Place of Birth (Village/Town, District, State) *</label>
+                <label className={labelCls}>10. Permanent Full Street / House Line (Optional)</label>
+                <input
+                  type="text"
+                  value={form.permanent_address}
+                  onChange={(e) => updateField('permanent_address', e.target.value)}
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label className={labelCls}>10. Place of Birth *</label>
                 <input
                   type="text"
                   value={form.place_of_birth}
                   onChange={(e) => updateField('place_of_birth', e.target.value)}
-                  className={inputCls}
-                />
-              </div>
-              <div className="sm:col-span-3">
-                <label className={labelCls}>10. Previous Contract Employment Details</label>
-                <input
-                  type="text"
-                  value={form.previous_contract_employment}
-                  onChange={(e) => updateField('previous_contract_employment', e.target.value)}
-                  placeholder="Contractor name, refinery/plant, nature of work, period"
+                  placeholder="Village / Town, District, State"
                   className={inputCls}
                 />
               </div>
             </div>
           </div>
 
-          {/* Section 11: 5-Year Residence History */}
-          <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-2.5">
-            <div className="text-xs font-bold uppercase tracking-wide text-[#0B4EA2]">
-              11. Residence History for the Last Five (5) Years
-            </div>
-            <div className="space-y-2">
-              {form.residence_history.map((entry, idx) => (
-                <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 p-2 bg-slate-50 rounded border border-slate-200">
-                  <div className="sm:col-span-2">
-                    <label className="text-[10px] font-semibold text-slate-600">From ({idx + 1})</label>
-                    <input
-                      type="text"
-                      value={entry.from_date}
-                      onChange={(e) => {
-                        const copy = [...form.residence_history];
-                        copy[idx] = { ...copy[idx], from_date: e.target.value };
-                        updateField('residence_history', copy);
-                      }}
-                      placeholder="MM/YYYY"
-                      className={inputCls}
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="text-[10px] font-semibold text-slate-600">To</label>
-                    <input
-                      type="text"
-                      value={entry.to_date}
-                      onChange={(e) => {
-                        const copy = [...form.residence_history];
-                        copy[idx] = { ...copy[idx], to_date: e.target.value };
-                        updateField('residence_history', copy);
-                      }}
-                      placeholder="MM/YYYY"
-                      className={inputCls}
-                    />
-                  </div>
-                  <div className="sm:col-span-5">
-                    <label className="text-[10px] font-semibold text-slate-600">Complete Address</label>
-                    <input
-                      type="text"
-                      value={entry.address}
-                      onChange={(e) => {
-                        const copy = [...form.residence_history];
-                        copy[idx] = { ...copy[idx], address: e.target.value };
-                        updateField('residence_history', copy);
-                      }}
-                      className={inputCls}
-                    />
-                  </div>
-                  <div className="sm:col-span-3">
-                    <label className="text-[10px] font-semibold text-slate-600">Police Station &amp; District</label>
-                    <input
-                      type="text"
-                      value={entry.police_station_district}
-                      onChange={(e) => {
-                        const copy = [...form.residence_history];
-                        copy[idx] = { ...copy[idx], police_station_district: e.target.value };
-                        updateField('residence_history', copy);
-                      }}
-                      className={inputCls}
-                    />
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Section 12-13: Arrest/Prosecution Declaration & Two References */}
+          {/* Particulars 11–14: Previous Employment, 5-Year Residence, Antecedent, 2 References */}
           <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-3">
             <div className="text-xs font-bold uppercase tracking-wide text-[#0B4EA2]">
-              12–13. Antecedent Declaration &amp; Two References
+              Particulars 11–14: Previous Contract Work, 5-Year Residence, Antecedent &amp; References
             </div>
+
+            <div>
+              <label className={labelCls}>
+                11. Whether employed previously as contract workman (if so, Contractor / Establishment &amp; Duration)
+              </label>
+              <input
+                type="text"
+                value={form.previous_contract_employment}
+                onChange={(e) => updateField('previous_contract_employment', e.target.value)}
+                placeholder="Leave blank or enter Nil / Contractor name & duration"
+                className={inputCls}
+              />
+            </div>
+
+            <div>
+              <label className={labelCls}>12. Places where resided during the last five years</label>
+              <div className="space-y-2 mt-1">
+                {form.residence_history.map((row, idx) => (
+                  <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                    <input
+                      type="text"
+                      value={row.from_date}
+                      onChange={(e) => {
+                        const next = [...form.residence_history];
+                        next[idx] = { ...next[idx], from_date: e.target.value };
+                        updateField('residence_history', next);
+                      }}
+                      placeholder="From (MM/YYYY)"
+                      className={`${inputCls} sm:col-span-2`}
+                    />
+                    <input
+                      type="text"
+                      value={row.to_date}
+                      onChange={(e) => {
+                        const next = [...form.residence_history];
+                        next[idx] = { ...next[idx], to_date: e.target.value };
+                        updateField('residence_history', next);
+                      }}
+                      placeholder="To (MM/YYYY)"
+                      className={`${inputCls} sm:col-span-2`}
+                    />
+                    <input
+                      type="text"
+                      value={row.address}
+                      onChange={(e) => {
+                        const next = [...form.residence_history];
+                        next[idx] = { ...next[idx], address: e.target.value };
+                        updateField('residence_history', next);
+                      }}
+                      placeholder={`Residential Address #${idx + 1}`}
+                      className={`${inputCls} sm:col-span-5`}
+                    />
+                    <input
+                      type="text"
+                      value={row.police_station_district}
+                      onChange={(e) => {
+                        const next = [...form.residence_history];
+                        next[idx] = { ...next[idx], police_station_district: e.target.value };
+                        updateField('residence_history', next);
+                      }}
+                      placeholder="P.S. / District"
+                      className={`${inputCls} sm:col-span-3`}
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
-                <label className={labelCls}>12a. Ever Arrested / Prosecuted / Convicted? *</label>
+                <label className={labelCls}>
+                  13. Ever arrested / prosecuted / kept under detention / fined / convicted? *
+                </label>
                 <select
                   value={form.arrest_prosecution_flag}
                   onChange={(e) =>
@@ -1415,81 +1860,82 @@ export function WorkerGatePassPanel({
                 >
                   <option value="">-- Select --</option>
                   <option value="No">No</option>
-                  <option value="Yes">Yes (Specify Details)</option>
+                  <option value="Yes">Yes (Specify full particulars)</option>
                 </select>
               </div>
               <div className="sm:col-span-2">
-                <label className={labelCls}>12b. Case / Court Details (Required if Yes)</label>
+                <label className={labelCls}>13. Particulars / Details (if Yes)</label>
                 <input
                   type="text"
                   value={form.arrest_prosecution_details}
                   onChange={(e) => updateField('arrest_prosecution_details', e.target.value)}
-                  disabled={form.arrest_prosecution_flag !== 'Yes'}
-                  placeholder="Leave blank if No"
+                  placeholder="Case / FIR / Court details if applicable"
                   className={inputCls}
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+            <div className="space-y-2">
+              <label className={labelCls}>
+                14. Names, Addresses &amp; Contact / Mobile Numbers of Two References (Not Relatives) *
+              </label>
               {[0, 1].map((idx) => (
-                <div key={idx} className="p-2.5 bg-slate-50 border border-slate-200 rounded space-y-2">
-                  <div className="text-[11px] font-semibold text-slate-700">13. Reference {idx + 1} *</div>
+                <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                   <input
                     type="text"
                     value={form.references[idx].name}
                     onChange={(e) => {
-                      const copy: [ReferencePerson, ReferencePerson] = [
+                      const next: [ReferencePerson, ReferencePerson] = [
                         { ...form.references[0] },
                         { ...form.references[1] },
                       ];
-                      copy[idx].name = e.target.value;
-                      updateField('references', copy);
+                      next[idx].name = e.target.value;
+                      updateField('references', next);
                     }}
-                    placeholder="Full Name"
-                    className={inputCls}
+                    placeholder={`Reference ${idx + 1} Full Name *`}
+                    className={`${inputCls} sm:col-span-3`}
                   />
                   <input
                     type="text"
                     value={form.references[idx].address}
                     onChange={(e) => {
-                      const copy: [ReferencePerson, ReferencePerson] = [
+                      const next: [ReferencePerson, ReferencePerson] = [
                         { ...form.references[0] },
                         { ...form.references[1] },
                       ];
-                      copy[idx].address = e.target.value;
-                      updateField('references', copy);
+                      next[idx].address = e.target.value;
+                      updateField('references', next);
                     }}
-                    placeholder="Complete Address"
-                    className={inputCls}
+                    placeholder={`Reference ${idx + 1} Full Address`}
+                    className={`${inputCls} sm:col-span-6`}
                   />
                   <input
                     type="tel"
                     value={form.references[idx].mobile}
                     onChange={(e) => {
-                      const copy: [ReferencePerson, ReferencePerson] = [
+                      const next: [ReferencePerson, ReferencePerson] = [
                         { ...form.references[0] },
                         { ...form.references[1] },
                       ];
-                      copy[idx].mobile = e.target.value;
-                      updateField('references', copy);
+                      next[idx].mobile = e.target.value;
+                      updateField('references', next);
                     }}
-                    placeholder="Contact Mobile Number"
-                    className={inputCls}
+                    placeholder={`Mobile No. *`}
+                    className={`${inputCls} sm:col-span-3`}
                   />
                 </div>
               ))}
             </div>
           </div>
 
-          {/* Section 14: UAN, PF, Bank & Previous Pass */}
+          {/* Particulars 15–18: UAN, PF, Bank, Previous Pass */}
           <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-3">
             <div className="text-xs font-bold uppercase tracking-wide text-[#0B4EA2]">
-              14. UAN, PF, Bank Account &amp; Previous Gate Pass Details
+              Particulars 15–18: UAN, Previous PF, Bank A/C &amp; Previous Pass Reference
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
-                <label className={labelCls}>UAN Number</label>
+                <label className={labelCls}>15. UAN No.</label>
                 <input
                   type="text"
                   value={form.uan_number}
@@ -1498,7 +1944,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>Previous PF Number</label>
+                <label className={labelCls}>16. PF No. of Last Employment</label>
                 <input
                   type="text"
                   value={form.previous_pf_number}
@@ -1507,17 +1953,17 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>Previous Pass Reference</label>
+                <label className={labelCls}>18. Previous Pass Reference (if any)</label>
                 <input
                   type="text"
                   value={form.previous_pass_reference}
                   onChange={(e) => updateField('previous_pass_reference', e.target.value)}
-                  placeholder="Pass No. & Validity"
+                  placeholder="Previous Gate Pass No. & Validity"
                   className={inputCls}
                 />
               </div>
               <div>
-                <label className={labelCls}>Bank Name</label>
+                <label className={labelCls}>17a. Bank Name</label>
                 <input
                   type="text"
                   value={form.bank_name}
@@ -1526,16 +1972,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>Bank Branch</label>
-                <input
-                  type="text"
-                  value={form.bank_branch}
-                  onChange={(e) => updateField('bank_branch', e.target.value)}
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label className={labelCls}>Bank Account No. (Encrypted)</label>
+                <label className={labelCls}>17b. Bank A/C No. (Encrypted at Rest)</label>
                 <input
                   type="text"
                   value={form.bank_account_number}
@@ -1543,33 +1980,38 @@ export function WorkerGatePassPanel({
                   className={inputCls}
                 />
               </div>
-              <div>
-                <label className={labelCls}>IFSC Code</label>
-                <input
-                  type="text"
-                  value={form.bank_ifsc}
-                  onChange={(e) => updateField('bank_ifsc', e.target.value.toUpperCase())}
-                  className={inputCls}
-                />
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className={labelCls}>17c. IFSC Code</label>
+                  <input
+                    type="text"
+                    value={form.bank_ifsc}
+                    onChange={(e) => updateField('bank_ifsc', e.target.value.toUpperCase())}
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>17d. Branch</label>
+                  <input
+                    type="text"
+                    value={form.bank_branch}
+                    onChange={(e) => updateField('bank_branch', e.target.value)}
+                    className={inputCls}
+                  />
+                </div>
               </div>
             </div>
           </div>
 
-          {/* Section 15-16: TT Crew & Security Guard Specifics */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div
-              className={`p-3.5 border rounded-lg space-y-2.5 ${
-                form.category_type === 'TT Crew'
-                  ? 'bg-blue-50/60 border-blue-300'
-                  : 'bg-white border-slate-200'
-              }`}
-            >
+          {/* Particulars 19 & 20: TT Crew & Security Guards */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-3">
               <div className="text-xs font-bold uppercase tracking-wide text-[#0B4EA2]">
-                15. For TT Crew Only {form.category_type === 'TT Crew' ? '(Required)' : '(Optional)'}
+                19. For TT Crew {form.category_type === 'TT Crew' ? '(Required)' : '(If Applicable)'}
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className={labelCls}>Driving Licence Number</label>
+                  <label className={labelCls}>19(a). Driving License No.</label>
                   <input
                     type="text"
                     value={form.tt_driving_licence_no}
@@ -1578,7 +2020,7 @@ export function WorkerGatePassPanel({
                   />
                 </div>
                 <div>
-                  <label className={labelCls}>DL Validity Date</label>
+                  <label className={labelCls}>19(a). DL Validity Date</label>
                   <input
                     type="date"
                     value={form.tt_dl_validity}
@@ -1587,7 +2029,7 @@ export function WorkerGatePassPanel({
                   />
                 </div>
                 <div>
-                  <label className={labelCls}>Issuing Authority (RTO)</label>
+                  <label className={labelCls}>19(b). Issuing Authority</label>
                   <input
                     type="text"
                     value={form.tt_issuing_authority}
@@ -1596,32 +2038,24 @@ export function WorkerGatePassPanel({
                   />
                 </div>
                 <div>
-                  <label className={labelCls}>Vehicle Registration No.</label>
+                  <label className={labelCls}>19(c). Operating Vehicle Registration No.</label>
                   <input
                     type="text"
                     value={form.tt_vehicle_reg_no}
                     onChange={(e) => updateField('tt_vehicle_reg_no', e.target.value.toUpperCase())}
-                    placeholder="AS01XX1234"
                     className={inputCls}
                   />
                 </div>
               </div>
             </div>
 
-            <div
-              className={`p-3.5 border rounded-lg space-y-2.5 ${
-                form.category_type === 'Security Guard'
-                  ? 'bg-blue-50/60 border-blue-300'
-                  : 'bg-white border-slate-200'
-              }`}
-            >
+            <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-3">
               <div className="text-xs font-bold uppercase tracking-wide text-[#0B4EA2]">
-                16. For Security Guards Only{' '}
-                {form.category_type === 'Security Guard' ? '(Required)' : '(Optional)'}
+                20. For Security Guards {form.category_type === 'Security Guard' ? '(Required)' : '(If Applicable)'}
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className={labelCls}>ESM / Non-ESM Status</label>
+                  <label className={labelCls}>20(a). ESM / Non-ESM Status</label>
                   <select
                     value={form.sg_esm_status}
                     onChange={(e) =>
@@ -1629,13 +2063,13 @@ export function WorkerGatePassPanel({
                     }
                     className={selectCls}
                   >
-                    <option value="">-- N/A --</option>
+                    <option value="">-- Select --</option>
                     <option value="ESM">ESM (Ex-Serviceman)</option>
                     <option value="Non-ESM">Non-ESM</option>
                   </select>
                 </div>
                 <div>
-                  <label className={labelCls}>Service Book Reference</label>
+                  <label className={labelCls}>20(b). Conduct &amp; Discharge Book Ref. No.</label>
                   <input
                     type="text"
                     value={form.sg_service_book_ref}
@@ -1644,7 +2078,7 @@ export function WorkerGatePassPanel({
                   />
                 </div>
                 <div className="sm:col-span-2">
-                  <label className={labelCls}>Rank / Force / Unit (if ESM)</label>
+                  <label className={labelCls}>Rank / Service Unit (Optional)</label>
                   <input
                     type="text"
                     value={form.sg_rank_unit}
@@ -1656,10 +2090,10 @@ export function WorkerGatePassPanel({
             </div>
           </div>
 
-          {/* Section 17: Worker Declaration */}
+          {/* Particular 21: Worker Declaration */}
           <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-3">
             <div className="text-xs font-bold uppercase tracking-wide text-[#0B4EA2]">
-              17. Worker Declaration Place &amp; Date
+              21. Worker Declaration (Page 2)
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
@@ -1668,6 +2102,7 @@ export function WorkerGatePassPanel({
                   type="text"
                   value={form.declaration_place}
                   onChange={(e) => updateField('declaration_place', e.target.value)}
+                  placeholder="Guwahati"
                   className={inputCls}
                 />
               </div>
@@ -1683,27 +2118,27 @@ export function WorkerGatePassPanel({
             </div>
           </div>
 
-          {/* Section 18: Contractor Details */}
+          {/* Particular 22: Details of Contractor Engaging the Above Person */}
           <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs font-bold uppercase tracking-wide text-[#0B4EA2]">
-                18. Contractor / Agency Particulars &amp; Work Order Details
+                22. Details of Contractor Engaging the Above Person (Page 2)
               </div>
               {isAdmin && (
                 <button
                   type="button"
                   disabled={savingDefaults}
                   onClick={() => void handleSaveContractorDefaults()}
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0B4EA2] hover:underline"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-slate-100 hover:bg-slate-200 text-slate-800 rounded border border-slate-300"
                 >
-                  {savingDefaults ? <Loader2 className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
-                  Save as Default Contractor Details
+                  {savingDefaults ? <Loader2 className="w-3 h-3 animate-spin" /> : <ShieldCheck className="w-3 h-3" />}
+                  Save as Company-Wide Defaults
                 </button>
               )}
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
-                <label className={labelCls}>Contractor / Firm Name *</label>
+                <label className={labelCls}>22(a). Name of Contractor *</label>
                 <input
                   type="text"
                   value={form.contractor_name}
@@ -1712,7 +2147,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>Contractor&apos;s Father&apos;s Name</label>
+                <label className={labelCls}>22(b). Father&apos;s Name</label>
                 <input
                   type="text"
                   value={form.contractor_father_name}
@@ -1721,7 +2156,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>Contractor Mobile Number *</label>
+                <label className={labelCls}>22(c). Mobile No. *</label>
                 <input
                   type="tel"
                   value={form.contractor_mobile}
@@ -1730,7 +2165,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div className="sm:col-span-3">
-                <label className={labelCls}>Contractor Full Postal Address *</label>
+                <label className={labelCls}>22(d). Full Address of Contractor *</label>
                 <input
                   type="text"
                   value={form.contractor_address}
@@ -1739,7 +2174,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>Contractor PAN (Encrypted)</label>
+                <label className={labelCls}>22(e). PAN No. (Encrypted)</label>
                 <input
                   type="text"
                   value={form.contractor_pan}
@@ -1748,7 +2183,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>Contractor Aadhaar (Encrypted)</label>
+                <label className={labelCls}>22(f). Aadhar No. (Encrypted)</label>
                 <input
                   type="text"
                   value={form.contractor_aadhaar}
@@ -1757,7 +2192,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>Work Order Number *</label>
+                <label className={labelCls}>22(g). Work Order No. *</label>
                 <input
                   type="text"
                   value={form.work_order_number}
@@ -1766,7 +2201,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>Work Order Date</label>
+                <label className={labelCls}>22(g). Work Order Date</label>
                 <input
                   type="date"
                   value={form.work_order_date}
@@ -1775,7 +2210,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>WO Completion Date *</label>
+                <label className={labelCls}>22(i). Date of Completion of Work Order *</label>
                 <input
                   type="date"
                   value={form.work_order_completion_date}
@@ -1784,7 +2219,7 @@ export function WorkerGatePassPanel({
                 />
               </div>
               <div>
-                <label className={labelCls}>Contractor PF Code</label>
+                <label className={labelCls}>22(j). P.F. Code</label>
                 <input
                   type="text"
                   value={form.contractor_pf_code}
@@ -1792,21 +2227,21 @@ export function WorkerGatePassPanel({
                   className={inputCls}
                 />
               </div>
-              <div>
-                <label className={labelCls}>Contractor ESI Code</label>
-                <input
-                  type="text"
-                  value={form.contractor_esi_code}
-                  onChange={(e) => updateField('contractor_esi_code', e.target.value)}
-                  className={inputCls}
-                />
-              </div>
               <div className="sm:col-span-2">
-                <label className={labelCls}>Name of Work / Contract Description *</label>
+                <label className={labelCls}>22(h). Name of Work *</label>
                 <input
                   type="text"
                   value={form.name_of_work}
                   onChange={(e) => updateField('name_of_work', e.target.value)}
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label className={labelCls}>22(k). ESI Code</label>
+                <input
+                  type="text"
+                  value={form.contractor_esi_code}
+                  onChange={(e) => updateField('contractor_esi_code', e.target.value)}
                   className={inputCls}
                 />
               </div>
@@ -1816,26 +2251,25 @@ export function WorkerGatePassPanel({
       )}
 
       {/* ================================================================= */}
-      {/* VIEW 2: EXACT 2-PAGE A4 PREVIEW & GENERATED PDF DOWNLOAD / PRINT  */}
+      {/* VIEW 2: EXACT 2-PAGE A4 LIVE PDF PREVIEW                          */}
       {/* ================================================================= */}
       {subView === 'preview' && (
-        <div className="space-y-4 max-h-[66vh] overflow-y-auto pr-1">
-          {/* Generated PDF Action Strip */}
-          <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-blue-50 border border-blue-200 rounded-lg">
-            <div className="text-xs text-blue-950">
-              {pdfFileId ? (
-                <span className="inline-flex items-center gap-1.5 font-semibold">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                  Print-ready 2-page A4 PDF generated &amp; saved to Worker Profile ({activeCode})
-                </span>
-              ) : (
-                <span className="font-medium">
-                  Live 2-Page A4 Layout Preview — click <strong>Generate PDF</strong> to create and save the final
-                  print-ready PDF.
-                </span>
-              )}
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="text-xs text-slate-700">
+              Live 2-page A4 IOCL Guwahati Refinery Character &amp; Antecedent Verification Form (Particulars 1–22).
+              Preview reflects your current editor values without creating duplicate files.
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={loadingLivePreview}
+                onClick={() => void handlePreviewPdf()}
+                className={btnSecondary}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingLivePreview ? 'animate-spin' : ''}`} />
+                Refresh Live Preview
+              </button>
               {pdfFileId && (
                 <>
                   <button
@@ -1844,483 +2278,259 @@ export function WorkerGatePassPanel({
                     className={btnSecondary}
                   >
                     <Download className="w-3.5 h-3.5" />
-                    Download PDF
+                    Download Saved PDF
                   </button>
                   <button
                     type="button"
                     onClick={() => void handlePrintPdf(pdfFileId)}
-                    className={btnPrimary}
+                    className={btnSecondary}
                   >
                     <Printer className="w-3.5 h-3.5" />
-                    Print A4 PDF
+                    Print PDF
                   </button>
                 </>
               )}
             </div>
           </div>
 
-          {/* Embedded Actual Generated PDF Viewer when available */}
-          {pdfPreviewUrl && (
+          {loadingLivePreview ? (
+            <div className="h-[60vh] border border-slate-200 rounded-lg bg-white flex flex-col items-center justify-center gap-2 text-sm text-slate-600">
+              <Loader2 className="w-5 h-5 animate-spin text-[#0B4EA2]" />
+              Rendering exact 2-page A4 PDF preview...
+            </div>
+          ) : livePreviewPdfUrl ? (
             <div className="border border-slate-300 rounded-lg overflow-hidden bg-slate-100">
-              <div className="px-3 py-1.5 bg-slate-200 text-[11px] font-semibold text-slate-700 flex items-center justify-between">
-                <span>Generated Official 2-Page A4 PDF ({activeCode})</span>
-                <span>A4 Portrait (210 mm × 297 mm)</span>
-              </div>
               <iframe
-                src={pdfPreviewUrl}
-                title={`IOCL Gate Pass PDF ${activeCode}`}
-                className="w-full h-[520px] bg-white"
+                src={livePreviewPdfUrl}
+                title="IOCL Gate Pass 2-Page A4 Preview"
+                className="w-full h-[64vh] bg-white"
               />
             </div>
+          ) : (
+            <div className="p-8 text-center border border-dashed border-slate-300 rounded-lg bg-white space-y-2">
+              <p className="text-sm text-slate-600">Click &ldquo;Preview PDF&rdquo; to render the exact 2-page form.</p>
+              <button type="button" onClick={() => void handlePreviewPdf()} className={btnPrimary}>
+                <Eye className="w-3.5 h-3.5" />
+                Render Preview Now
+              </button>
+            </div>
           )}
+        </div>
+      )}
 
-          {/* Live HTML A4 Sheet Mirror (Page 1 & Page 2) */}
-          <div className="space-y-4">
-            {/* PAGE 1 */}
-            <div className="bg-white border-2 border-slate-800 p-4 text-[11px] text-slate-900 shadow-sm">
-              <div className="flex gap-3 mb-2">
-                <div className="flex-1 border border-slate-700 bg-slate-50 p-2 text-center flex flex-col justify-between">
-                  <div>
-                    <div className="text-xs font-bold text-[#0B4EA2]">
-                      INDIAN OIL CORPORATION LIMITED (REFINERIES DIVISION)
-                    </div>
-                    <div className="text-[11px] font-bold">
-                      {(form.refinery_unit || 'IOCL GUWAHATI REFINERY').toUpperCase()}, NOONMATI, GUWAHATI – 781020
-                    </div>
-                    <div className="border-t border-[#0B4EA2] my-1" />
-                    <div className="text-[11px] font-bold">
-                      APPLICATION FORM FOR CONTRACTOR WORKER GATE PASS &amp; CHARACTER / ANTECEDENT VERIFICATION
-                    </div>
-                  </div>
-                  <div className="text-[10px] text-slate-600 pt-1 border-t border-slate-300 flex flex-wrap justify-between gap-2">
-                    <span>
-                      Ref: <strong>{activeCode}</strong> (v{activeVersion}) | Worker ID:{' '}
-                      <strong>{workerMeta?.staff_code || `W-${workerId}`}</strong>
-                    </span>
-                    <span>
-                      Category: <strong>{form.category_type}</strong> | WO:{' '}
-                      <strong>{form.work_order_number || '—'}</strong>
-                    </span>
-                  </div>
-                </div>
-                <div className="w-[88px] h-[108px] border border-slate-900 bg-white flex items-center justify-center overflow-hidden shrink-0">
-                  {photoPreviewUrl ? (
-                    <img src={photoPreviewUrl} alt="Worker" className="w-full h-full object-cover" />
-                  ) : (
-                    <span className="text-[9px] font-semibold text-slate-400 text-center px-1">
-                      AFFIX RECENT COLOUR PASSPORT PHOTOGRAPH
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              <div className="bg-blue-50 border border-slate-700 px-2 py-1 text-[10px] font-bold text-[#0B4EA2]">
-                PART I — WORKER PERSONAL PARTICULARS, ADDRESSES &amp; ANTECEDENT VERIFICATION
-              </div>
-              <table className="w-full border-collapse text-[10.5px]">
-                <tbody>
-                  <tr>
-                    <td className="border border-slate-700 bg-slate-50 w-7 text-center font-bold p-1">1</td>
-                    <td className="border border-slate-700 font-semibold p-1 w-48">Full Name (BLOCK LETTERS)</td>
-                    <td className="border border-slate-700 p-1 font-bold uppercase" colSpan={3}>
-                      {form.full_name}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-700 bg-slate-50 text-center font-bold p-1">2</td>
-                    <td className="border border-slate-700 font-semibold p-1">Father&apos;s / Husband&apos;s Name</td>
-                    <td className="border border-slate-700 p-1 uppercase" colSpan={3}>
-                      {form.father_name}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-700 bg-slate-50 text-center font-bold p-1">3</td>
-                    <td className="border border-slate-700 p-1">
-                      <span className="text-[9px] font-bold text-slate-500 block">Date of Birth</span>
-                      {fmtDate(form.date_of_birth)}
-                    </td>
-                    <td className="border border-slate-700 p-1">
-                      <span className="text-[9px] font-bold text-slate-500 block">Age / Blood Group</span>
-                      {form.age || computeAgeClient(form.date_of_birth)} {form.blood_group ? `/ ${form.blood_group}` : ''}
-                    </td>
-                    <td className="border border-slate-700 p-1" colSpan={2}>
-                      <span className="text-[9px] font-bold text-slate-500 block">Identification Mark</span>
-                      {form.identification_mark}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-700 bg-slate-50 text-center font-bold p-1">4</td>
-                    <td className="border border-slate-700 p-1" colSpan={3}>
-                      <span className="text-[9px] font-bold text-slate-500 block">Present Residential Address</span>
-                      {form.present_address}
-                    </td>
-                    <td className="border border-slate-700 p-1">
-                      <span className="text-[9px] font-bold text-slate-500 block">Period of Stay</span>
-                      {form.present_period_of_stay}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-700 bg-slate-50 text-center font-bold p-1">5</td>
-                    <td className="border border-slate-700 font-semibold p-1">Past Address</td>
-                    <td className="border border-slate-700 p-1" colSpan={3}>
-                      {form.past_address}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-700 bg-slate-50 text-center font-bold p-1" rowSpan={2}>
-                      6
-                    </td>
-                    <td className="border border-slate-700 p-1">
-                      <span className="text-[9px] font-bold text-slate-500 block">Village / Town</span>
-                      {form.village_town}
-                    </td>
-                    <td className="border border-slate-700 p-1">
-                      <span className="text-[9px] font-bold text-slate-500 block">Post Office</span>
-                      {form.post_office}
-                    </td>
-                    <td className="border border-slate-700 p-1" colSpan={2}>
-                      <span className="text-[9px] font-bold text-slate-500 block">Police Station</span>
-                      {form.police_station}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-700 p-1">
-                      <span className="text-[9px] font-bold text-slate-500 block">District</span>
-                      {form.district}
-                    </td>
-                    <td className="border border-slate-700 p-1">
-                      <span className="text-[9px] font-bold text-slate-500 block">PIN Code</span>
-                      {form.pin_code}
-                    </td>
-                    <td className="border border-slate-700 p-1">
-                      <span className="text-[9px] font-bold text-slate-500 block">State</span>
-                      {form.state}
-                    </td>
-                    <td className="border border-slate-700 p-1 font-semibold">
-                      <span className="text-[9px] font-bold text-slate-500 block">Mobile Number</span>
-                      {form.mobile_number}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-700 bg-slate-50 text-center font-bold p-1">7</td>
-                    <td className="border border-slate-700 font-semibold p-1">Permanent Address</td>
-                    <td className="border border-slate-700 p-1" colSpan={3}>
-                      {form.permanent_address}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-700 bg-slate-50 text-center font-bold p-1">8</td>
-                    <td className="border border-slate-700 p-1" colSpan={3}>
-                      <span className="text-[9px] font-bold text-slate-500 block">Aadhaar / Other Govt.-Approved ID</span>
-                      <span className="font-semibold">
-                        {form.aadhaar_number ? `Aadhaar: ${form.aadhaar_number}` : ''}
-                        {form.aadhaar_number && form.other_govt_id_number ? ' | ' : ''}
-                        {form.other_govt_id_number ? `${form.id_proof_type}: ${form.other_govt_id_number}` : ''}
-                      </span>
-                    </td>
-                    <td className="border border-slate-700 p-1 font-semibold">
-                      <span className="text-[9px] font-bold text-slate-500 block">PAN Number</span>
-                      {form.pan_number}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-700 bg-slate-50 text-center font-bold p-1">9</td>
-                    <td className="border border-slate-700 font-semibold p-1">Place of Birth</td>
-                    <td className="border border-slate-700 p-1" colSpan={3}>
-                      {form.place_of_birth}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-700 bg-slate-50 text-center font-bold p-1">10</td>
-                    <td className="border border-slate-700 font-semibold p-1">Previous Contract Employment</td>
-                    <td className="border border-slate-700 p-1" colSpan={3}>
-                      {form.previous_contract_employment}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-700 bg-slate-50 text-center font-bold p-1">11</td>
-                    <td className="border border-slate-700 p-1" colSpan={4}>
-                      <div className="font-bold text-[10px] mb-1">Residence History for the Last Five (5) Years</div>
-                      <table className="w-full border-collapse text-[10px]">
-                        <thead>
-                          <tr className="bg-slate-50">
-                            <th className="border border-slate-500 p-0.5 w-20">From</th>
-                            <th className="border border-slate-500 p-0.5 w-20">To</th>
-                            <th className="border border-slate-500 p-0.5 text-left">Complete Address</th>
-                            <th className="border border-slate-500 p-0.5 text-left w-36">PS &amp; District</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {form.residence_history.map((r, i) => (
-                            <tr key={i}>
-                              <td className="border border-slate-500 p-0.5 text-center h-5">{r.from_date}</td>
-                              <td className="border border-slate-500 p-0.5 text-center">{r.to_date}</td>
-                              <td className="border border-slate-500 p-0.5">{r.address}</td>
-                              <td className="border border-slate-500 p-0.5">{r.police_station_district}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-700 bg-slate-50 text-center font-bold p-1">12</td>
-                    <td className="border border-slate-700 p-1" colSpan={4}>
-                      <span className="text-[9px] font-bold text-slate-500 block">
-                        Arrest / Prosecution / Detention / Conviction Declaration
-                      </span>
-                      {form.arrest_prosecution_flag === 'Yes'
-                        ? `YES — ${form.arrest_prosecution_details}`
-                        : form.arrest_prosecution_flag === 'No'
-                        ? 'NO — Never arrested, prosecuted, detained or convicted by any Court of Law.'
-                        : ''}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-700 bg-slate-50 text-center font-bold p-1">13</td>
-                    <td className="border border-slate-700 p-1" colSpan={4}>
-                      <div className="font-bold text-[10px] mb-1">Two References (Not Relatives)</div>
-                      {form.references.map((ref, i) => (
-                        <div key={i} className="text-[10px]">
-                          <strong>{i + 1}.</strong> {ref.name} {ref.address ? `— ${ref.address}` : ''}{' '}
-                          {ref.mobile ? `(Mob: ${ref.mobile})` : ''}
-                        </div>
-                      ))}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="border border-slate-700 bg-slate-50 text-center font-bold p-1">14</td>
-                    <td className="border border-slate-700 p-1" colSpan={2}>
-                      <span className="text-[9px] font-bold text-slate-500 block">UAN / Previous PF No.</span>
-                      {form.uan_number} {form.previous_pf_number ? `/ Prev PF: ${form.previous_pf_number}` : ''}
-                    </td>
-                    <td className="border border-slate-700 p-1" colSpan={2}>
-                      <span className="text-[9px] font-bold text-slate-500 block">Bank Account &amp; Previous Pass</span>
-                      {[form.bank_name, form.bank_account_number, form.bank_ifsc].filter(Boolean).join(' | ')}
-                      {form.previous_pass_reference ? ` (Prev Pass: ${form.previous_pass_reference})` : ''}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-              <div className="text-[9px] text-slate-500 italic mt-1.5">
-                Page 1 of 2 — IOCL Guwahati Refinery Gate Pass &amp; Character / Antecedent Verification Form
-              </div>
+      {/* ================================================================= */}
+      {/* VIEW 3: SUPPORTING DOCUMENTS UPLOAD & LIST                        */}
+      {/* ================================================================= */}
+      {subView === 'docs' && (
+        <div className="space-y-4 max-h-[62vh] overflow-y-auto pr-1">
+          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-3">
+            <div className="text-xs font-bold uppercase tracking-wide text-[#0B4EA2]">
+              Upload Gate Pass Supporting Documents (Saved to Worker Profile)
             </div>
-
-            {/* PAGE 2 */}
-            <div className="bg-white border-2 border-slate-800 p-4 text-[11px] text-slate-900 shadow-sm space-y-2.5">
-              <div className="bg-slate-50 border border-slate-700 p-1.5 font-bold text-[#0B4EA2] text-[10.5px]">
-                INDIAN OIL CORPORATION LIMITED — {form.refinery_unit || 'IOCL Guwahati Refinery'} (PAGE 2 OF 2)
-              </div>
-
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
               <div>
-                <div className="bg-blue-50 border border-slate-700 px-2 py-0.5 text-[10px] font-bold text-[#0B4EA2]">
-                  15. FOR TT CREW ONLY &nbsp;|&nbsp; 16. FOR SECURITY GUARDS ONLY
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 border-x border-b border-slate-700 text-[10px]">
-                  <div className="p-1.5 border-r border-slate-700">
-                    <span className="text-[9px] font-bold text-slate-500 block">DL No. &amp; Validity</span>
-                    {form.tt_driving_licence_no} {form.tt_dl_validity ? `(${fmtDate(form.tt_dl_validity)})` : ''}
-                  </div>
-                  <div className="p-1.5 border-r border-slate-700">
-                    <span className="text-[9px] font-bold text-slate-500 block">Issuing Authority / Vehicle No.</span>
-                    {[form.tt_issuing_authority, form.tt_vehicle_reg_no].filter(Boolean).join(' / ')}
-                  </div>
-                  <div className="p-1.5 border-r border-slate-700">
-                    <span className="text-[9px] font-bold text-slate-500 block">Security Guard ESM Status</span>
-                    {form.sg_esm_status}
-                  </div>
-                  <div className="p-1.5">
-                    <span className="text-[9px] font-bold text-slate-500 block">Service Book Ref. / Unit</span>
-                    {[form.sg_service_book_ref, form.sg_rank_unit].filter(Boolean).join(' / ')}
-                  </div>
-                </div>
-              </div>
-
-              <div>
-                <div className="bg-blue-50 border border-slate-700 px-2 py-0.5 text-[10px] font-bold text-[#0B4EA2]">
-                  17. DECLARATION BY APPLICANT / WORKER
-                </div>
-                <div className="border-x border-b border-slate-700 p-2 text-[10px] space-y-3">
-                  <p className="leading-snug">
-                    I hereby solemnly declare that all particulars furnished by me in this Gate Pass and Character &amp;
-                    Antecedent Verification Form are true, complete, and correct to the best of my knowledge and belief.
-                    I understand that if any statement or document is found false or incorrect at any stage, my Gate Pass
-                    is liable to be cancelled immediately without notice.
-                  </p>
-                  <div className="flex items-end justify-between pt-2">
-                    <div>
-                      <div>Place: <strong>{form.declaration_place || '____________'}</strong></div>
-                      <div>Date: <strong>{fmtDate(form.declaration_date) || '____________'}</strong></div>
-                    </div>
-                    <div className="text-right border-t border-slate-700 pt-1 w-52 text-[9.5px] font-semibold">
-                      Signature / LTI of Worker
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div>
-                <div className="bg-blue-50 border border-slate-700 px-2 py-0.5 text-[10px] font-bold text-[#0B4EA2]">
-                  18. CONTRACTOR PARTICULARS &amp; CERTIFICATION
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 border-x border-b border-slate-700 text-[10px]">
-                  <div className="p-1.5 border-r border-b border-slate-700">
-                    <span className="text-[9px] font-bold text-slate-500 block">Contractor / Firm Name</span>
-                    <strong>{form.contractor_name}</strong>
-                  </div>
-                  <div className="p-1.5 border-r border-b border-slate-700">
-                    <span className="text-[9px] font-bold text-slate-500 block">Contractor&apos;s Father&apos;s Name</span>
-                    {form.contractor_father_name}
-                  </div>
-                  <div className="p-1.5 border-b border-slate-700">
-                    <span className="text-[9px] font-bold text-slate-500 block">Mobile / PAN / Aadhaar</span>
-                    {[form.contractor_mobile, form.contractor_pan, form.contractor_aadhaar].filter(Boolean).join(' | ')}
-                  </div>
-                  <div className="p-1.5 border-r border-b border-slate-700 sm:col-span-3">
-                    <span className="text-[9px] font-bold text-slate-500 block">Full Address</span>
-                    {form.contractor_address}
-                  </div>
-                  <div className="p-1.5 border-r border-b border-slate-700">
-                    <span className="text-[9px] font-bold text-slate-500 block">Work Order No. &amp; Date</span>
-                    <strong>{form.work_order_number}</strong>{' '}
-                    {form.work_order_date ? `(${fmtDate(form.work_order_date)})` : ''}
-                  </div>
-                  <div className="p-1.5 border-r border-b border-slate-700">
-                    <span className="text-[9px] font-bold text-slate-500 block">WO Completion Date</span>
-                    {fmtDate(form.work_order_completion_date)}
-                  </div>
-                  <div className="p-1.5 border-b border-slate-700">
-                    <span className="text-[9px] font-bold text-slate-500 block">PF Code / ESI Code</span>
-                    {[form.contractor_pf_code, form.contractor_esi_code].filter(Boolean).join(' / ')}
-                  </div>
-                  <div className="p-1.5 sm:col-span-3 flex items-end justify-between gap-4 pt-3">
-                    <div>
-                      <span className="text-[9px] font-bold text-slate-500 block">Name of Work</span>
-                      {form.name_of_work}
-                    </div>
-                    <div className="text-right border-t border-slate-700 pt-1 w-56 text-[9.5px] font-bold text-[#0B4EA2] shrink-0">
-                      Signature of Contractor with Seal
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div>
-                <div className="bg-blue-50 border border-slate-700 px-2 py-0.5 text-[10px] font-bold text-[#0B4EA2]">
-                  19. OFFICIAL ENDORSEMENTS &amp; PASS ISSUANCE (FOR OFFICE USE ONLY)
-                </div>
-                <div className="grid grid-cols-2 border-x border-b border-slate-700 text-[9.5px]">
-                  {[
-                    '1. EIC / SIC (Signature, Name, Date & Stamp)',
-                    '2. HOD / Principal Employer (Signature, Name, Date & Stamp)',
-                    '3. HR Department (Security) (Signature, Date & Stamp)',
-                    '4. CISF Pass Section (Pass No., Validity, Signature & Stamp)',
-                  ].map((title, idx) => (
-                    <div
-                      key={title}
-                      className={`p-2 h-20 flex flex-col justify-between ${
-                        idx % 2 === 0 ? 'border-r border-slate-700' : ''
-                      } ${idx < 2 ? 'border-b border-slate-700' : ''}`}
-                    >
-                      <div className="font-bold text-[#0B4EA2]">{title}</div>
-                      <div className="border-t border-slate-400 pt-0.5 text-slate-500 text-[8.5px]">
-                        Signature &amp; Official Rubber Stamp
-                      </div>
-                    </div>
+                <label className={labelCls}>Document Type</label>
+                <select
+                  value={docType}
+                  onChange={(e) => setDocType(e.target.value)}
+                  className={selectCls}
+                >
+                  {SUPPORTING_DOC_TYPES.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
                   ))}
-                </div>
+                </select>
               </div>
-              <div className="text-[9px] text-slate-500 italic">
-                Page 2 of 2 — Generated application form; not officially approved or police-verified until signed &amp;
-                stamped by competent IOCL/CISF authorities.
+              <div>
+                <label className={labelCls}>Document / Ref. No. (Optional)</label>
+                <input
+                  type="text"
+                  value={docNumber}
+                  onChange={(e) => setDocNumber(e.target.value)}
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label className={labelCls}>Expiry / Valid Upto (Optional)</label>
+                <input
+                  type="date"
+                  value={docExpiry}
+                  onChange={(e) => setDocExpiry(e.target.value)}
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label className={labelCls}>Remarks</label>
+                <input
+                  type="text"
+                  value={docRemarks}
+                  onChange={(e) => setDocRemarks(e.target.value)}
+                  placeholder="Optional note"
+                  className={inputCls}
+                />
               </div>
             </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-500">
+                Accepted: PDF, JPG, PNG up to 10 MB. Duplicate files for the same document type are prevented automatically.
+              </span>
+              <input
+                ref={supportingDocInputRef}
+                type="file"
+                accept="application/pdf,image/jpeg,image/png"
+                onChange={handleSupportingDocSelected}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={uploadingDoc}
+                onClick={() => supportingDocInputRef.current?.click()}
+                className={btnPrimary}
+              >
+                {uploadingDoc ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                Select &amp; Upload Document
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-700">
+              Attached Worker Documents ({supportingDocs.length})
+            </div>
+            {supportingDocs.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                No supporting documents attached to this worker yet.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/70 text-slate-500">
+                      <th className="py-2 px-3">Type</th>
+                      <th className="py-2 px-3">File Name</th>
+                      <th className="py-2 px-3">Ref. No.</th>
+                      <th className="py-2 px-3">Uploaded</th>
+                      <th className="py-2 px-3">Status</th>
+                      <th className="py-2 px-3 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {supportingDocs.map((d) => (
+                      <tr key={d.id} className="hover:bg-slate-50/70">
+                        <td className="py-2 px-3 font-medium text-slate-900">{d.document_type}</td>
+                        <td className="py-2 px-3 text-slate-700">
+                          <div>{d.original_name || d.file_id}</div>
+                          {d.size_bytes ? (
+                            <div className="text-[10px] text-slate-400">{fmtSize(d.size_bytes)}</div>
+                          ) : null}
+                        </td>
+                        <td className="py-2 px-3 font-mono text-slate-600">{d.document_number || '—'}</td>
+                        <td className="py-2 px-3 text-slate-600 whitespace-nowrap">{d.upload_date}</td>
+                        <td className="py-2 px-3 text-slate-700">{d.verification_status}</td>
+                        <td className="py-2 px-3 text-right whitespace-nowrap">
+                          {d.file_id && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void downloadPrivateFile(
+                                  d.file_id,
+                                  d.original_name || `${d.document_type}.pdf`,
+                                  'download'
+                                )
+                              }
+                              className="inline-flex items-center gap-1 text-[#0B4EA2] hover:underline font-medium"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              Download
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}
 
       {/* ================================================================= */}
-      {/* VIEW 3: PREVIOUS FORMS, VERSIONS, STATUS & AUDIT HISTORY          */}
+      {/* VIEW 4: PREVIOUSLY GENERATED FORMS & AUDIT TRAIL                  */}
       {/* ================================================================= */}
       {subView === 'history' && (
-        <div className="space-y-4 max-h-[65vh] overflow-y-auto pr-1">
-          {forms.length === 0 ? (
-            <div className="p-8 text-center border border-dashed border-slate-300 rounded-lg text-sm text-slate-500">
-              No saved Gate Pass forms yet for this worker. Fill the form and click <strong>Save Draft</strong> or{' '}
-              <strong>Generate PDF</strong>.
+        <div className="space-y-4 max-h-[62vh] overflow-y-auto pr-1">
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-700">
+              Previously Generated &amp; Saved Gate Pass Forms ({forms.length})
             </div>
-          ) : (
-            <div className="overflow-x-auto border border-slate-200 rounded-lg">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                    <th className="py-2.5 px-3">Version / Ref</th>
-                    <th className="py-2.5 px-3">Work Order &amp; Location</th>
-                    <th className="py-2.5 px-3">Category</th>
-                    <th className="py-2.5 px-3">Created</th>
-                    <th className="py-2.5 px-3">Status</th>
-                    <th className="py-2.5 px-3 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {forms.map((f) => (
-                    <tr
-                      key={f.id}
-                      className={f.id === activeFormId ? 'bg-blue-50/50' : 'hover:bg-slate-50'}
-                    >
-                      <td className="py-2.5 px-3">
-                        <div className="font-mono font-semibold text-slate-900">{f.application_code}</div>
-                        <div className="text-[11px] text-slate-500">
-                          v{f.version_number} {f.pdf_file_id ? '• PDF Ready' : '• No PDF yet'}
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <div className="font-medium text-slate-800">{f.work_order_number || '—'}</div>
-                        <div className="text-[11px] text-slate-500">{f.location_name || '—'}</div>
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-700">{f.category_type}</td>
-                      <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
-                        <div>{String(f.created_at || '').slice(0, 10)}</div>
-                        <div className="text-[10px] text-slate-400">by {f.created_by_name}</div>
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <GatePassStatusBadge status={f.status} />
-                        {f.status_remarks && (
-                          <div className="text-[10px] text-slate-500 mt-0.5 max-w-[160px] truncate" title={f.status_remarks}>
-                            {f.status_remarks}
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-2">
+            {forms.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                No saved Gate Pass forms yet. Complete the form and click &ldquo;Save Draft&rdquo; or &ldquo;Generate Final PDF&rdquo;.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/70 text-slate-500">
+                      <th className="py-2.5 px-3">Code / Version</th>
+                      <th className="py-2.5 px-3">Category</th>
+                      <th className="py-2.5 px-3">Work Order / Site</th>
+                      <th className="py-2.5 px-3">Status</th>
+                      <th className="py-2.5 px-3">Last Updated</th>
+                      <th className="py-2.5 px-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {forms.map((f) => (
+                      <tr key={f.id} className={f.id === activeFormId ? 'bg-blue-50/50' : 'hover:bg-slate-50'}>
+                        <td className="py-2.5 px-3 font-mono font-semibold text-slate-900">
+                          {f.application_code}
+                          <div className="text-[10px] font-normal text-slate-500">v{f.version_number}</div>
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-700">{f.category_type}</td>
+                        <td className="py-2.5 px-3 text-slate-700">
+                          <div>{f.work_order_number || 'Unassigned'}</div>
+                          {f.location_name && <div className="text-[10px] text-slate-500">{f.location_name}</div>}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <GatePassStatusBadge status={f.status} />
+                          {f.status_remarks && (
+                            <div className="text-[10px] text-slate-500 mt-0.5 max-w-[160px] truncate">
+                              {f.status_remarks}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                          <div>{f.updated_at?.slice(0, 16).replace('T', ' ')}</div>
+                          <div className="text-[10px] text-slate-400">{f.updated_by_name}</div>
+                        </td>
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-2">
                           <button
                             type="button"
-                            onClick={() => {
-                              selectSavedForm(f);
-                              setSubView('form');
-                            }}
-                            className="text-[#0B4EA2] hover:underline font-medium"
+                            onClick={() => void handleReopenAndEditDraft(f)}
+                            className="inline-flex items-center gap-1 text-[#0B4EA2] hover:underline font-medium"
                           >
+                            <Pencil className="w-3 h-3" />
                             Edit
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              selectSavedForm(f);
-                              setSubView('preview');
-                            }}
-                            className="text-slate-700 hover:underline font-medium"
+                            onClick={() => void handleCreateNewVersion(f.id)}
+                            className="inline-flex items-center gap-1 text-slate-700 hover:underline font-medium"
+                            title="Clone into a new editable draft version without overwriting historical PDF"
                           >
-                            Preview
+                            <CopyPlus className="w-3 h-3" />
+                            New Ver.
                           </button>
                           {f.pdf_file_id && (
                             <>
                               <button
                                 type="button"
-                                onClick={() => void handleDownloadPdf(f.pdf_file_id!, f.application_code)}
-                                className="inline-flex items-center gap-0.5 text-emerald-700 hover:underline font-medium"
-                                title="Download PDF"
+                                onClick={() => void handleDownloadPdf(f.pdf_file_id, f.application_code)}
+                                className="inline-flex items-center gap-1 text-emerald-700 hover:underline font-medium"
                               >
                                 <Download className="w-3 h-3" />
                                 PDF
@@ -2328,8 +2538,7 @@ export function WorkerGatePassPanel({
                               <button
                                 type="button"
                                 onClick={() => void handlePrintPdf(f.pdf_file_id!)}
-                                className="inline-flex items-center gap-0.5 text-slate-700 hover:underline font-medium"
-                                title="Print A4 PDF"
+                                className="inline-flex items-center gap-1 text-slate-700 hover:underline font-medium"
                               >
                                 <Printer className="w-3 h-3" />
                                 Print
@@ -2338,23 +2547,13 @@ export function WorkerGatePassPanel({
                           )}
                           <button
                             type="button"
-                            onClick={() => void handleCreateNewVersion(f.id)}
-                            className="inline-flex items-center gap-0.5 text-indigo-700 hover:underline font-medium"
-                            title="Replace via a new version while keeping historical PDF"
-                          >
-                            <CopyPlus className="w-3 h-3" />
-                            New Ver
-                          </button>
-                          <button
-                            type="button"
                             onClick={() => {
                               setStatusModalForm(f);
                               setNextStatusChoice(f.status);
                               setStatusRemarks(f.status_remarks || '');
                             }}
-                            className="inline-flex items-center gap-0.5 text-amber-700 hover:underline font-medium"
+                            className="inline-flex items-center gap-1 text-amber-700 hover:underline font-medium"
                           >
-                            <ShieldCheck className="w-3 h-3" />
                             Status
                           </button>
                           {canDelete && (
@@ -2364,121 +2563,125 @@ export function WorkerGatePassPanel({
                                 setDeleteTarget(f);
                                 setDeleteReason('');
                               }}
-                              className="inline-flex items-center gap-0.5 text-red-600 hover:underline font-medium"
+                              className="inline-flex items-center gap-1 text-red-700 hover:underline font-medium"
                             >
                               <Trash2 className="w-3 h-3" />
-                              Remove
+                              Archive
                             </button>
                           )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          {/* Status Update Inline Panel */}
-          {statusModalForm && (
-            <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg space-y-2.5">
-              <div className="text-xs font-bold text-amber-950">
-                Update Status for {statusModalForm.application_code} (v{statusModalForm.version_number})
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                <div>
-                  <label className={labelCls}>Application Status</label>
-                  <select
-                    value={nextStatusChoice}
-                    onChange={(e) => setNextStatusChoice(e.target.value as GatePassStatus)}
-                    className={selectCls}
-                  >
-                    <option value="Draft">Draft</option>
-                    <option value="Ready for Review">Ready for Review</option>
-                    <option value="Submitted">Submitted</option>
-                    {canApprove && <option value="Approved">Approved (Admin Verified)</option>}
-                    {canApprove && <option value="Rejected">Rejected (Admin)</option>}
-                  </select>
-                </div>
-                <div className="sm:col-span-2">
-                  <label className={labelCls}>Status / Verification Remarks</label>
-                  <input
-                    type="text"
-                    value={statusRemarks}
-                    onChange={(e) => setStatusRemarks(e.target.value)}
-                    placeholder="e.g. Submitted to HR Security Cell / CISF Pass No. issued..."
-                    className={inputCls}
-                  />
-                </div>
-              </div>
-              <div className="flex items-center justify-end gap-2">
-                <button type="button" onClick={() => setStatusModalForm(null)} className={btnSecondary}>
-                  Cancel
-                </button>
-                <button type="button" disabled={saving} onClick={() => void handleUpdateStatus()} className={btnPrimary}>
-                  Save Status
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Admin Remove Confirmation Inline Panel */}
-          {deleteTarget && canDelete && (
-            <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg space-y-2.5">
-              <div className="text-xs font-bold text-red-900">
-                Remove / Archive {deleteTarget.application_code} (Admin Only)
-              </div>
-              <input
-                type="text"
-                value={deleteReason}
-                onChange={(e) => setDeleteReason(e.target.value)}
-                placeholder="Enter mandatory audit reason (min 3 characters)"
-                className={inputCls}
-              />
-              <div className="flex items-center justify-end gap-2">
-                <button type="button" onClick={() => setDeleteTarget(null)} className={btnSecondary}>
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => void handleDeleteForm()}
-                  className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold rounded-md"
-                >
-                  Confirm Archive
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Audit Trail Table */}
-          {auditLogs.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="text-xs font-bold text-slate-700">Gate Pass Audit History</div>
-              <div className="overflow-x-auto border border-slate-200 rounded-lg">
-                <table className="w-full text-left border-collapse text-[11px]">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                      <th className="py-2 px-3">Date &amp; Time</th>
-                      <th className="py-2 px-3">Action</th>
-                      <th className="py-2 px-3">Details</th>
-                      <th className="py-2 px-3">By</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {auditLogs.map((a) => (
-                      <tr key={a.id}>
-                        <td className="py-1.5 px-3 text-slate-500 whitespace-nowrap">{a.changed_at}</td>
-                        <td className="py-1.5 px-3 font-semibold text-slate-700">{a.action}</td>
-                        <td className="py-1.5 px-3 text-slate-700">{a.details}</td>
-                        <td className="py-1.5 px-3 text-slate-600 whitespace-nowrap">{a.changed_by_name}</td>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
+            )}
+          </div>
+
+          {/* Audit History */}
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-700">
+              Audit History ({auditLogs.length})
             </div>
-          )}
+            {auditLogs.length === 0 ? (
+              <div className="p-4 text-center text-xs text-slate-500">No audit entries yet.</div>
+            ) : (
+              <div className="divide-y divide-slate-100 text-xs max-h-56 overflow-y-auto">
+                {auditLogs.map((a) => (
+                  <div key={a.id} className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="font-mono font-semibold text-slate-800 mr-2">{a.action}</span>
+                      <span className="text-slate-700">{a.details}</span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 whitespace-nowrap">
+                      {a.changed_by_name} · {a.changed_at?.slice(0, 16).replace('T', ' ')}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Status Update Inline Modal */}
+      {statusModalForm && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+          <div className="bg-white rounded-lg shadow-xl max-w-md w-full p-4 space-y-3">
+            <h4 className="text-sm font-semibold text-slate-900">
+              Update Status — {statusModalForm.application_code}
+            </h4>
+            <div>
+              <label className={labelCls}>Workflow Status</label>
+              <select
+                value={nextStatusChoice}
+                onChange={(e) => setNextStatusChoice(e.target.value as GatePassStatus)}
+                className={selectCls}
+              >
+                <option value="Draft">Draft</option>
+                <option value="Ready for Review">Ready for Review</option>
+                <option value="Submitted">Submitted (Handed to IOCL / CISF)</option>
+                {canApprove && <option value="Approved">Approved (Admin Only)</option>}
+                {canApprove && <option value="Rejected">Rejected (Admin Only)</option>}
+              </select>
+            </div>
+            <div>
+              <label className={labelCls}>Remarks</label>
+              <input
+                type="text"
+                value={statusRemarks}
+                onChange={(e) => setStatusRemarks(e.target.value)}
+                placeholder="e.g. Submitted to EIC/SIC for forwarding"
+                className={inputCls}
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+              <button type="button" onClick={() => setStatusModalForm(null)} className={btnSecondary}>
+                Cancel
+              </button>
+              <button type="button" disabled={saving} onClick={() => void handleUpdateStatus()} className={btnPrimary}>
+                Update Status
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Archive / Delete Inline Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+          <div className="bg-white rounded-lg shadow-xl max-w-md w-full p-4 space-y-3">
+            <h4 className="text-sm font-semibold text-red-700">
+              Archive Gate Pass Form — {deleteTarget.application_code}
+            </h4>
+            <p className="text-xs text-slate-600">
+              This safely archives the form version and hides its linked Gate Pass PDF document while keeping full
+              audit history intact.
+            </p>
+            <div>
+              <label className={labelCls}>Removal Reason *</label>
+              <input
+                type="text"
+                value={deleteReason}
+                onChange={(e) => setDeleteReason(e.target.value)}
+                placeholder="e.g. Duplicate draft created by mistake"
+                className={inputCls}
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+              <button type="button" onClick={() => setDeleteTarget(null)} className={btnSecondary}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleDeleteForm()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-red-600 text-white rounded hover:bg-red-700"
+              >
+                Archive Form
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

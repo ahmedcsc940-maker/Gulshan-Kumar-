@@ -209,7 +209,6 @@ function sanitizePayload(raw: Record<string, unknown>): {
 
     present_address: cleanStr(raw.present_address, 320),
     present_period_of_stay: cleanStr(raw.present_period_of_stay, 80),
-    past_address: cleanStr(raw.past_address, 320),
     village_town: cleanStr(raw.village_town, 100),
     post_office: cleanStr(raw.post_office, 100),
     police_station: cleanStr(raw.police_station, 100),
@@ -217,7 +216,23 @@ function sanitizePayload(raw: Record<string, unknown>): {
     pin_code: cleanStr(raw.pin_code, 12),
     state: cleanStr(raw.state, 80),
     mobile_number: cleanStr(raw.mobile_number, 30),
+
+    past_address: cleanStr(raw.past_address, 320),
+    past_period_of_stay: cleanStr(raw.past_period_of_stay, 80),
+    past_village_town: cleanStr(raw.past_village_town, 100),
+    past_post_office: cleanStr(raw.past_post_office, 100),
+    past_police_station: cleanStr(raw.past_police_station, 100),
+    past_district: cleanStr(raw.past_district, 100),
+    past_pin_code: cleanStr(raw.past_pin_code, 12),
+    past_state: cleanStr(raw.past_state, 80),
+    past_mobile_number: cleanStr(raw.past_mobile_number, 30),
+
     permanent_address: cleanStr(raw.permanent_address, 320),
+    perm_village_town: cleanStr(raw.perm_village_town, 100),
+    perm_post_office: cleanStr(raw.perm_post_office, 100),
+    perm_police_station: cleanStr(raw.perm_police_station, 100),
+    perm_district_pin: cleanStr(raw.perm_district_pin, 120),
+    perm_state: cleanStr(raw.perm_state, 80),
 
     id_proof_type: cleanStr(raw.id_proof_type, 60) || 'Aadhaar Card',
     other_govt_id_number: cleanStr(raw.other_govt_id_number, 80),
@@ -633,6 +648,18 @@ gatePassFormsRouter.get('/workers/:workerId/gate-pass-forms', requireAuth, (req:
     )
     .all(worker.id);
 
+  const supporting_docs = db
+    .prepare(
+      `SELECT wd.id, wd.document_type, wd.document_number, wd.file_id,
+              f.original_name, f.mime_type, f.size_bytes,
+              wd.upload_date, wd.expiry_date, wd.verification_status, wd.remarks
+       FROM worker_documents wd
+       LEFT JOIN files f ON f.id = wd.file_id
+       WHERE wd.worker_id = ? AND wd.is_deleted = 0
+       ORDER BY wd.id DESC`
+    )
+    .all(worker.id);
+
   // Available locations & contracts for dropdowns
   const locations = db
     .prepare(`SELECT id, name FROM locations WHERE is_deleted = 0 ORDER BY name ASC`)
@@ -656,6 +683,7 @@ gatePassFormsRouter.get('/workers/:workerId/gate-pass-forms', requireAuth, (req:
     },
     prefill,
     forms: rows.map(hydrateFormRow),
+    supporting_docs,
     audit,
     locations,
     contracts,
@@ -663,6 +691,248 @@ gatePassFormsRouter.get('/workers/:workerId/gate-pass-forms', requireAuth, (req:
     can_delete: req.user!.role === 'admin',
   });
 });
+
+// =========================================================================
+// 2B. LIVE 2-PAGE A4 PDF PREVIEW (NO DB WRITE / NO DUPLICATE FILE)
+// =========================================================================
+gatePassFormsRouter.post(
+  '/workers/:workerId/gate-pass-forms/preview-pdf',
+  requireAuth,
+  async (req: AuthedRequest, res) => {
+    const workerId = Number(req.params.workerId);
+    const auth = loadAuthorizedWorker(workerId, req.user!);
+    if ('error' in auth) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const { worker } = auth;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawForm = (body.form_data && typeof body.form_data === 'object' ? body.form_data : body) as Record<
+      string,
+      unknown
+    >;
+    const { full } = sanitizePayload(rawForm);
+
+    const photoFileId =
+      typeof body.photo_file_id === 'string' && body.photo_file_id.trim()
+        ? body.photo_file_id.trim()
+        : worker.photo_file_id || null;
+
+    let photoBuffer: Buffer | null = null;
+    let photoMimeType: string | null = null;
+    if (photoFileId) {
+      const photoLookup = resolveAuthorizedFile(photoFileId, req.user!, false);
+      if (!('error' in photoLookup)) {
+        try {
+          photoBuffer = fs.readFileSync(photoLookup.diskPath);
+          photoMimeType = photoLookup.record.mime_type;
+        } catch {
+          photoBuffer = null;
+        }
+      }
+    }
+
+    const applicationCode =
+      cleanStr(body.application_code, 40) || `GP-${(worker.staff_code || `W${worker.id}`).replace(/[^A-Za-z0-9-]/g, '')}-PREVIEW`;
+    const versionNumber = Number(body.version_number) > 0 ? Number(body.version_number) : 1;
+
+    try {
+      const pdfBuffer = await generateIoclGatePassPdfBuffer({
+        data: full,
+        applicationCode,
+        versionNumber,
+        workerStaffCode: worker.staff_code || `W-${worker.id}`,
+        photoBuffer,
+        photoMimeType,
+      });
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="IOCL_GatePass_Preview_${applicationCode}.pdf"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(pdfBuffer);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to render live IOCL Gate Pass PDF preview',
+      });
+    }
+  }
+);
+
+// =========================================================================
+// 2C. UPLOAD SUPPORTING GATE PASS DOCUMENT (WITH DUPLICATE PREVENTION)
+// =========================================================================
+const ALLOWED_SUPPORTING_DOC_TYPES = new Set([
+  'Aadhaar',
+  'PAN',
+  'Bank Passbook',
+  'Cancelled Cheque',
+  'Photograph',
+  'Police Verification',
+  'Medical Certificate',
+  'Gate Pass',
+  'UAN Card',
+  'ESIC Card',
+  'PMJJBY Enrolment',
+  'PMSBY Enrolment',
+  'Other',
+]);
+
+function normalizeSupportingDocType(raw: string): { docType: string; labelNote: string } {
+  const cleaned = cleanStr(raw, 80);
+  if (ALLOWED_SUPPORTING_DOC_TYPES.has(cleaned)) {
+    return { docType: cleaned, labelNote: '' };
+  }
+  const lower = cleaned.toLowerCase();
+  if (lower.includes('aadhaar') || lower.includes('aadhar')) return { docType: 'Aadhaar', labelNote: '' };
+  if (lower === 'pan card' || lower.startsWith('pan ')) return { docType: 'PAN', labelNote: '' };
+  if (lower.includes('police')) return { docType: 'Police Verification', labelNote: '' };
+  if (lower.includes('medical')) return { docType: 'Medical Certificate', labelNote: '' };
+  if (lower.includes('passbook')) return { docType: 'Bank Passbook', labelNote: '' };
+  if (lower.includes('cheque')) return { docType: 'Cancelled Cheque', labelNote: '' };
+  if (lower.includes('uan')) return { docType: 'UAN Card', labelNote: '' };
+  if (lower.includes('esic') || lower.includes('esi ')) return { docType: 'ESIC Card', labelNote: '' };
+  if (lower.includes('gate pass')) return { docType: 'Gate Pass', labelNote: '' };
+  return { docType: 'Other', labelNote: cleaned && cleaned !== 'Other' ? `[${cleaned}] ` : '' };
+}
+
+gatePassFormsRouter.post(
+  '/workers/:workerId/gate-pass-forms/supporting-docs',
+  requireAuth,
+  memoryUpload.single('file'),
+  (req: AuthedRequest, res) => {
+    const workerId = Number(req.params.workerId);
+    const auth = loadAuthorizedWorker(workerId, req.user!);
+    if ('error' in auth) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const { worker } = auth;
+
+    const file = req.file;
+    if (!file || !file.buffer || file.buffer.length === 0) {
+      res.status(400).json({ error: 'Please select a PDF, JPG, or PNG supporting document to upload.' });
+      return;
+    }
+    if (file.buffer.length > 10 * 1024 * 1024) {
+      res.status(400).json({ error: 'Supporting document size must be under 10 MB.' });
+      return;
+    }
+
+    const buf = file.buffer;
+    const isPdf = buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-';
+    const isJpg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    const isPng = buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+    if (!isPdf && !isJpg && !isPng) {
+      res.status(400).json({ error: 'Only valid PDF, JPG, or PNG files are allowed as supporting documents.' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const { docType, labelNote } = normalizeSupportingDocType(String(body.document_type || ''));
+    const docNumber = cleanStr(body.document_number, 80);
+    const expiryDate = cleanStr(body.expiry_date, 20);
+    const remarks = `${labelNote}${cleanStr(body.remarks, 200) || 'Uploaded via IOCL Gate Pass section'}`.trim();
+    const contractId = body.contract_id ? Number(body.contract_id) : worker.contract_id;
+    const locationId = body.location_id ? Number(body.location_id) : worker.location_id;
+
+    // Duplicate check: same worker + document_type + original filename + file size
+    const duplicate = db
+      .prepare(
+        `SELECT wd.id, wd.document_type, f.original_name
+         FROM worker_documents wd
+         INNER JOIN files f ON f.id = wd.file_id
+         WHERE wd.worker_id = ? AND wd.is_deleted = 0
+           AND wd.document_type = ? AND LOWER(f.original_name) = LOWER(?) AND f.size_bytes = ?
+         LIMIT 1`
+      )
+      .get(worker.id, docType, file.originalname, file.size) as
+      | { id: number; document_type: string; original_name: string }
+      | undefined;
+
+    if (duplicate) {
+      res.status(409).json({
+        error: `Duplicate document prevented: "${duplicate.original_name}" (${duplicate.document_type}) is already attached to this worker.`,
+      });
+      return;
+    }
+
+    const savedFile = savePrivateFile({
+      file,
+      module: 'worker_document',
+      uploadedBy: req.user!.id,
+      workerId: worker.id,
+      locationId: locationId || null,
+      contractId: contractId || null,
+    });
+
+    const today = new Date().toISOString().slice(0, 10);
+    let ins: { lastInsertRowid: number | bigint };
+    try {
+      ins = db
+        .prepare(
+          `INSERT INTO worker_documents
+            (worker_id, document_type, document_number, file_id, upload_date, expiry_date, verification_status, remarks, uploaded_by, is_deleted)
+           VALUES (?, ?, ?, ?, ?, ?, 'Pending', ?, ?, 0)`
+        )
+        .run(
+          worker.id,
+          docType,
+          docNumber,
+          savedFile.id,
+          today,
+          expiryDate,
+          remarks,
+          req.user!.id
+        );
+    } catch (err) {
+      softDeletePrivateFile({
+        fileId: savedFile.id,
+        user: req.user!,
+        reason: 'Rollback after worker_documents insert failure',
+      });
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to record supporting document',
+      });
+      return;
+    }
+
+    writeGatePassAudit({
+      formId: 0,
+      workerId: worker.id,
+      versionNumber: 0,
+      action: 'UPDATED',
+      details: `Uploaded supporting document: ${docType} (${savedFile.original_name})`,
+      user: req.user!,
+    });
+    logActivity(
+      req.user!,
+      'GATE_PASS_SUPPORTING_DOC_UPLOADED',
+      'Gate Pass',
+      String(ins.lastInsertRowid),
+      `Uploaded ${docType} (${savedFile.original_name}) for worker ${worker.name}`
+    );
+    checkpointDatabase();
+
+    const supporting_docs = db
+      .prepare(
+        `SELECT wd.id, wd.document_type, wd.document_number, wd.file_id,
+                f.original_name, f.mime_type, f.size_bytes,
+                wd.upload_date, wd.expiry_date, wd.verification_status, wd.remarks
+         FROM worker_documents wd
+         LEFT JOIN files f ON f.id = wd.file_id
+         WHERE wd.worker_id = ? AND wd.is_deleted = 0
+         ORDER BY wd.id DESC`
+      )
+      .all(worker.id);
+
+    res.status(201).json({
+      ok: true,
+      document_id: Number(ins.lastInsertRowid),
+      file_id: savedFile.id,
+      supporting_docs,
+    });
+  }
+);
 
 // =========================================================================
 // 3. CREATE NEW DRAFT FORM FOR WORKER
@@ -1048,7 +1318,22 @@ gatePassFormsRouter.post('/gate-pass-forms/:formId/generate-pdf', requireAuth, a
     }${existing.location_name ? ` | Site: ${existing.location_name}` : ''}`;
 
     let workerDocId = existing.worker_document_id;
+    const previousPdfFileId = existing.pdf_file_id;
     const today = new Date().toISOString().slice(0, 10);
+
+    // Duplicate prevention: reuse linked worker_document_id or match existing active Gate Pass doc for this code
+    if (!workerDocId) {
+      const existingDocByCode = db
+        .prepare(
+          `SELECT id FROM worker_documents
+           WHERE worker_id = ? AND document_type = 'Gate Pass' AND document_number = ? AND is_deleted = 0
+           ORDER BY id DESC LIMIT 1`
+        )
+        .get(existing.worker_id, existing.application_code) as { id: number } | undefined;
+      if (existingDocByCode) {
+        workerDocId = existingDocByCode.id;
+      }
+    }
 
     if (workerDocId) {
       const hasDoc = db
@@ -1091,6 +1376,15 @@ gatePassFormsRouter.post('/gate-pass-forms/:formId/generate-pdf', requireAuth, a
            missing_fields_json = ?, updated_by = ?, updated_by_name = ?, updated_at = datetime('now')
        WHERE id = ?`
     ).run(savedPdf.id, workerDocId, JSON.stringify(missing), req.user!.id, actorName, formId);
+
+    // Avoid duplicate orphan PDF files when regenerating the exact same version
+    if (previousPdfFileId && previousPdfFileId !== savedPdf.id) {
+      softDeletePrivateFile({
+        fileId: previousPdfFileId,
+        user: req.user!,
+        reason: `Replaced by regenerated PDF for ${existing.application_code}`,
+      });
+    }
 
     writeGatePassAudit({
       formId,
