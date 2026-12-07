@@ -38,6 +38,7 @@ import { cashbookImportRouter } from './server/routes/cashbookImport.ts';
 import { biometricAttendanceRouter, startBiometricAutoSyncScheduler } from './server/routes/biometricAttendance.ts';
 import { biometricWorkOrderAssignmentsRouter } from './server/routes/biometricWorkOrderAssignments.ts';
 import { attendanceSuiteRouter } from './server/routes/attendanceSuite.ts';
+import { gatePassFormsRouter } from './server/routes/gatePassForms.ts';
 import { idempotencyMiddleware } from './server/idempotency.ts';
 
 function registerGracefulDbShutdown() {
@@ -142,6 +143,7 @@ async function startServer() {
   app.use('/api', biometricAttendanceRouter);
   app.use('/api', biometricWorkOrderAssignmentsRouter);
   app.use('/api', attendanceSuiteRouter);
+  app.use('/api', gatePassFormsRouter);
   app.use('/api', cloudSyncRouter);
 
   app.get('/.well-known/assetlinks.json', async (req, res) => {

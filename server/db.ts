@@ -469,6 +469,9 @@ export const EXTENDED_LOCAL_RESTORE_TABLES = [
   'attendance_policies',
   'employee_attendance_configs',
   'selfie_punches',
+  'gate_pass_forms',
+  'gate_pass_form_audit',
+  'contractor_gate_pass_defaults',
 ];
 
 export function getDatabaseVerificationSummary(targetDb: Database.Database = db) {
@@ -3765,6 +3768,84 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_worker_identity_audit_worker ON worker_identity_audit(worker_id);
     CREATE INDEX IF NOT EXISTS idx_worker_identity_audit_emp ON worker_identity_audit(device_emp_code);
     CREATE INDEX IF NOT EXISTS idx_worker_identity_audit_changed ON worker_identity_audit(changed_at DESC);
+
+    -- IOCL Gate Pass / Character & Antecedent Verification Forms (versioned per worker)
+    CREATE TABLE IF NOT EXISTS gate_pass_forms (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      worker_id INTEGER NOT NULL,
+      application_code TEXT NOT NULL DEFAULT '',
+      version_number INTEGER NOT NULL DEFAULT 1,
+      parent_form_id INTEGER,
+      location_id INTEGER,
+      location_name TEXT NOT NULL DEFAULT '',
+      contract_id INTEGER,
+      work_order_number TEXT NOT NULL DEFAULT '',
+      refinery_unit TEXT NOT NULL DEFAULT 'IOCL Guwahati Refinery',
+      category_type TEXT NOT NULL DEFAULT 'General' CHECK (category_type IN ('General', 'TT Crew', 'Security Guard')),
+      status TEXT NOT NULL DEFAULT 'Draft' CHECK (status IN ('Draft', 'Ready for Review', 'Submitted', 'Approved', 'Rejected')),
+      status_remarks TEXT NOT NULL DEFAULT '',
+      form_data_json TEXT NOT NULL DEFAULT '{}',
+      sensitive_pii_enc TEXT NOT NULL DEFAULT '',
+      photo_file_id TEXT,
+      pdf_file_id TEXT,
+      worker_document_id INTEGER,
+      pdf_generated_at TEXT,
+      missing_fields_json TEXT NOT NULL DEFAULT '[]',
+      created_by INTEGER,
+      created_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_by INTEGER,
+      updated_by_name TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      reviewed_by INTEGER,
+      reviewed_by_name TEXT NOT NULL DEFAULT '',
+      reviewed_at TEXT,
+      approved_by INTEGER,
+      approved_by_name TEXT NOT NULL DEFAULT '',
+      approved_at TEXT,
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      deleted_by INTEGER,
+      deleted_at TEXT,
+      delete_reason TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY (worker_id) REFERENCES workers(id) ON DELETE CASCADE,
+      FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE SET NULL,
+      FOREIGN KEY (contract_id) REFERENCES contracts(id) ON DELETE SET NULL,
+      FOREIGN KEY (photo_file_id) REFERENCES files(id) ON DELETE SET NULL,
+      FOREIGN KEY (pdf_file_id) REFERENCES files(id) ON DELETE SET NULL,
+      FOREIGN KEY (worker_document_id) REFERENCES worker_documents(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_gate_pass_forms_worker ON gate_pass_forms(worker_id, is_deleted, version_number DESC);
+    CREATE INDEX IF NOT EXISTS idx_gate_pass_forms_status ON gate_pass_forms(status, is_deleted);
+    CREATE INDEX IF NOT EXISTS idx_gate_pass_forms_contract ON gate_pass_forms(contract_id);
+
+    CREATE TABLE IF NOT EXISTS gate_pass_form_audit (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      form_id INTEGER NOT NULL,
+      worker_id INTEGER NOT NULL,
+      version_number INTEGER NOT NULL DEFAULT 1,
+      action TEXT NOT NULL CHECK (action IN ('CREATED', 'UPDATED', 'PHOTO_UPLOADED', 'PDF_GENERATED', 'STATUS_CHANGED', 'NEW_VERSION', 'REMOVED', 'CONTRACTOR_DEFAULTS_UPDATED')),
+      old_status TEXT NOT NULL DEFAULT '',
+      new_status TEXT NOT NULL DEFAULT '',
+      details TEXT NOT NULL DEFAULT '',
+      changed_by INTEGER,
+      changed_by_name TEXT NOT NULL DEFAULT '',
+      changed_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_gate_pass_audit_worker ON gate_pass_form_audit(worker_id, changed_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_gate_pass_audit_form ON gate_pass_form_audit(form_id, changed_at DESC);
+
+    CREATE TABLE IF NOT EXISTS contractor_gate_pass_defaults (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      contractor_name TEXT NOT NULL DEFAULT 'M/s Gulshan Kumar',
+      contractor_father_name TEXT NOT NULL DEFAULT '',
+      contractor_mobile TEXT NOT NULL DEFAULT '',
+      contractor_address TEXT NOT NULL DEFAULT '',
+      contractor_pf_code TEXT NOT NULL DEFAULT '',
+      contractor_esi_code TEXT NOT NULL DEFAULT '',
+      contractor_sensitive_enc TEXT NOT NULL DEFAULT '',
+      updated_by INTEGER,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
   db.pragma(`user_version = ${SCHEMA_VERSION}`);

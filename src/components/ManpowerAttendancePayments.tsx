@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Plus, Pencil, Check, Upload, MessageSquare, Send, ShieldCheck, ArrowRight, AlertTriangle, Clock, CheckCircle2, Landmark, Copy, Trash2, ScanText, Fingerprint } from 'lucide-react';
+import { Plus, Pencil, Check, Upload, MessageSquare, Send, ShieldCheck, ArrowRight, AlertTriangle, Clock, CheckCircle2, Landmark, Copy, Trash2, ScanText, Fingerprint, FileCheck2 } from 'lucide-react';
 import { apiFetch, computeClearFields, isSupervisorUser, type AuthUser } from '../lib/api';
 import { WorkerBankDetailsPanel } from './WorkerBankAccountsModule';
+import { WorkerGatePassPanel } from './WorkerGatePassPanel';
 import { WorkerDocumentAiModal } from './WorkerDocumentAiModal';
 import {
   CURRENT_MONTH_ISO,
@@ -128,7 +129,7 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
   const [removeTarget, setRemoveTarget] = useState<WorkerRow | null>(null);
   const [removeReason, setRemoveReason] = useState('');
   const [removingWorker, setRemovingWorker] = useState(false);
-  const [profileTab, setProfileTab] = useState<'profile' | 'bank'>('profile');
+  const [profileTab, setProfileTab] = useState<'profile' | 'bank' | 'gatepass'>('profile');
   const [aiDocOpen, setAiDocOpen] = useState(false);
   const [aiPreselectedWorker, setAiPreselectedWorker] = useState<{ id: number; staff_code?: string; name: string } | null>(null);
   const canAccessBankDetails = !isSupervisorUser(user) && (user.role === 'admin' || user.role === 'manager');
@@ -253,7 +254,7 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
     setModalOpen(true);
   }
 
-  function openEdit(w: WorkerRow, initialTab: 'profile' | 'bank' = 'profile') {
+  function openEdit(w: WorkerRow, initialTab: 'profile' | 'bank' | 'gatepass' = 'profile') {
     setEditing(w);
     setProfileTab(canAccessBankDetails ? initialTab : 'profile');
     setForm({
@@ -640,15 +641,26 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                   <td className="py-3 px-4 text-right whitespace-nowrap">
                     <div className="inline-flex items-center justify-end gap-3">
                       {canAccessBankDetails && (
-                        <button
-                          type="button"
-                          onClick={() => openEdit(w, 'bank')}
-                          className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:underline"
-                          title="Manage encrypted Bank Account Details"
-                        >
-                          <Landmark className="w-3.5 h-3.5" />
-                          Bank
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => openEdit(w, 'gatepass')}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-[#0B4EA2] hover:underline"
+                            title="Generate IOCL Gate Pass / Character & Antecedent Verification Form"
+                          >
+                            <FileCheck2 className="w-3.5 h-3.5" />
+                            Gate Pass
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEdit(w, 'bank')}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:underline"
+                            title="Manage encrypted Bank Account Details"
+                          >
+                            <Landmark className="w-3.5 h-3.5" />
+                            Bank
+                          </button>
+                        </>
                       )}
                       <button
                         type="button"
@@ -697,10 +709,10 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
         open={modalOpen}
         title={editing ? `Worker Profile — ${editing.name} (${editing.staff_code || `W-${editing.id}`})` : 'Register New Worker'}
         onClose={() => setModalOpen(false)}
-        maxWidth="max-w-3xl"
+        maxWidth={profileTab === 'gatepass' ? 'max-w-5xl' : 'max-w-3xl'}
       >
         {editing && canAccessBankDetails && (
-          <div className="flex items-center gap-1 p-1 mb-4 bg-slate-100 rounded-md w-fit">
+          <div className="flex flex-wrap items-center gap-1 p-1 mb-4 bg-slate-100 rounded-md w-fit">
             <button
               type="button"
               onClick={() => setProfileTab('profile')}
@@ -720,11 +732,23 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
               <Landmark className="w-3.5 h-3.5" />
               Bank Details
             </button>
+            <button
+              type="button"
+              onClick={() => setProfileTab('gatepass')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded ${
+                profileTab === 'gatepass' ? 'bg-white text-[#0B4EA2] shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <FileCheck2 className="w-3.5 h-3.5" />
+              Gate Pass / Character Verification
+            </button>
           </div>
         )}
 
         {editing && canAccessBankDetails && profileTab === 'bank' ? (
           <WorkerBankDetailsPanel workerId={editing.id} user={user} onSaved={loadAll} />
+        ) : editing && canAccessBankDetails && profileTab === 'gatepass' ? (
+          <WorkerGatePassPanel workerId={editing.id} user={user} onSaved={loadAll} />
         ) : (
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
