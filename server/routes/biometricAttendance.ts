@@ -6,6 +6,7 @@ import ExcelJS from 'exceljs';
 import { db } from '../db.ts';
 import { logActivity, requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { encryptBankSecret, decryptBankSecret } from '../bankCrypto.ts';
+import { resolveEffectiveWorkerRules } from './attendanceSuite.ts';
 
 export const biometricAttendanceRouter = Router();
 
@@ -94,6 +95,10 @@ export interface CalculatedDailyAttendance {
   status: 'Present' | 'Half-Day' | 'Absent';
   missing_punch: boolean;
   is_overnight: boolean;
+  shift_name: string;
+  policy_name: string;
+  auto_post_status: 'Draft' | 'Submitted';
+  biometric_enabled: boolean;
   note: string;
   existing_approval_status: string;
 }
@@ -687,14 +692,12 @@ export function calculateDailyAttendanceFromRawPunches(
   toDateIso: string,
   cfg: BiometricDeviceConfigRow
 ): CalculatedDailyAttendance[] {
-  const shiftStartMin = parseTimeToMinutes(cfg.shift_start || '09:00');
-  const shiftEndMin = parseTimeToMinutes(cfg.shift_end || '18:00');
-  const isOvernight = Boolean(cfg.is_overnight_shift === 1 || shiftEndMin <= shiftStartMin);
-  // For overnight shifts, punches early the next morning (up to shift_end + 4h, capped at 14:00) belong to previous day's shift
-  const overnightMorningCutoffMin = Math.min(14 * 60, shiftEndMin + 240);
+  const defaultShiftStartMin = parseTimeToMinutes(cfg.shift_start || '09:00');
+  const defaultShiftEndMin = parseTimeToMinutes(cfg.shift_end || '18:00');
+  const defaultIsOvernight = Boolean(cfg.is_overnight_shift === 1 || defaultShiftEndMin <= defaultShiftStartMin);
 
-  // Pull one extra day after toDateIso when overnight shifts are enabled so night-out punches pair cleanly
-  const queryToDate = isOvernight ? addDaysIso(toDateIso, 1) : toDateIso;
+  // Always pull one extra day after toDateIso so any worker assigned an Overnight Shift in Shift Master pairs cleanly
+  const queryToDate = addDaysIso(toDateIso, 1);
 
   const rawRows = db
     .prepare(
@@ -729,7 +732,43 @@ export function calculateDailyAttendanceFromRawPunches(
       punch_direction: string;
     }>;
 
-  // Group punches by (empCode, shiftDate)
+  // Cache per-worker effective Shift Master + Policy Master rules
+  const workerRulesCache = new Map<number, ReturnType<typeof resolveEffectiveWorkerRules>>();
+  const getRulesForRow = (workerId: number | null) => {
+    if (workerId && workerId > 0) {
+      let cached = workerRulesCache.get(workerId);
+      if (!cached) {
+        cached = resolveEffectiveWorkerRules(workerId);
+        workerRulesCache.set(workerId, cached);
+      }
+      return cached;
+    }
+    return {
+      shift_id: null,
+      shift_name: `Device Shift (${cfg.shift_start} - ${cfg.shift_end})`,
+      start_time: cfg.shift_start || '09:00',
+      end_time: cfg.shift_end || '18:00',
+      is_overnight: defaultIsOvernight,
+      grace_minutes: Math.max(0, Number(cfg.grace_minutes || 0)),
+      early_exit_grace_minutes: 15,
+      half_day_hours: Math.max(0.5, Number(cfg.half_day_hours || 4)),
+      full_day_hours: Math.max(1, Number(cfg.full_day_hours || 7.5)),
+      overtime_after_hours: Math.max(1, Number(cfg.overtime_after_hours || 8)),
+      policy_id: null,
+      policy_name: 'Device Default Policy',
+      missing_punch_rule: cfg.missing_punch_rule || 'half_day',
+      weekly_off_day: 'Sunday',
+      overtime_allowed: true,
+      min_overtime_minutes: 0,
+      auto_post_status: cfg.post_approval_status === 'Submitted' ? ('Submitted' as const) : ('Draft' as const),
+      selfie_punch_enabled: true,
+      biometric_enabled: true,
+      auto_attendance_enabled: true,
+      require_selfie_gps: false,
+    };
+  };
+
+  // Group punches by (empCode, shiftDate) using each worker's OWN Shift Master overnight rule
   const grouped = new Map<
     string,
     {
@@ -748,9 +787,14 @@ export function calculateDailyAttendanceFromRawPunches(
   >();
 
   for (const r of rawRows) {
+    const resolvedWid = r.resolved_worker_id ? Number(r.resolved_worker_id) : null;
+    const rules = getRulesForRow(resolvedWid);
+    const shiftEndMin = parseTimeToMinutes(rules.end_time);
+    const overnightMorningCutoffMin = Math.min(14 * 60, shiftEndMin + 240);
+
     const timeMin = parseTimeToMinutes(r.punch_time);
     let shiftDate = r.punch_date;
-    if (isOvernight && timeMin < overnightMorningCutoffMin) {
+    if (rules.is_overnight && timeMin < overnightMorningCutoffMin) {
       shiftDate = addDaysIso(r.punch_date, -1);
     }
     if (shiftDate < fromDateIso || shiftDate > toDateIso) continue;
@@ -765,7 +809,7 @@ export function calculateDailyAttendanceFromRawPunches(
         shiftDate,
         empCode: r.device_emp_code,
         empName: r.device_emp_name || '',
-        workerId: r.resolved_worker_id ? Number(r.resolved_worker_id) : null,
+        workerId: resolvedWid,
         workerName: r.worker_name || '',
         staffCode: r.staff_code || '',
         locationId: r.location_id ? Number(r.location_id) : null,
@@ -800,12 +844,15 @@ export function calculateDailyAttendanceFromRawPunches(
   }
 
   const results: CalculatedDailyAttendance[] = [];
-  const grace = Math.max(0, Number(cfg.grace_minutes || 0));
-  const halfHrs = Math.max(0.5, Number(cfg.half_day_hours || 4));
-  const fullHrs = Math.max(halfHrs, Number(cfg.full_day_hours || 7.5));
-  const otAfterHrs = Math.max(fullHrs, Number(cfg.overtime_after_hours || 8));
 
   for (const g of grouped.values()) {
+    const rules = getRulesForRow(g.workerId);
+    const shiftStartMin = parseTimeToMinutes(rules.start_time);
+    const grace = Math.max(0, Number(rules.grace_minutes || 0));
+    const halfHrs = Math.max(0.5, Number(rules.half_day_hours || 4));
+    const fullHrs = Math.max(halfHrs, Number(rules.full_day_hours || 7.5));
+    const otAfterHrs = Math.max(fullHrs, Number(rules.overtime_after_hours || 8));
+
     g.punches.sort((a, b) => a.ms - b.ms);
     const totalPunches = g.punches.length;
     const first = g.punches[0];
@@ -815,7 +862,7 @@ export function calculateDailyAttendanceFromRawPunches(
     const spanNextDay = last.date > g.shiftDate;
     const lastOut = totalPunches > 1 ? `${last.time.slice(0, 5)}${spanNextDay ? ' (+1d)' : ''}` : '';
 
-    // Compute late minutes relative to shift_start on shiftDate
+    // Compute late minutes relative to worker's assigned Shift Master start time
     const shiftStartMs = Date.parse(`${g.shiftDate}T${pad2(Math.floor(shiftStartMin / 60))}:${pad2(shiftStartMin % 60)}:00Z`);
     const diffAfterStartMin = Math.round((first.ms - shiftStartMs) / 60000);
     const lateMinutes = diffAfterStartMin > grace ? diffAfterStartMin : 0;
@@ -829,11 +876,11 @@ export function calculateDailyAttendanceFromRawPunches(
     const notes: string[] = [];
 
     if (missingPunch) {
-      if (cfg.missing_punch_rule === 'present_review') {
+      if (rules.missing_punch_rule === 'present_review') {
         status = 'Present';
         workingHours = fullHrs;
         notes.push('Single/missing punch — marked Present (Review Required)');
-      } else if (cfg.missing_punch_rule === 'absent_review') {
+      } else if (rules.missing_punch_rule === 'absent_review') {
         status = 'Absent';
         workingHours = 0;
         notes.push('Single/missing punch — marked Absent (Review Required)');
@@ -850,15 +897,18 @@ export function calculateDailyAttendanceFromRawPunches(
       } else {
         status = 'Absent';
       }
-      if (workingHours > otAfterHrs) {
-        overtimeHours = Math.round((workingHours - otAfterHrs) * 100) / 100;
+      if (rules.overtime_allowed && workingHours > otAfterHrs) {
+        const extraMin = Math.round((workingHours - otAfterHrs) * 60);
+        if (extraMin >= rules.min_overtime_minutes) {
+          overtimeHours = Math.round((workingHours - otAfterHrs) * 100) / 100;
+        }
       }
     }
 
     if (lateMinutes > 0) {
       notes.push(`Late by ${lateMinutes}m (grace ${grace}m)`);
     }
-    if (isOvernight && spanNextDay) {
+    if (rules.is_overnight && spanNextDay) {
       notes.push('Overnight shift');
     }
 
@@ -883,7 +933,11 @@ export function calculateDailyAttendanceFromRawPunches(
       late_minutes: lateMinutes,
       status,
       missing_punch: missingPunch,
-      is_overnight: isOvernight && spanNextDay,
+      is_overnight: rules.is_overnight && spanNextDay,
+      shift_name: rules.shift_name,
+      policy_name: rules.policy_name,
+      auto_post_status: rules.auto_post_status,
+      biometric_enabled: rules.biometric_enabled,
       note: notes.join(' · '),
       existing_approval_status: existingApproval,
     });
@@ -908,7 +962,6 @@ export function postCalculatedToAttendanceRegister(
   let skippedUnmapped = 0;
   let skippedNoLocation = 0;
 
-  const targetApprovalStatus = cfg.post_approval_status === 'Submitted' ? 'Submitted' : 'Draft';
   const nowIso = new Date().toISOString();
 
   const workerStmt = db.prepare(
@@ -925,10 +978,10 @@ export function postCalculatedToAttendanceRegister(
     `INSERT INTO attendance (
       worker_id, location_id, contract_id, work_order_number, attendance_date,
       status, working_hours, overtime_hours, punch_reference,
-      first_in, last_out, total_punches, late_minutes, attendance_source,
+      first_in, last_out, total_punches, late_minutes, attendance_source, shift_name,
       wage_snapshot, marked_by, remarks,
       is_approved, approval_status, submitted_by, submitted_at, updated_by, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Biometric', ?, ?, ?, 0, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Biometric', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
     ON CONFLICT(worker_id, attendance_date) DO UPDATE SET
       status = excluded.status,
       working_hours = excluded.working_hours,
@@ -939,6 +992,7 @@ export function postCalculatedToAttendanceRegister(
       total_punches = excluded.total_punches,
       late_minutes = excluded.late_minutes,
       attendance_source = 'Biometric',
+      shift_name = excluded.shift_name,
       remarks = excluded.remarks,
       approval_status = excluded.approval_status,
       submitted_by = COALESCE(excluded.submitted_by, attendance.submitted_by),
@@ -952,6 +1006,9 @@ export function postCalculatedToAttendanceRegister(
     for (const row of calculated) {
       if (!row.worker_id) {
         skippedUnmapped += 1;
+        continue;
+      }
+      if (!row.biometric_enabled) {
         continue;
       }
       const w = workerStmt.get(row.worker_id) as
@@ -970,8 +1027,10 @@ export function postCalculatedToAttendanceRegister(
         continue;
       }
 
+      const targetApprovalStatus = row.auto_post_status === 'Submitted' ? 'Submitted' : 'Draft';
+
       const remarksParts = [
-        `Biometric (${cfg.device_model} #${cfg.device_number})`,
+        `Biometric (${cfg.device_model} #${cfg.device_number} · ${row.shift_name})`,
         row.first_in ? `In ${row.first_in}` : '',
         row.last_out ? `Out ${row.last_out}` : '',
         `${row.total_punches} punch${row.total_punches === 1 ? '' : 'es'}`,
@@ -992,6 +1051,7 @@ export function postCalculatedToAttendanceRegister(
         row.last_out,
         row.total_punches,
         row.late_minutes,
+        row.shift_name,
         Number(w.daily_wage || 0),
         actorUserId,
         remarksParts.join(' · '),
@@ -2137,7 +2197,7 @@ export function startBiometricAutoSyncScheduler(): void {
 
       autoSyncRunning = true;
       const today = new Date().toISOString().slice(0, 10);
-      const fromDate = cfg.is_overnight_shift ? addDaysIso(today, -1) : today;
+      const fromDate = addDaysIso(today, -1);
       await executeCloudSync({
         syncType: 'auto_sync',
         fromDate,

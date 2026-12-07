@@ -179,6 +179,29 @@ interface ContractOpt {
   location_id: number;
 }
 
+interface BiometricStatusSummary {
+  config: {
+    device_model: string;
+    device_number: string;
+    device_location: string;
+    device_serial: string;
+    local_ip: string;
+    local_port: number;
+    connection_status: string;
+    credentials_complete: boolean;
+    auto_sync_enabled: number;
+    sync_interval_minutes: number;
+    last_sync_at: string | null;
+    last_error: string;
+  };
+  stats: {
+    mapped_employees: number;
+    total_raw_punches: number;
+    unmapped_emp_codes: number;
+    biometric_attendance_rows: number;
+  };
+}
+
 const WEEK_DAYS = ['None', 'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 function daysAgoIso(days: number): string {
@@ -865,11 +888,13 @@ export function AttendanceSuiteModule({
     device_emp_code: '',
   });
 
-  // Auto-Attendance Engine states
+  // Auto-Attendance Engine & Team Office ZK902 Machine Status states
   const [autoFromDate, setAutoFromDate] = useState(daysAgoIso(6));
   const [autoToDate, setAutoToDate] = useState(TODAY_ISO());
   const [autoIncludeWO, setAutoIncludeWO] = useState(true);
   const [autoRunning, setAutoRunning] = useState(false);
+  const [bioStatus, setBioStatus] = useState<BiometricStatusSummary | null>(null);
+  const [bioSyncing, setBioSyncing] = useState(false);
   const [autoSummary, setAutoSummary] = useState<{
     processed_workers: number;
     calculated_days: number;
@@ -969,9 +994,20 @@ export function AttendanceSuiteModule({
     }
   }
 
+  async function loadBiometricStatus() {
+    try {
+      const res = await apiFetch<BiometricStatusSummary>('/api/biometric/config');
+      setBioStatus(res);
+    } catch {
+      // Non-fatal if biometric config cannot be loaded
+    }
+  }
+
   useEffect(() => {
     if (['shift-master', 'policy-master', 'employee-master', 'employee-config'].includes(section)) {
       void loadMasterData();
+    } else if (section === 'auto-attendance') {
+      void loadBiometricStatus();
     } else if (section.startsWith('report-')) {
       setReportData(null);
       void loadActiveReport(section);
@@ -1208,7 +1244,43 @@ export function AttendanceSuiteModule({
     }
   }
 
-  // ---------- Auto-Attendance Engine ----------
+  // ---------- Auto-Attendance Engine & Team Office Machine Sync ----------
+  async function handleSyncTeamOfficeMachine() {
+    setBioSyncing(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        inserted_punches: number;
+        duplicate_punches: number;
+        calculated_days: number;
+        posted_attendance: number;
+        skipped_approved: number;
+      }>('/api/biometric/sync', {
+        method: 'POST',
+        body: {
+          from_date: autoFromDate,
+          to_date: autoToDate,
+          post_to_attendance: true,
+        },
+      });
+      await loadBiometricStatus();
+      setSuccess(
+        `Team Office ZK902 sync complete: ${res.inserted_punches} new punch(es) fetched (${res.duplicate_punches} duplicates skipped), ${res.posted_attendance} attendance row(s) auto-posted using Shift & Policy Master (${res.skipped_approved} Approved row(s) preserved).`
+      );
+    } catch (err: unknown) {
+      await loadBiometricStatus();
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not sync from Team Office Cloud API. Verify Corporate ID, API Username & API Password in ZK902 Biometric Sync or upload the Excel/CSV export.'
+      );
+    } finally {
+      setBioSyncing(false);
+    }
+  }
+
   async function handleRunAutoAttendance() {
     setAutoRunning(true);
     setError('');
@@ -2032,11 +2104,96 @@ export function AttendanceSuiteModule({
           {/* ================= DATA -> AUTO-ATTENDANCE ENGINE ================= */}
           {section === 'auto-attendance' && (
             <div className="space-y-5">
+              {/* Team Office (eTimeOffice) ZK902 Punching Machine Feed Card */}
+              <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Fingerprint className="w-4 h-4 text-[#0B4EA2]" />
+                      <h2 className="text-base font-semibold text-slate-900">
+                        Team Office (eTimeOffice) Punching Machine Feed
+                      </h2>
+                      <span
+                        className={`text-[11px] font-semibold px-2 py-0.5 rounded border ${
+                          bioStatus?.config.connection_status === 'connected'
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : bioStatus?.config.connection_status === 'error'
+                            ? 'bg-red-50 text-red-700 border-red-200'
+                            : 'bg-amber-50 text-amber-800 border-amber-200'
+                        }`}
+                      >
+                        {bioStatus?.config.connection_status === 'connected'
+                          ? 'Cloud API Connected'
+                          : bioStatus?.config.connection_status === 'error'
+                          ? 'Sync Error'
+                          : 'API Credentials Needed'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      Device: <span className="font-mono text-slate-700">{bioStatus?.config.device_model || 'ZK902'} #{bioStatus?.config.device_number || '1'}</span>
+                      {' · '}SN: <span className="font-mono text-slate-700">{bioStatus?.config.device_serial || 'A250903816'}</span>
+                      {' · '}Local Ref: <span className="font-mono text-slate-700">{bioStatus?.config.local_ip || '192.168.001.224'}:{bioStatus?.config.local_port || 5005}</span>
+                      {bioStatus?.config.auto_sync_enabled
+                        ? ` · Auto-Sync: Every ${bioStatus.config.sync_interval_minutes} min`
+                        : ' · Auto-Sync: Manual'}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={bioSyncing}
+                      onClick={() => void handleSyncTeamOfficeMachine()}
+                      className={primaryBtnCls}
+                    >
+                      <RefreshCw className={`w-4 h-4 ${bioSyncing ? 'animate-spin' : ''}`} />
+                      {bioSyncing ? 'Syncing Machine...' : 'Sync Team Office Machine'}
+                    </button>
+                    {onNavigate && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('biometric-attendance')}
+                        className={secondaryBtnCls}
+                      >
+                        <Settings2 className="w-4 h-4" />
+                        API Setup / Excel Import
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <StatCell
+                    label="Last Machine Sync"
+                    value={bioStatus?.config.last_sync_at ? bioStatus.config.last_sync_at.slice(0, 16).replace('T', ' ') : 'Not synced yet'}
+                  />
+                  <StatCell
+                    label="Machine Punches Stored"
+                    value={bioStatus?.stats.total_raw_punches ?? 0}
+                  />
+                  <StatCell
+                    label="Mapped Employees"
+                    value={bioStatus?.stats.mapped_employees ?? 0}
+                    tone="positive"
+                  />
+                  <StatCell
+                    label="Unmapped Empcodes"
+                    value={bioStatus?.stats.unmapped_emp_codes ?? 0}
+                    tone={(bioStatus?.stats.unmapped_emp_codes ?? 0) > 0 ? 'warning' : 'default'}
+                  />
+                </div>
+
+                {bioStatus && !bioStatus.config.credentials_complete && (
+                  <div className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-md px-3.5 py-2.5 leading-relaxed">
+                    <strong>One-Time Setup Required for Live Automatic Sync:</strong> Cloud-hosted GK CMS cannot connect directly to your local machine IP ({bioStatus.config.local_ip}:{bioStatus.config.local_port}). Open <strong>API Setup / Excel Import</strong> to enter your eTimeOffice <strong>Corporate ID</strong>, <strong>API Username</strong>, and <strong>API Password</strong> (so punches from ZK902 SN {bioStatus.config.device_serial} pull automatically via eTimeOffice Cloud API), or upload the Team Office Excel/CSV attendance export directly. Every synced or imported punch automatically uses each employee’s Shift Master, Policy Master, and Employee Configuration and populates all 7 reports.
+                  </div>
+                )}
+              </div>
+
               <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
                 <div>
                   <h2 className="text-base font-semibold text-slate-900">Run Automatic Attendance Calculation</h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Combines ZK902 Biometric Punches + Selfie Punches for every active employee using their own Shift Master, Policy Master, Overnight pairing, Overtime threshold, and Weekly Off rule. Already Approved attendance rows are never overwritten.
+                    Combines Team Office ZK902 Biometric Punches + Selfie Punches for every active employee using their own Shift Master, Policy Master, Overnight pairing, Overtime threshold, and Weekly Off rule. Already Approved attendance rows are never overwritten.
                   </p>
                 </div>
 
@@ -2169,7 +2326,7 @@ export function AttendanceSuiteModule({
                       {section === 'report-yearly' && 'Yearly Attendance Report'}
                     </h2>
                     <p className="text-xs text-slate-500">
-                      Live data directly from your GK CMS Attendance Register, Leave Requests, and Wage Ledger.
+                      Live data directly from Team Office ZK902 Biometric Punches, Selfie Punches, Attendance Register, Leave Requests, and Wage Ledger.
                     </p>
                   </div>
                   <ReportExportMenu
