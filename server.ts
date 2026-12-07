@@ -36,6 +36,7 @@ import { dailyFinanceRouter } from './server/routes/dailyFinance.ts';
 import { workerDocAiRouter } from './server/routes/workerDocAi.ts';
 import { cashbookImportRouter } from './server/routes/cashbookImport.ts';
 import { biometricAttendanceRouter, startBiometricAutoSyncScheduler } from './server/routes/biometricAttendance.ts';
+import { biometricWorkOrderAssignmentsRouter } from './server/routes/biometricWorkOrderAssignments.ts';
 import { attendanceSuiteRouter } from './server/routes/attendanceSuite.ts';
 import { idempotencyMiddleware } from './server/idempotency.ts';
 
@@ -139,6 +140,7 @@ async function startServer() {
   app.use('/api', workerDocAiRouter);
   app.use('/api', cashbookImportRouter);
   app.use('/api', biometricAttendanceRouter);
+  app.use('/api', biometricWorkOrderAssignmentsRouter);
   app.use('/api', attendanceSuiteRouter);
   app.use('/api', cloudSyncRouter);
 

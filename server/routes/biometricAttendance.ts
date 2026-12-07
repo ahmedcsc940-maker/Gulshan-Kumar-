@@ -104,7 +104,7 @@ export interface CalculatedDailyAttendance {
   existing_approval_status: string;
 }
 
-function getDeviceConfigRow(): BiometricDeviceConfigRow {
+export function getDeviceConfigRow(): BiometricDeviceConfigRow {
   const row = db.prepare(`SELECT * FROM biometric_device_configs WHERE id = 1`).get() as BiometricDeviceConfigRow | undefined;
   if (row) return row;
   db.prepare(
@@ -1005,6 +1005,14 @@ export function postCalculatedToAttendanceRegister(
      LEFT JOIN contracts c ON c.id = w.contract_id
      WHERE w.id = ?`
   );
+  const manualAssignStmt = db.prepare(
+    `SELECT location_id, contract_id, work_order_number
+     FROM biometric_attendance_assignments
+     WHERE attendance_date = ?
+       AND (LOWER(TRIM(device_emp_code)) = LOWER(TRIM(?)) OR worker_id = ?)
+     ORDER BY updated_at DESC
+     LIMIT 1`
+  );
   const existingStmt = db.prepare(
     `SELECT id, approval_status, is_approved FROM attendance WHERE worker_id = ? AND attendance_date = ?`
   );
@@ -1017,6 +1025,9 @@ export function postCalculatedToAttendanceRegister(
       is_approved, approval_status, submitted_by, submitted_at, updated_by, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Biometric', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
     ON CONFLICT(worker_id, attendance_date) DO UPDATE SET
+      location_id = CASE WHEN ? = 1 THEN excluded.location_id ELSE attendance.location_id END,
+      contract_id = CASE WHEN ? = 1 THEN excluded.contract_id ELSE attendance.contract_id END,
+      work_order_number = CASE WHEN ? = 1 THEN excluded.work_order_number ELSE attendance.work_order_number END,
       status = excluded.status,
       working_hours = excluded.working_hours,
       overtime_hours = excluded.overtime_hours,
@@ -1048,7 +1059,15 @@ export function postCalculatedToAttendanceRegister(
       const w = workerStmt.get(row.worker_id) as
         | { id: number; location_id: number | null; contract_id: number | null; daily_wage: number; work_order_number: string }
         | undefined;
-      if (!w || !w.location_id) {
+      const manualAssign = manualAssignStmt.get(row.attendance_date, row.device_emp_code, row.worker_id) as
+        | { location_id: number; contract_id: number | null; work_order_number: string }
+        | undefined;
+      const hasManual = manualAssign ? 1 : 0;
+      const effectiveLocId = manualAssign?.location_id ?? w?.location_id ?? null;
+      const effectiveContractId = manualAssign ? manualAssign.contract_id : (w?.contract_id ?? null);
+      const effectiveWoNumber = manualAssign ? (manualAssign.work_order_number || '') : (w?.work_order_number || '');
+
+      if (!w || !effectiveLocId) {
         skippedNoLocation += 1;
         continue;
       }
@@ -1073,9 +1092,9 @@ export function postCalculatedToAttendanceRegister(
 
       const info = upsertStmt.run(
         w.id,
-        w.location_id,
-        w.contract_id ?? null,
-        w.work_order_number || '',
+        effectiveLocId,
+        effectiveContractId,
+        effectiveWoNumber,
         row.attendance_date,
         row.status,
         row.working_hours,
@@ -1093,7 +1112,10 @@ export function postCalculatedToAttendanceRegister(
         targetApprovalStatus === 'Submitted' ? actorUserId : null,
         targetApprovalStatus === 'Submitted' ? nowIso : null,
         actorUserId,
-        nowIso
+        nowIso,
+        hasManual,
+        hasManual,
+        hasManual
       );
       if (info.changes > 0) posted += 1;
     }

@@ -460,6 +460,8 @@ export const EXTENDED_LOCAL_RESTORE_TABLES = [
   'biometric_employee_mappings',
   'biometric_raw_punches',
   'biometric_sync_logs',
+  'biometric_attendance_assignments',
+  'biometric_assignment_audit',
   'attendance_shifts',
   'attendance_policies',
   'employee_attendance_configs',
@@ -3687,6 +3689,58 @@ export function initDatabase(): void {
     );
     CREATE INDEX IF NOT EXISTS idx_selfie_punches_worker_date ON selfie_punches(worker_id, punch_date);
     CREATE INDEX IF NOT EXISTS idx_selfie_punches_date ON selfie_punches(punch_date DESC);
+
+    -- Manual Date-Wise & Monthly Work Order Assignment for Team Office Biometric Attendance (additive, preserves raw punches)
+    CREATE TABLE IF NOT EXISTS biometric_attendance_assignments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      device_emp_code TEXT NOT NULL COLLATE NOCASE,
+      worker_id INTEGER,
+      attendance_date TEXT NOT NULL,
+      attendance_month TEXT NOT NULL,
+      location_id INTEGER NOT NULL,
+      contract_id INTEGER,
+      work_order_number TEXT NOT NULL DEFAULT '',
+      assignment_mode TEXT NOT NULL DEFAULT 'individual' CHECK (assignment_mode IN ('individual', 'bulk', 'monthly')),
+      remarks TEXT NOT NULL DEFAULT '',
+      assigned_by INTEGER,
+      assigned_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(device_emp_code, attendance_date),
+      FOREIGN KEY (worker_id) REFERENCES workers(id) ON DELETE SET NULL,
+      FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE RESTRICT,
+      FOREIGN KEY (contract_id) REFERENCES contracts(id) ON DELETE SET NULL,
+      FOREIGN KEY (assigned_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_bio_assign_date ON biometric_attendance_assignments(attendance_date);
+    CREATE INDEX IF NOT EXISTS idx_bio_assign_month ON biometric_attendance_assignments(attendance_month);
+    CREATE INDEX IF NOT EXISTS idx_bio_assign_contract ON biometric_attendance_assignments(contract_id);
+    CREATE INDEX IF NOT EXISTS idx_bio_assign_location ON biometric_attendance_assignments(location_id);
+    CREATE INDEX IF NOT EXISTS idx_bio_assign_worker ON biometric_attendance_assignments(worker_id);
+
+    CREATE TABLE IF NOT EXISTS biometric_assignment_audit (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      device_emp_code TEXT NOT NULL,
+      worker_id INTEGER,
+      worker_name TEXT NOT NULL DEFAULT '',
+      attendance_date TEXT NOT NULL,
+      action TEXT NOT NULL DEFAULT 'ASSIGN' CHECK (action IN ('ASSIGN', 'REASSIGN', 'UNASSIGN')),
+      assignment_mode TEXT NOT NULL DEFAULT 'individual',
+      old_location_id INTEGER,
+      old_location_name TEXT NOT NULL DEFAULT '',
+      old_contract_id INTEGER,
+      old_work_order_number TEXT NOT NULL DEFAULT '',
+      new_location_id INTEGER,
+      new_location_name TEXT NOT NULL DEFAULT '',
+      new_contract_id INTEGER,
+      new_work_order_number TEXT NOT NULL DEFAULT '',
+      remarks TEXT NOT NULL DEFAULT '',
+      changed_by INTEGER,
+      changed_by_name TEXT NOT NULL DEFAULT '',
+      changed_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_bio_assign_audit_date ON biometric_assignment_audit(attendance_date);
+    CREATE INDEX IF NOT EXISTS idx_bio_assign_audit_changed ON biometric_assignment_audit(changed_at DESC);
   `);
 
   db.pragma(`user_version = ${SCHEMA_VERSION}`);

@@ -91,6 +91,7 @@ import { LeaveManagementModule } from './components/LeaveManagementModule';
 import { PermissionsAssignmentsModule } from './components/PermissionsAssignmentsModule';
 import { AndroidAppApkModule } from './components/AndroidAppApkModule';
 import { BiometricAttendanceModule } from './components/BiometricAttendanceModule';
+import { WorkOrderAttendanceAssignmentModule } from './components/WorkOrderAttendanceAssignmentModule';
 import { AttendanceSuiteModule, SelfiePunchModule } from './components/AttendanceSuiteModule';
 import { COMPANY_BRAND, CompanyBrandLockup, CompanyLogoMark } from './components/CompanyBrand';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallBanner';
@@ -126,6 +127,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'attendance-suite', label: 'Attendance Master & Reports', group: 'Workforce', roles: ['admin'], icon: <SlidersHorizontal className="w-4 h-4" /> },
   { id: 'selfie-punch', label: 'Selfie Punch', group: 'Workforce', roles: ['admin', 'manager', 'staff'], icon: <Camera className="w-4 h-4" /> },
   { id: 'biometric-attendance', label: 'Biometric Device (eTimeOffice)', group: 'Workforce', roles: ['admin'], icon: <Fingerprint className="w-4 h-4" /> },
+  { id: 'wo-attendance-assignment', label: 'WO Attendance Assignment', group: 'Workforce', roles: ['admin'], icon: <FileSignature className="w-4 h-4" /> },
   { id: 'leave-management', label: 'Staff & Worker Leave', group: 'Workforce', roles: ['admin', 'manager'], icon: <CalendarOff className="w-4 h-4" /> },
   { id: 'labour-payments', label: 'Labour Payments', group: 'Workforce', roles: ['admin', 'manager'], icon: <Wallet className="w-4 h-4" /> },
   { id: 'payroll', label: 'Payroll & Payslips', group: 'Workforce', roles: ['admin', 'manager'], icon: <FileCheck2 className="w-4 h-4" /> },
@@ -479,6 +481,8 @@ export default function App() {
         return <SelfiePunchModule user={user!} />;
       case 'biometric-attendance':
         return user!.role === 'admin' ? <BiometricAttendanceModule onNavigate={navigateTo} /> : null;
+      case 'wo-attendance-assignment':
+        return user!.role === 'admin' ? <WorkOrderAttendanceAssignmentModule onNavigate={navigateTo} /> : null;
       case 'leave-management':
         return user!.role === 'admin' || user!.role === 'manager' ? (
           <LeaveManagementModule user={user!} onPendingCountChanged={setPendingLeaveCount} />
