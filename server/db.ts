@@ -452,6 +452,20 @@ export const BACKUP_DATA_TABLES = [
   'user_work_state',
 ];
 
+// Server-side operational tables preserved across Cloud SQL hydration and SQLite restores
+// (kept outside BACKUP_DATA_TABLES to preserve Firestore security-rules table allowlist parity)
+export const EXTENDED_LOCAL_RESTORE_TABLES = [
+  'app_crypto_keys',
+  'biometric_device_configs',
+  'biometric_employee_mappings',
+  'biometric_raw_punches',
+  'biometric_sync_logs',
+  'attendance_shifts',
+  'attendance_policies',
+  'employee_attendance_configs',
+  'selfie_punches',
+];
+
 export function getDatabaseVerificationSummary(targetDb: Database.Database = db) {
   const existingTables = new Set(
     (
@@ -680,7 +694,7 @@ export async function restoreVerifiedSqliteBackup(filename: string): Promise<{
     );
 
     db.transaction(() => {
-      for (const table of BACKUP_DATA_TABLES) {
+      for (const table of [...BACKUP_DATA_TABLES, ...EXTENDED_LOCAL_RESTORE_TABLES]) {
         if (!srcTableSet.has(table) || !destTableSet.has(table)) continue;
         const srcCols = (srcDb.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>).map(
           (c) => c.name
@@ -3454,6 +3468,15 @@ export function initDatabase(): void {
   } catch {
     // Non-fatal backfill
   }
+
+  // Persistent server-side encryption key store (used when env encryption keys are unset so encrypted secrets survive container restarts)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS app_crypto_keys (
+      key_name TEXT PRIMARY KEY,
+      key_hex TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
 
   // eTimeOffice / ZK902 Biometric Attendance Integration tables (additive, preserves all existing data)
   db.exec(`

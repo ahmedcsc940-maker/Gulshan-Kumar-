@@ -2126,6 +2126,8 @@ export function AttendanceSuiteModule({
                           ? 'Cloud API Connected'
                           : bioStatus?.config.connection_status === 'error'
                           ? 'Sync Error'
+                          : bioStatus?.config.credentials_complete
+                          ? 'Credentials Saved (Ready)'
                           : 'API Credentials Needed'}
                       </span>
                     </div>

@@ -46,6 +46,8 @@ interface BiometricConfig {
   has_api_password: boolean;
   credentials_complete: boolean;
   missing_credentials: string[];
+  saved_permanently?: boolean;
+  credentials_source?: 'database' | 'server_env' | 'none';
   auth_append_true: number;
   auto_sync_enabled: number;
   sync_interval_minutes: number;
@@ -350,12 +352,22 @@ export function BiometricAttendanceModule({
     }
   }, [tab, fromDate, toDate]);
 
-  async function handleSaveConfig(clearPassword = false) {
+  async function handleSaveConfig(clearPassword = false, testAfterSave = false) {
     setSavingConfig(true);
     setError('');
     setSuccess('');
     try {
-      const res = await apiFetch<{ ok: boolean; config: BiometricConfig }>('/api/biometric/config', {
+      const res = await apiFetch<{
+        ok: boolean;
+        saved_permanently?: boolean;
+        cloud_persisted?: boolean;
+        connection_test?: {
+          ok: boolean;
+          connection_status: string;
+          message: string;
+        } | null;
+        config: BiometricConfig;
+      }>('/api/biometric/config', {
         method: 'PUT',
         body: {
           device_model: deviceModel,
@@ -370,6 +382,7 @@ export function BiometricAttendanceModule({
           api_username: apiUsername,
           api_password: apiPassword || undefined,
           clear_api_password: clearPassword,
+          test_after_save: testAfterSave,
           auth_append_true: authAppendTrue,
           auto_sync_enabled: autoSyncEnabled,
           sync_interval_minutes: Number(syncIntervalMinutes) || 60,
@@ -386,11 +399,25 @@ export function BiometricAttendanceModule({
       });
       setConfig(res.config);
       hydrateFormFromConfig(res.config);
-      setSuccess(
-        clearPassword
-          ? 'Saved eTimeOffice API password cleared.'
-          : 'Biometric device settings and shift calculation rules saved.'
-      );
+      if (clearPassword) {
+        setSuccess('Saved eTimeOffice API password cleared.');
+      } else if (res.connection_test) {
+        if (res.connection_test.ok) {
+          setSuccess(
+            `Saved permanently (no re-login required). ${res.connection_test.message}`
+          );
+        } else {
+          setError(
+            `Credentials were saved permanently, but eTimeOffice Cloud API connection test failed: ${res.connection_test.message}`
+          );
+        }
+      } else if (res.saved_permanently) {
+        setSuccess(
+          'eTimeOffice Corporate ID, API Username, and encrypted API Password saved permanently. You will not need to re-enter them on reload or server restart.'
+        );
+      } else {
+        setSuccess('Biometric device settings and shift calculation rules saved.');
+      }
       await loadOverview();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to save configuration');
@@ -570,6 +597,8 @@ export function BiometricAttendanceModule({
       ? 'Connected'
       : config?.connection_status === 'error'
       ? 'Error'
+      : config?.credentials_complete
+      ? 'Saved (Ready)'
       : 'Not Configured';
 
   const connStatusTone: 'positive' | 'danger' | 'warning' =
@@ -693,14 +722,16 @@ export function BiometricAttendanceModule({
                 <div className="font-semibold">
                   {config.connection_status === 'error'
                     ? 'eTimeOffice Cloud API Connection Failed'
+                    : config.credentials_complete
+                    ? 'Credentials Saved Permanently — Click "Test Connection" to Verify Live Sync'
                     : 'Live eTimeOffice Cloud API Sync Not Configured Yet'}
                 </div>
                 {config.missing_credentials.length > 0 ? (
                   <p className="text-xs leading-relaxed">
                     Missing required eTimeOffice API credentials:{' '}
-                    <span className="font-semibold">{config.missing_credentials.join(', ')}</span>. Live synchronization
-                    is paused until these official credentials are supplied. You can immediately import eTimeOffice Excel/CSV
-                    exports in the{' '}
+                    <span className="font-semibold">{config.missing_credentials.join(', ')}</span>. Enter them below once
+                    and click <strong>Save Permanently &amp; Connect</strong> — they will stay saved across refreshes and
+                    restarts. Or import eTimeOffice Excel/CSV exports in the{' '}
                     <button
                       type="button"
                       onClick={() => setTab('import-logs')}
@@ -782,11 +813,21 @@ export function BiometricAttendanceModule({
 
             {/* eTimeOffice Cloud API Credentials */}
             <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
-              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
                 <div>
                   <h2 className="text-base font-semibold text-slate-900">eTimeOffice Cloud API Credentials</h2>
-                  <p className="text-xs text-slate-500">Stored encrypted server-side (AES-256-GCM), never exposed to browser</p>
+                  <p className="text-xs text-slate-500">
+                    Saved permanently &amp; encrypted server-side (AES-256-GCM) — survives reloads &amp; restarts, no repeated login needed
+                  </p>
                 </div>
+                {config.credentials_complete && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    {config.credentials_source === 'server_env'
+                      ? 'Saved via Server Secrets'
+                      : 'Saved Permanently'}
+                  </span>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
@@ -894,14 +935,36 @@ export function BiometricAttendanceModule({
               )}
 
               <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
-                <button type="button" onClick={() => handleSaveConfig(false)} disabled={savingConfig} className={primaryBtnCls}>
-                  {savingConfig ? 'Saving...' : 'Save Settings'}
-                </button>
-                <button type="button" onClick={handleTestConnection} disabled={testingConn} className={secondaryBtnCls}>
+                <button
+                  type="button"
+                  onClick={() => handleSaveConfig(false, true)}
+                  disabled={savingConfig || testingConn}
+                  className={primaryBtnCls}
+                >
                   <PlugZap className="w-4 h-4" />
+                  {savingConfig ? 'Saving & Connecting...' : 'Save Permanently & Connect'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSaveConfig(false, false)}
+                  disabled={savingConfig || testingConn}
+                  className={secondaryBtnCls}
+                >
+                  Save Only
+                </button>
+                <button
+                  type="button"
+                  onClick={handleTestConnection}
+                  disabled={testingConn || savingConfig}
+                  className={secondaryBtnCls}
+                >
+                  <RefreshCw className={`w-4 h-4 ${testingConn ? 'animate-spin' : ''}`} />
                   {testingConn ? 'Testing...' : 'Test Connection'}
                 </button>
               </div>
+              <p className="text-[11px] text-slate-500">
+                Enter Corporate ID, API Username, and API Password once and click <strong>Save Permanently &amp; Connect</strong>. Credentials stay encrypted on the server and persist automatically across sessions, server restarts, and updates.
+              </p>
             </div>
           </div>
 

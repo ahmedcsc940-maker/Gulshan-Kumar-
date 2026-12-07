@@ -3,9 +3,10 @@ import net from 'net';
 import { Router } from 'express';
 import multer from 'multer';
 import ExcelJS from 'exceljs';
-import { db } from '../db.ts';
+import { checkpointDatabase, db } from '../db.ts';
 import { logActivity, requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { encryptBankSecret, decryptBankSecret } from '../bankCrypto.ts';
+import { ensureContainerHydratedFromCloudSql, persistNowToCloudSql } from '../cloudSqlPersistence.ts';
 import { resolveEffectiveWorkerRules } from './attendanceSuite.ts';
 
 export const biometricAttendanceRouter = Router();
@@ -118,18 +119,55 @@ function getDeviceConfigRow(): BiometricDeviceConfigRow {
   return db.prepare(`SELECT * FROM biometric_device_configs WHERE id = 1`).get() as BiometricDeviceConfigRow;
 }
 
+function resolveEffectiveCredentials(cfg: BiometricDeviceConfigRow): {
+  corporate_id: string;
+  api_username: string;
+  api_password: string;
+  has_db_password: boolean;
+  from_env: boolean;
+  missing: string[];
+} {
+  const dbCorp = String(cfg.corporate_id || '').trim();
+  const dbUser = String(cfg.api_username || '').trim();
+  const dbPass = decryptBankSecret(cfg.api_password_enc || '');
+
+  const envCorp = String(process.env.ETIMEOFFICE_CORPORATE_ID || '').trim();
+  const envUser = String(process.env.ETIMEOFFICE_API_USERNAME || '').trim();
+  const envPass = String(process.env.ETIMEOFFICE_API_PASSWORD || '').trim();
+
+  const corporate_id = dbCorp || envCorp;
+  const api_username = dbUser || envUser;
+  const api_password = dbPass || envPass;
+  const from_env = (!dbCorp && Boolean(envCorp)) || (!dbUser && Boolean(envUser)) || (!dbPass && Boolean(envPass));
+
+  const missing: string[] = [];
+  if (!corporate_id) missing.push('Corporate ID');
+  if (!api_username) missing.push('API Username');
+  if (!api_password) missing.push('API Password');
+
+  return {
+    corporate_id,
+    api_username,
+    api_password,
+    has_db_password: dbPass.length > 0,
+    from_env,
+    missing,
+  };
+}
+
 function sanitizeConfigForClient(cfg: BiometricDeviceConfigRow) {
-  const { api_password_enc, ...rest } = cfg;
-  const hasPassword = Boolean(api_password_enc && decryptBankSecret(api_password_enc).length > 0);
-  const missingCredentials: string[] = [];
-  if (!String(cfg.corporate_id || '').trim()) missingCredentials.push('Corporate ID');
-  if (!String(cfg.api_username || '').trim()) missingCredentials.push('API Username');
-  if (!hasPassword) missingCredentials.push('API Password');
+  const { api_password_enc: _unused, ...rest } = cfg;
+  const eff = resolveEffectiveCredentials(cfg);
+  const credentialsComplete = eff.missing.length === 0;
   return {
     ...rest,
-    has_api_password: hasPassword,
-    credentials_complete: missingCredentials.length === 0,
-    missing_credentials: missingCredentials,
+    corporate_id: eff.corporate_id,
+    api_username: eff.api_username,
+    has_api_password: eff.api_password.length > 0,
+    credentials_complete: credentialsComplete,
+    missing_credentials: eff.missing,
+    saved_permanently: credentialsComplete,
+    credentials_source: !credentialsComplete ? 'none' : eff.from_env ? 'server_env' : 'database',
   };
 }
 
@@ -359,15 +397,11 @@ export function buildPunchDedupKey(input: {
 }
 
 function buildBasicAuthHeader(cfg: BiometricDeviceConfigRow): { ok: true; header: string } | { ok: false; missing: string[] } {
-  const corp = String(cfg.corporate_id || '').trim();
-  const user = String(cfg.api_username || '').trim();
-  const pass = decryptBankSecret(cfg.api_password_enc || '');
-  const missing: string[] = [];
-  if (!corp) missing.push('Corporate ID');
-  if (!user) missing.push('API Username');
-  if (!pass) missing.push('API Password');
-  if (missing.length > 0) return { ok: false, missing };
-  const rawToken = cfg.auth_append_true ? `${corp}:${user}:${pass}:true` : `${corp}:${user}:${pass}`;
+  const eff = resolveEffectiveCredentials(cfg);
+  if (eff.missing.length > 0) return { ok: false, missing: eff.missing };
+  const rawToken = cfg.auth_append_true
+    ? `${eff.corporate_id}:${eff.api_username}:${eff.api_password}:true`
+    : `${eff.corporate_id}:${eff.api_username}:${eff.api_password}`;
   return { ok: true, header: `Basic ${Buffer.from(rawToken, 'utf8').toString('base64')}` };
 }
 
@@ -1509,7 +1543,7 @@ biometricAttendanceRouter.get('/biometric/config', requireAuth, requireRole('adm
   });
 });
 
-biometricAttendanceRouter.put('/biometric/config', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+biometricAttendanceRouter.put('/biometric/config', requireAuth, requireRole('admin'), async (req: AuthedRequest, res) => {
   const current = getDeviceConfigRow();
   const body = (req.body || {}) as Record<string, unknown>;
 
@@ -1569,8 +1603,13 @@ biometricAttendanceRouter.put('/biometric/config', requireAuth, requireRole('adm
   const postStatusRaw = String(body.post_approval_status ?? current.post_approval_status);
   const post_approval_status: 'Draft' | 'Submitted' = postStatusRaw === 'Submitted' ? 'Submitted' : 'Draft';
 
-  const hasPasswordNow = Boolean(api_password_enc && decryptBankSecret(api_password_enc).length > 0);
-  const credentialsComplete = Boolean(corporate_id && api_username && hasPasswordNow);
+  const hasPasswordNow = Boolean(
+    (api_password_enc && decryptBankSecret(api_password_enc).length > 0) ||
+      String(process.env.ETIMEOFFICE_API_PASSWORD || '').trim().length > 0
+  );
+  const effectiveCorpNow = corporate_id || String(process.env.ETIMEOFFICE_CORPORATE_ID || '').trim();
+  const effectiveUserNow = api_username || String(process.env.ETIMEOFFICE_API_USERNAME || '').trim();
+  const credentialsComplete = Boolean(effectiveCorpNow && effectiveUserNow && hasPasswordNow);
   const credentialsChanged =
     corporate_id !== current.corporate_id ||
     api_username !== current.api_username ||
@@ -1590,6 +1629,7 @@ biometricAttendanceRouter.put('/biometric/config', requireAuth, requireRole('adm
          local_ip = ?, local_port = ?, api_base_url = ?, api_endpoint = ?,
          corporate_id = ?, api_username = ?, api_password_enc = ?, auth_append_true = ?,
          auto_sync_enabled = ?, sync_interval_minutes = ?, connection_status = ?,
+         last_error = CASE WHEN ? = 1 THEN '' ELSE last_error END,
          shift_start = ?, shift_end = ?, is_overnight_shift = ?, grace_minutes = ?,
          half_day_hours = ?, full_day_hours = ?, overtime_after_hours = ?,
          missing_punch_rule = ?, post_approval_status = ?,
@@ -1611,6 +1651,7 @@ biometricAttendanceRouter.put('/biometric/config', requireAuth, requireRole('adm
     auto_sync_enabled,
     sync_interval_minutes,
     nextConnStatus,
+    credentialsComplete ? 1 : 0,
     shift_start,
     shift_end,
     is_overnight_shift,
@@ -1622,6 +1663,87 @@ biometricAttendanceRouter.put('/biometric/config', requireAuth, requireRole('adm
     post_approval_status,
     req.user!.id
   );
+
+  // Flush WAL immediately so saved credentials & encryption key are durable on disk
+  checkpointDatabase();
+
+  // Optionally run immediate live connection test right after saving
+  let connectionTest: {
+    ok: boolean;
+    connection_status: string;
+    message: string;
+    http_status?: number;
+    sample_records_today?: number;
+  } | null = null;
+
+  if (body.test_after_save === true && credentialsComplete) {
+    const savedCfg = getDeviceConfigRow();
+    const startedAt = new Date().toISOString();
+    const today = startedAt.slice(0, 10);
+    const probe = await fetchFromETimeOfficeCloud(savedCfg, today, today);
+    const nowIso = new Date().toISOString();
+    if (probe.ok) {
+      db.prepare(
+        `UPDATE biometric_device_configs
+         SET connection_status = 'connected', last_tested_at = ?, last_error = '', updated_at = datetime('now')
+         WHERE id = 1`
+      ).run(nowIso);
+      recordSyncLog({
+        sync_type: 'test_connection',
+        status: 'success',
+        from_date: today,
+        to_date: today,
+        fetched_count: probe.fetchedCount,
+        http_status: probe.httpStatus,
+        triggered_by: req.user!.id,
+        triggered_by_name: req.user!.full_name,
+        started_at: startedAt,
+      });
+      connectionTest = {
+        ok: true,
+        connection_status: 'connected',
+        http_status: probe.httpStatus,
+        sample_records_today: probe.fetchedCount,
+        message: `Connected permanently to eTimeOffice Cloud API (${savedCfg.api_endpoint}). ${probe.fetchedCount} record(s) visible for ${today}.`,
+      };
+    } else {
+      db.prepare(
+        `UPDATE biometric_device_configs
+         SET connection_status = 'error', last_tested_at = ?, last_error = ?, updated_at = datetime('now')
+         WHERE id = 1`
+      ).run(nowIso, probe.error);
+      recordSyncLog({
+        sync_type: 'test_connection',
+        status: 'failed',
+        from_date: today,
+        to_date: today,
+        error_message: probe.error,
+        http_status: probe.httpStatus || null,
+        triggered_by: req.user!.id,
+        triggered_by_name: req.user!.full_name,
+        started_at: startedAt,
+      });
+      connectionTest = {
+        ok: false,
+        connection_status: 'error',
+        http_status: probe.httpStatus,
+        message: probe.error,
+      };
+    }
+    checkpointDatabase();
+  }
+
+  // Immediately replicate to permanent Cloud SQL vault so credentials survive container restarts & deployments
+  let cloudPersisted = false;
+  try {
+    const syncRes = await persistNowToCloudSql({
+      snapshotType: 'live',
+      actorEmail: req.user?.email || 'admin',
+    });
+    cloudPersisted = Boolean(syncRes?.ok);
+  } catch {
+    cloudPersisted = false;
+  }
 
   logActivity(
     req.user,
@@ -1637,11 +1759,15 @@ biometricAttendanceRouter.put('/biometric/config', requireAuth, requireRole('adm
       shift_end,
       is_overnight_shift,
       credentials_complete: credentialsComplete,
+      cloud_persisted: cloudPersisted,
     })
   );
 
   res.json({
     ok: true,
+    saved_permanently: credentialsComplete,
+    cloud_persisted: cloudPersisted,
+    connection_test: connectionTest,
     config: sanitizeConfigForClient(getDeviceConfigRow()),
   });
 });
@@ -1723,6 +1849,9 @@ biometricAttendanceRouter.post('/biometric/test-connection', requireAuth, requir
     triggered_by_name: req.user!.full_name,
     started_at: startedAt,
   });
+
+  checkpointDatabase();
+  void persistNowToCloudSql({ snapshotType: 'live', actorEmail: req.user?.email || 'admin' }).catch(() => {});
 
   res.json({
     ok: true,
@@ -2184,6 +2313,7 @@ export function startBiometricAutoSyncScheduler(): void {
   autoSyncTimer = setInterval(async () => {
     if (autoSyncRunning) return;
     try {
+      await ensureContainerHydratedFromCloudSql();
       const cfg = getDeviceConfigRow();
       if (!cfg.auto_sync_enabled) return;
       const auth = buildBasicAuthHeader(cfg);
@@ -2198,7 +2328,7 @@ export function startBiometricAutoSyncScheduler(): void {
       autoSyncRunning = true;
       const today = new Date().toISOString().slice(0, 10);
       const fromDate = addDaysIso(today, -1);
-      await executeCloudSync({
+      const syncResult = await executeCloudSync({
         syncType: 'auto_sync',
         fromDate,
         toDate: today,
@@ -2206,6 +2336,13 @@ export function startBiometricAutoSyncScheduler(): void {
         actorUserId: null,
         actorName: 'Auto-Sync Scheduler',
       });
+      if (
+        syncResult.ok &&
+        (Number(syncResult.inserted_punches || 0) > 0 || Number(syncResult.posted_attendance || 0) > 0)
+      ) {
+        checkpointDatabase();
+        void persistNowToCloudSql({ snapshotType: 'live', actorEmail: 'biometric-auto-sync' }).catch(() => {});
+      }
     } catch {
       // Never crash main server process from background biometric poll
     } finally {

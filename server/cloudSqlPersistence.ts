@@ -13,6 +13,7 @@ import {
 } from '../src/db/schema.ts';
 import {
   BACKUP_DATA_TABLES,
+  EXTENDED_LOCAL_RESTORE_TABLES,
   SCHEMA_VERSION,
   UPLOADS_BACKUP_DIR,
   UPLOADS_DIR,
@@ -23,6 +24,7 @@ import {
   getServerSyncState,
   setServerSyncState,
 } from './db.ts';
+import { resetCachedBankKey } from './bankCrypto.ts';
 
 const LIVE_SNAPSHOT_KEY = 'live_primary';
 const EXTRA_RESTORE_TABLES = [
@@ -33,6 +35,7 @@ const EXTRA_RESTORE_TABLES = [
   'sessions',
   'android_app_releases',
   'android_assetlinks_config',
+  ...EXTENDED_LOCAL_RESTORE_TABLES,
 ];
 const ALL_SYNC_TABLES = Array.from(new Set([...BACKUP_DATA_TABLES, ...EXTRA_RESTORE_TABLES]));
 
@@ -160,6 +163,7 @@ function applyVerifiedSqliteSnapshotInPlace(tmpPath: string): string[] {
       db.pragma('foreign_keys = ON');
     }
     checkpointDatabase();
+    resetCachedBankKey();
     return restoredTables;
   } finally {
     try {
