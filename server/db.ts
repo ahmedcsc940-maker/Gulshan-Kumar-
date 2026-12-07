@@ -2631,6 +2631,7 @@ export function initDatabase(): void {
   safeAddColumn('attendance', 'total_punches INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('attendance', 'late_minutes INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('attendance', "attendance_source TEXT NOT NULL DEFAULT 'Manual'");
+  safeAddColumn('attendance', "shift_name TEXT DEFAULT ''");
   // Preserve historical records truthfully: pre-existing rows with is_approved=1 map to 'Approved', is_approved=0 map to 'Draft'
   db.prepare(
     `UPDATE attendance
@@ -3563,6 +3564,106 @@ export function initDatabase(): void {
       FOREIGN KEY (triggered_by) REFERENCES users(id) ON DELETE SET NULL
     );
     CREATE INDEX IF NOT EXISTS idx_bio_sync_logs_started ON biometric_sync_logs(started_at DESC);
+
+    -- eTimeOffice-style Attendance Masters: Shift Master, Policy Master, Employee Configuration & Selfie Punch
+    CREATE TABLE IF NOT EXISTS attendance_shifts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      shift_code TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      shift_name TEXT NOT NULL,
+      start_time TEXT NOT NULL DEFAULT '09:00',
+      end_time TEXT NOT NULL DEFAULT '18:00',
+      break_minutes INTEGER NOT NULL DEFAULT 60,
+      is_overnight INTEGER NOT NULL DEFAULT 0,
+      grace_minutes INTEGER NOT NULL DEFAULT 15,
+      early_exit_grace_minutes INTEGER NOT NULL DEFAULT 15,
+      half_day_hours REAL NOT NULL DEFAULT 4.0,
+      full_day_hours REAL NOT NULL DEFAULT 7.5,
+      overtime_after_hours REAL NOT NULL DEFAULT 8.0,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_by INTEGER,
+      updated_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    INSERT OR IGNORE INTO attendance_shifts (
+      shift_code, shift_name, start_time, end_time, break_minutes, is_overnight,
+      grace_minutes, early_exit_grace_minutes, half_day_hours, full_day_hours, overtime_after_hours, is_default, is_active
+    ) VALUES
+      ('GEN', 'General Shift (09:00 - 18:00)', '09:00', '18:00', 60, 0, 15, 15, 4.0, 7.5, 8.0, 1, 1),
+      ('MORN', 'Morning Shift (06:00 - 14:00)', '06:00', '14:00', 30, 0, 15, 15, 4.0, 7.5, 8.0, 0, 1),
+      ('EVE', 'Evening Shift (14:00 - 22:00)', '14:00', '22:00', 30, 0, 15, 15, 4.0, 7.5, 8.0, 0, 1),
+      ('NIGHT', 'Night / Overnight Shift (22:00 - 06:00)', '22:00', '06:00', 30, 1, 15, 15, 4.0, 7.5, 8.0, 0, 1);
+
+    CREATE TABLE IF NOT EXISTS attendance_policies (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      policy_code TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      policy_name TEXT NOT NULL,
+      late_grace_minutes INTEGER NOT NULL DEFAULT 15,
+      early_out_grace_minutes INTEGER NOT NULL DEFAULT 15,
+      max_lates_for_half_day INTEGER NOT NULL DEFAULT 3,
+      missing_punch_rule TEXT NOT NULL DEFAULT 'half_day' CHECK (missing_punch_rule IN ('half_day', 'present_review', 'absent_review')),
+      weekly_off_day TEXT NOT NULL DEFAULT 'Sunday',
+      overtime_enabled INTEGER NOT NULL DEFAULT 1,
+      min_overtime_minutes INTEGER NOT NULL DEFAULT 30,
+      auto_post_status TEXT NOT NULL DEFAULT 'Draft' CHECK (auto_post_status IN ('Draft', 'Submitted')),
+      require_selfie_gps INTEGER NOT NULL DEFAULT 0,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_by INTEGER,
+      updated_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    INSERT OR IGNORE INTO attendance_policies (
+      policy_code, policy_name, late_grace_minutes, early_out_grace_minutes, max_lates_for_half_day,
+      missing_punch_rule, weekly_off_day, overtime_enabled, min_overtime_minutes, auto_post_status, require_selfie_gps, is_default, is_active
+    ) VALUES
+      ('STD', 'Standard Site Policy', 15, 15, 3, 'half_day', 'Sunday', 1, 30, 'Draft', 0, 1, 1),
+      ('STRICT', 'Strict Shift Policy', 10, 10, 3, 'absent_review', 'Sunday', 1, 30, 'Submitted', 1, 0, 1);
+
+    CREATE TABLE IF NOT EXISTS employee_attendance_configs (
+      worker_id INTEGER PRIMARY KEY,
+      shift_id INTEGER,
+      policy_id INTEGER,
+      weekly_off_day TEXT NOT NULL DEFAULT '',
+      selfie_punch_enabled INTEGER NOT NULL DEFAULT 1,
+      biometric_enabled INTEGER NOT NULL DEFAULT 1,
+      overtime_allowed INTEGER NOT NULL DEFAULT 1,
+      auto_attendance_enabled INTEGER NOT NULL DEFAULT 1,
+      geofence_note TEXT NOT NULL DEFAULT '',
+      updated_by INTEGER,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (worker_id) REFERENCES workers(id) ON DELETE CASCADE,
+      FOREIGN KEY (shift_id) REFERENCES attendance_shifts(id) ON DELETE SET NULL,
+      FOREIGN KEY (policy_id) REFERENCES attendance_policies(id) ON DELETE SET NULL,
+      FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS selfie_punches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      worker_id INTEGER NOT NULL,
+      user_id INTEGER,
+      punch_type TEXT NOT NULL DEFAULT 'IN' CHECK (punch_type IN ('IN', 'OUT')),
+      punch_timestamp TEXT NOT NULL,
+      punch_date TEXT NOT NULL,
+      punch_time TEXT NOT NULL,
+      selfie_file_id TEXT,
+      latitude REAL,
+      longitude REAL,
+      accuracy_meters REAL,
+      location_address TEXT NOT NULL DEFAULT '',
+      remarks TEXT NOT NULL DEFAULT '',
+      device_info TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (worker_id) REFERENCES workers(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
+      FOREIGN KEY (selfie_file_id) REFERENCES files(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_selfie_punches_worker_date ON selfie_punches(worker_id, punch_date);
+    CREATE INDEX IF NOT EXISTS idx_selfie_punches_date ON selfie_punches(punch_date DESC);
   `);
 
   db.pragma(`user_version = ${SCHEMA_VERSION}`);

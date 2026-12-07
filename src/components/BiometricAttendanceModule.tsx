@@ -588,6 +588,10 @@ export function BiometricAttendanceModule({
           <div className="flex flex-wrap items-center gap-2">
             {onNavigate && (
               <>
+                <button type="button" onClick={() => onNavigate('attendance-suite')} className={secondaryBtnCls}>
+                  <Sliders className="w-4 h-4 text-[#0B4EA2]" />
+                  Shift/Policy Master &amp; Reports
+                </button>
                 <button type="button" onClick={() => onNavigate('attendance')} className={secondaryBtnCls}>
                   <Calendar className="w-4 h-4" />
                   Attendance Register

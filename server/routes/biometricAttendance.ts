@@ -3,8 +3,8 @@ import net from 'net';
 import { Router } from 'express';
 import multer from 'multer';
 import ExcelJS from 'exceljs';
-import { db, logAudit } from '../db.ts';
-import { requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
+import { db } from '../db.ts';
+import { logActivity, requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { encryptBankSecret, decryptBankSecret } from '../bankCrypto.ts';
 
 export const biometricAttendanceRouter = Router();
@@ -1563,16 +1563,22 @@ biometricAttendanceRouter.put('/biometric/config', requireAuth, requireRole('adm
     req.user!.id
   );
 
-  logAudit(req.user!.id, 'UPDATE_BIOMETRIC_CONFIG', 'biometric_device_configs', 1, {
-    device_serial,
-    api_endpoint,
-    auto_sync_enabled,
-    sync_interval_minutes,
-    shift_start,
-    shift_end,
-    is_overnight_shift,
-    credentials_complete: credentialsComplete,
-  });
+  logActivity(
+    req.user,
+    'UPDATE_BIOMETRIC_CONFIG',
+    'biometric_attendance',
+    1,
+    JSON.stringify({
+      device_serial,
+      api_endpoint,
+      auto_sync_enabled,
+      sync_interval_minutes,
+      shift_start,
+      shift_end,
+      is_overnight_shift,
+      credentials_complete: credentialsComplete,
+    })
+  );
 
   res.json({
     ok: true,
@@ -1696,14 +1702,20 @@ biometricAttendanceRouter.post('/biometric/sync', requireAuth, requireRole('admi
     return;
   }
 
-  logAudit(req.user!.id, 'BIOMETRIC_CLOUD_SYNC', 'biometric_sync_logs', result.log_id, {
-    from_date: fromDate,
-    to_date: toDate,
-    inserted_punches: result.inserted_punches,
-    duplicate_punches: result.duplicate_punches,
-    posted_attendance: result.posted_attendance,
-    skipped_approved: result.skipped_approved,
-  });
+  logActivity(
+    req.user,
+    'BIOMETRIC_CLOUD_SYNC',
+    'biometric_attendance',
+    result.log_id,
+    JSON.stringify({
+      from_date: fromDate,
+      to_date: toDate,
+      inserted_punches: result.inserted_punches,
+      duplicate_punches: result.duplicate_punches,
+      posted_attendance: result.posted_attendance,
+      skipped_approved: result.skipped_approved,
+    })
+  );
 
   res.json({
     ...result,
@@ -1794,14 +1806,20 @@ biometricAttendanceRouter.post(
         logId
       );
 
-      logAudit(req.user!.id, 'BIOMETRIC_EXCEL_CSV_IMPORT', 'biometric_sync_logs', logId, {
-        filename: file.originalname,
-        detected_mode: detectedMode,
-        inserted_punches: ingested.inserted,
-        duplicate_punches: ingested.duplicates,
-        posted_attendance: postStats.posted,
-        skipped_approved: postStats.skippedApproved,
-      });
+      logActivity(
+        req.user,
+        'BIOMETRIC_EXCEL_CSV_IMPORT',
+        'biometric_attendance',
+        logId,
+        JSON.stringify({
+          filename: file.originalname,
+          detected_mode: detectedMode,
+          inserted_punches: ingested.inserted,
+          duplicate_punches: ingested.duplicates,
+          posted_attendance: postStats.posted,
+          skipped_approved: postStats.skippedApproved,
+        })
+      );
 
       res.json({
         ok: true,
@@ -1920,12 +1938,18 @@ biometricAttendanceRouter.post('/biometric/mappings', requireAuth, requireRole('
     .prepare(`UPDATE biometric_raw_punches SET worker_id = ? WHERE LOWER(TRIM(device_emp_code)) = LOWER(TRIM(?))`)
     .run(worker_id, device_emp_code);
 
-  logAudit(req.user!.id, 'UPSERT_BIOMETRIC_MAPPING', 'biometric_employee_mappings', worker_id, {
-    device_emp_code,
+  logActivity(
+    req.user,
+    'UPSERT_BIOMETRIC_MAPPING',
+    'biometric_attendance',
     worker_id,
-    worker_name: worker.name,
-    linked_raw_punches: linked.changes,
-  });
+    JSON.stringify({
+      device_emp_code,
+      worker_id,
+      worker_name: worker.name,
+      linked_raw_punches: linked.changes,
+    })
+  );
 
   res.status(201).json({
     ok: true,
@@ -1950,10 +1974,16 @@ biometricAttendanceRouter.delete('/biometric/mappings/:id', requireAuth, require
     return;
   }
   db.prepare(`DELETE FROM biometric_employee_mappings WHERE id = ?`).run(id);
-  logAudit(req.user!.id, 'DELETE_BIOMETRIC_MAPPING', 'biometric_employee_mappings', id, {
-    device_emp_code: existing.device_emp_code,
-    worker_id: existing.worker_id,
-  });
+  logActivity(
+    req.user,
+    'DELETE_BIOMETRIC_MAPPING',
+    'biometric_attendance',
+    id,
+    JSON.stringify({
+      device_emp_code: existing.device_emp_code,
+      worker_id: existing.worker_id,
+    })
+  );
   res.json({ ok: true });
 });
 
@@ -2057,13 +2087,19 @@ biometricAttendanceRouter.post('/biometric/recalculate-and-post', requireAuth, r
     started_at: startedAt,
   });
 
-  logAudit(req.user!.id, 'BIOMETRIC_RECALCULATE_POST', 'biometric_sync_logs', logId, {
-    from_date: fromDate,
-    to_date: toDate,
-    calculated_days: calculated.length,
-    posted_attendance: postStats.posted,
-    skipped_approved: postStats.skippedApproved,
-  });
+  logActivity(
+    req.user,
+    'BIOMETRIC_RECALCULATE_POST',
+    'biometric_attendance',
+    logId,
+    JSON.stringify({
+      from_date: fromDate,
+      to_date: toDate,
+      calculated_days: calculated.length,
+      posted_attendance: postStats.posted,
+      skipped_approved: postStats.skippedApproved,
+    })
+  );
 
   res.json({
     ok: true,

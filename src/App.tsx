@@ -45,6 +45,8 @@ import {
   ArrowRight,
   Smartphone,
   Fingerprint,
+  Camera,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { apiFetch, getAuthToken, getRoleLabel, hasGranularPermission, isHrUser, isSupervisorUser, retryLastFailedSave, setAuthToken, type AuthUser, type UserRole } from './lib/api';
 import { clearGoogleDriveAccessToken } from './lib/firebase';
@@ -89,6 +91,7 @@ import { LeaveManagementModule } from './components/LeaveManagementModule';
 import { PermissionsAssignmentsModule } from './components/PermissionsAssignmentsModule';
 import { AndroidAppApkModule } from './components/AndroidAppApkModule';
 import { BiometricAttendanceModule } from './components/BiometricAttendanceModule';
+import { AttendanceSuiteModule, SelfiePunchModule } from './components/AttendanceSuiteModule';
 import { COMPANY_BRAND, CompanyBrandLockup, CompanyLogoMark } from './components/CompanyBrand';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallBanner';
 
@@ -120,6 +123,8 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'staff-registrations', label: 'Worker Registrations', group: 'Workforce', roles: ['admin', 'manager'], icon: <UserCheck className="w-4 h-4" /> },
   { id: 'attendance', label: 'Attendance Register', group: 'Workforce', roles: ['admin', 'manager'], icon: <CalendarCheck className="w-4 h-4" /> },
   { id: 'attendance-approval', label: 'Attendance Approval', group: 'Workforce', roles: ['admin'], icon: <ShieldCheck className="w-4 h-4" /> },
+  { id: 'attendance-suite', label: 'Attendance Master & Reports', group: 'Workforce', roles: ['admin'], icon: <SlidersHorizontal className="w-4 h-4" /> },
+  { id: 'selfie-punch', label: 'Selfie Punch', group: 'Workforce', roles: ['admin', 'manager', 'staff'], icon: <Camera className="w-4 h-4" /> },
   { id: 'biometric-attendance', label: 'Biometric Device (eTimeOffice)', group: 'Workforce', roles: ['admin'], icon: <Fingerprint className="w-4 h-4" /> },
   { id: 'leave-management', label: 'Staff & Worker Leave', group: 'Workforce', roles: ['admin', 'manager'], icon: <CalendarOff className="w-4 h-4" /> },
   { id: 'labour-payments', label: 'Labour Payments', group: 'Workforce', roles: ['admin', 'manager'], icon: <Wallet className="w-4 h-4" /> },
@@ -157,6 +162,7 @@ const HR_ALLOWED_MODULE_IDS = new Set([
   'manpower',
   'staff-registrations',
   'attendance',
+  'selfie-punch',
   'leave-management',
   'labour-payments',
   'payroll',
@@ -377,7 +383,7 @@ export default function App() {
         return hasGranularPermission(user, 'workers_view') || hasGranularPermission(user, 'workers_add') || hasGranularPermission(user, 'workers_edit');
       }
       if (item.id === 'bank-accounts') return hasGranularPermission(user, 'payroll_view') || hasGranularPermission(user, 'bank_view') || hasGranularPermission(user, 'workers_view');
-      if (item.id === 'attendance' || item.id === 'leave-management') return hasGranularPermission(user, 'attendance_view') || hasGranularPermission(user, 'attendance_manage');
+      if (item.id === 'attendance' || item.id === 'selfie-punch' || item.id === 'leave-management') return hasGranularPermission(user, 'attendance_view') || hasGranularPermission(user, 'attendance_manage');
       if (item.id === 'labour-payments' || item.id === 'payroll') return hasGranularPermission(user, 'payroll_view') || hasGranularPermission(user, 'payroll_manage');
       if (item.id === 'site-financials') return hasGranularPermission(user, 'reports_view') || hasGranularPermission(user, 'expenses_view') || hasGranularPermission(user, 'credits_view');
       if (item.id === 'ration-rent') return hasGranularPermission(user, 'expenses_view') || hasGranularPermission(user, 'expenses_add');
@@ -402,7 +408,7 @@ export default function App() {
 
     if (userIsSupervisor) {
       if (item.id === 'supervisor-dashboard' || item.id === 'notifications' || item.id === 'android-app') return true;
-      if (item.id === 'attendance') return Boolean(user.permissions?.can_submit_attendance);
+      if (item.id === 'attendance' || item.id === 'selfie-punch') return Boolean(user.permissions?.can_submit_attendance);
       if (item.id === 'manpower') return Boolean(user.permissions?.can_view_workers);
       if (item.id === 'materials') return Boolean(user.permissions?.can_view_materials);
       if (item.id === 'painting' || item.id === 'scaffolding') return Boolean(user.permissions?.can_submit_work_progress);
@@ -467,6 +473,10 @@ export default function App() {
             onCountsChanged={setPendingAttApprovalCount}
           />
         ) : null;
+      case 'attendance-suite':
+        return user!.role === 'admin' ? <AttendanceSuiteModule user={user!} onNavigate={navigateTo} /> : null;
+      case 'selfie-punch':
+        return <SelfiePunchModule user={user!} />;
       case 'biometric-attendance':
         return user!.role === 'admin' ? <BiometricAttendanceModule onNavigate={navigateTo} /> : null;
       case 'leave-management':

@@ -29,6 +29,7 @@ export const ALLOWED_EXTENSIONS: Record<string, string[]> = {
   bank_statement: ['.pdf', '.xls', '.xlsx', '.csv'],
   hr_document: ['.pdf', '.jpg', '.jpeg', '.png', '.xls', '.xlsx'],
   worker_document: ['.pdf', '.jpg', '.jpeg', '.png', '.webp'],
+  selfie_punch: ['.jpg', '.jpeg', '.png', '.webp'],
   measurement: ['.xls', '.xlsx'],
   ra_bill: ['.pdf', '.jpg', '.jpeg', '.png', '.xls', '.xlsx'],
   registration_doc: ['.pdf', '.jpg', '.jpeg', '.png', '.webp'],
@@ -299,8 +300,8 @@ export function resolveAuthorizedFile(
       }
     }
   } else if (user.role === 'staff') {
-    if (record.module !== 'worker_document' || !user.worker_id || record.worker_id !== user.worker_id) {
-      return { error: 'Worker accounts can only access their own personal documents', status: 403 };
+    if (!['worker_document', 'selfie_punch'].includes(record.module) || !user.worker_id || record.worker_id !== user.worker_id) {
+      return { error: 'Worker accounts can only access their own personal documents and selfie punches', status: 403 };
     }
   }
 
