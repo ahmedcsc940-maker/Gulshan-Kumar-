@@ -1366,3 +1366,181 @@ biometricWorkOrderAssignmentsRouter.get(
     res.json({ logs });
   }
 );
+
+// ============================================================================
+// 7. PATCH /api/workers/:id/rename — Admin-only Worker Rename (Preserves All Linked Data)
+// ============================================================================
+biometricWorkOrderAssignmentsRouter.patch(
+  '/workers/:id/rename',
+  requireAuth,
+  requireRole('admin'),
+  async (req: AuthedRequest, res) => {
+    const workerId = Number(req.params.id);
+    if (!Number.isInteger(workerId) || workerId <= 0) {
+      res.status(400).json({ error: 'Invalid worker ID.' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const nextName = String(body.name || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+    const remarks = String(body.remarks || '').trim().slice(0, 240);
+
+    if (!nextName || nextName.length < 2) {
+      res.status(400).json({ error: 'Worker name must be at least 2 characters.' });
+      return;
+    }
+
+    const existing = db
+      .prepare(`SELECT id, name, staff_code FROM workers WHERE id = ? AND is_deleted = 0`)
+      .get(workerId) as { id: number; name: string; staff_code: string } | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Worker not found.' });
+      return;
+    }
+
+    const mapping = db
+      .prepare(
+        `SELECT m.device_emp_code,
+                COALESCE(
+                  (SELECT rp.device_emp_name FROM biometric_raw_punches rp
+                   WHERE LOWER(TRIM(rp.device_emp_code)) = LOWER(TRIM(m.device_emp_code))
+                     AND TRIM(COALESCE(rp.device_emp_name, '')) != ''
+                   ORDER BY rp.id DESC LIMIT 1),
+                  m.device_emp_name,
+                  ''
+                ) as original_machine_name
+         FROM biometric_employee_mappings m
+         WHERE m.worker_id = ? AND m.is_active = 1
+         ORDER BY m.id DESC
+         LIMIT 1`
+      )
+      .get(workerId) as { device_emp_code: string; original_machine_name: string } | undefined;
+
+    const oldName = String(existing.name || '').trim();
+    if (oldName === nextName) {
+      res.json({
+        ok: true,
+        unchanged: true,
+        worker: {
+          id: existing.id,
+          name: existing.name,
+          old_name: oldName,
+          staff_code: existing.staff_code || '',
+          device_emp_code: mapping?.device_emp_code || '',
+          original_machine_name: mapping?.original_machine_name || '',
+        },
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const actorName = req.user!.full_name || req.user!.email;
+
+    db.transaction(() => {
+      // Strictly update ONLY workers.name — preserve id, staff_code, login account, attendance, bank, wages, and raw machine names
+      db.prepare(`UPDATE workers SET name = ?, updated_by = ?, updated_at = datetime('now') WHERE id = ?`).run(
+        nextName,
+        req.user!.id,
+        workerId
+      );
+
+      db.prepare(
+        `INSERT INTO worker_identity_audit (
+           event_type, worker_id, staff_code, device_emp_code, original_machine_name,
+           old_worker_name, new_worker_name, old_worker_id, new_worker_id,
+           remarks, changed_by, changed_by_name, changed_at
+         ) VALUES ('RENAME_WORKER', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        workerId,
+        existing.staff_code || '',
+        mapping?.device_emp_code || '',
+        mapping?.original_machine_name || '',
+        oldName,
+        nextName,
+        workerId,
+        workerId,
+        remarks || 'Admin renamed GK CMS worker profile',
+        req.user!.id,
+        actorName,
+        nowIso
+      );
+    })();
+
+    checkpointDatabase();
+    void persistNowToCloudSql({ snapshotType: 'live', actorEmail: req.user!.email }).catch(() => {});
+
+    logActivity(
+      req.user,
+      'RENAME_WORKER',
+      'Manpower',
+      workerId,
+      `Renamed worker #${workerId} (${existing.staff_code || 'no-code'}) from "${oldName}" to "${nextName}" (raw machine name preserved: "${mapping?.original_machine_name || '—'}")`
+    );
+
+    res.json({
+      ok: true,
+      unchanged: false,
+      worker: {
+        id: workerId,
+        name: nextName,
+        old_name: oldName,
+        staff_code: existing.staff_code || '',
+        device_emp_code: mapping?.device_emp_code || '',
+        original_machine_name: mapping?.original_machine_name || '',
+      },
+    });
+  }
+);
+
+// ============================================================================
+// 8. GET /api/worker-identity-audit — Admin-only Name & Mapping Audit History
+// ============================================================================
+biometricWorkOrderAssignmentsRouter.get(
+  '/worker-identity-audit',
+  requireAuth,
+  requireRole('admin'),
+  (req: AuthedRequest, res) => {
+    const workerId = req.query.worker_id ? Number(req.query.worker_id) : null;
+    const empCode = String(req.query.device_emp_code || '').trim();
+    const eventType = String(req.query.event_type || '').trim();
+    const search = String(req.query.search || '').trim();
+    const limit = Math.max(10, Math.min(500, Number(req.query.limit) || 150));
+
+    const where: string[] = [];
+    const params: unknown[] = [];
+
+    if (workerId && Number.isInteger(workerId) && workerId > 0) {
+      where.push('(worker_id = ? OR old_worker_id = ? OR new_worker_id = ?)');
+      params.push(workerId, workerId, workerId);
+    }
+    if (empCode) {
+      where.push('LOWER(TRIM(device_emp_code)) = LOWER(TRIM(?))');
+      params.push(empCode);
+    }
+    if (['RENAME_WORKER', 'MAP_MACHINE_WORKER', 'REMAP_MACHINE_WORKER', 'UNMAP_MACHINE_WORKER'].includes(eventType)) {
+      where.push('event_type = ?');
+      params.push(eventType);
+    }
+    if (search) {
+      const p = `%${search.toLowerCase()}%`;
+      where.push(
+        '(LOWER(device_emp_code) LIKE ? OR LOWER(original_machine_name) LIKE ? OR LOWER(old_worker_name) LIKE ? OR LOWER(new_worker_name) LIKE ? OR LOWER(staff_code) LIKE ? OR LOWER(changed_by_name) LIKE ?)'
+      );
+      params.push(p, p, p, p, p, p);
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const logs = db
+      .prepare(
+        `SELECT * FROM worker_identity_audit
+         ${whereSql}
+         ORDER BY id DESC
+         LIMIT ?`
+      )
+      .all(...params, limit);
+
+    res.json({ logs });
+  }
+);
+

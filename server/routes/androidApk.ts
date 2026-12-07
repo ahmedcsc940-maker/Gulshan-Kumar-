@@ -2,8 +2,9 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { Router, type NextFunction, type Request, type Response } from 'express';
+import JSZip from 'jszip';
 import multer from 'multer';
-import { UPLOADS_BACKUP_DIR, UPLOADS_DIR, db } from '../db.ts';
+import { UPLOADS_BACKUP_DIR, UPLOADS_DIR, checkpointDatabase, db } from '../db.ts';
 import { logActivity, requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { persistNowToCloudSql } from '../cloudSqlPersistence.ts';
 
@@ -11,6 +12,9 @@ export const androidApkRouter = Router();
 
 const MAX_APK_BYTES = 100 * 1024 * 1024; // 100 MB max APK
 const TMP_APK_DIR = path.resolve(UPLOADS_DIR, '.tmp-apk');
+const ANDROID_PROJECT_DIR = path.resolve(process.cwd(), 'android-app');
+const SHA256_FINGERPRINT_REGEX = /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/;
+const ANDROID_PACKAGE_REGEX = /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/;
 
 interface AndroidApkReleaseRow {
   id: number;
@@ -138,6 +142,125 @@ function computeFileSha256(filePath: string): Promise<string> {
   });
 }
 
+function parseFingerprints(raw: string): string[] {
+  return Array.from(
+    new Set(
+      String(raw || '')
+        .split(/[\n,]+/)
+        .map((s) => s.trim().toUpperCase())
+        .filter((s) => SHA256_FINGERPRINT_REGEX.test(s))
+    )
+  );
+}
+
+function getResolvedAssetLinksConfig(): {
+  package_name: string;
+  fingerprints: string[];
+  source: 'database' | 'environment' | 'unconfigured';
+  updated_at: string;
+} {
+  ensureAndroidApkTables();
+  const cfg = db
+    .prepare(`SELECT package_name, sha256_fingerprints, updated_at FROM android_assetlinks_config WHERE id = 1`)
+    .get() as { package_name: string; sha256_fingerprints: string; updated_at: string } | undefined;
+
+  const dbPkg = String(cfg?.package_name || '').trim();
+  const dbFps = parseFingerprints(cfg?.sha256_fingerprints || '');
+  if (dbPkg && ANDROID_PACKAGE_REGEX.test(dbPkg) && dbFps.length > 0) {
+    return {
+      package_name: dbPkg,
+      fingerprints: dbFps,
+      source: 'database',
+      updated_at: cfg?.updated_at || '',
+    };
+  }
+
+  const envPkg = String(process.env.ANDROID_PACKAGE_NAME || '').trim();
+  const envFps = parseFingerprints(process.env.ANDROID_SHA256_FINGERPRINTS || '');
+  if (envPkg && ANDROID_PACKAGE_REGEX.test(envPkg) && envFps.length > 0) {
+    return {
+      package_name: envPkg,
+      fingerprints: envFps,
+      source: 'environment',
+      updated_at: '',
+    };
+  }
+
+  return {
+    package_name: dbPkg || envPkg || '',
+    fingerprints: dbFps.length > 0 ? dbFps : envFps,
+    source: 'unconfigured',
+    updated_at: cfg?.updated_at || '',
+  };
+}
+
+function buildAssetLinksPayload(pkg: string, fingerprints: string[]) {
+  if (!pkg || !ANDROID_PACKAGE_REGEX.test(pkg) || fingerprints.length === 0) {
+    return [];
+  }
+  return [
+    {
+      relation: ['delegate_permission/common.handle_all_urls'],
+      target: {
+        namespace: 'android_app',
+        package_name: pkg,
+        sha256_cert_fingerprints: fingerprints,
+      },
+    },
+  ];
+}
+
+/**
+ * Extracts X.509 signing certificate SHA-256 fingerprints from an uploaded Android APK
+ * (supports JAR v1 META-INF/*.RSA|DSA|EC blocks and scans DER X.509 certificates safely).
+ */
+async function extractApkSigningFingerprints(filePath: string): Promise<string[]> {
+  const found = new Set<string>();
+  try {
+    const stat = fs.statSync(filePath);
+    if (stat.size > MAX_APK_BYTES) return [];
+    const buf = fs.readFileSync(filePath);
+    const zip = await JSZip.loadAsync(buf);
+    const certEntries = Object.keys(zip.files).filter((name) =>
+      /^META-INF\/[^/]+\.(RSA|DSA|EC)$/i.test(name)
+    );
+
+    for (const entryName of certEntries) {
+      const derBuf = await zip.files[entryName].async('nodebuffer');
+      // Scan PKCS#7 DER structure for embedded X.509 certificates (ASN.1 SEQUENCE 0x30 0x82 ...)
+      for (let i = 0; i < derBuf.length - 4; i++) {
+        if (derBuf[i] === 0x30 && derBuf[i + 1] === 0x82) {
+          const len = ((derBuf[i + 2] << 8) | derBuf[i + 3]) + 4;
+          if (len > 200 && i + len <= derBuf.length) {
+            try {
+              const cert = new crypto.X509Certificate(derBuf.subarray(i, i + len));
+              if (cert.fingerprint256 && SHA256_FINGERPRINT_REGEX.test(cert.fingerprint256.toUpperCase())) {
+                found.add(cert.fingerprint256.toUpperCase());
+              }
+            } catch {
+              // Not a valid X.509 start offset; continue scanning
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal: APK may use v2/v3-only signing or non-standard cert layout
+  }
+  return Array.from(found);
+}
+
+function getRequestOrigin(req: Request): string {
+  const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim();
+  const proto = protoHeader === 'http' || protoHeader === 'https' ? protoHeader : 'https';
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000')
+    .split(',')[0]
+    .trim();
+  return `${proto}://${host}`;
+}
+
 function getLatestActiveRelease(): AndroidApkReleaseRow | undefined {
   ensureAndroidApkTables();
   return db
@@ -183,47 +306,26 @@ function sanitizeDownloadFilename(versionName: string): string {
  * Public handler for /.well-known/assetlinks.json (Digital Asset Links for fullscreen Android TWA APK)
  */
 export function serveAndroidAssetLinks(_req: Request, res: Response) {
-  ensureAndroidApkTables();
-  const cfg = db
-    .prepare(`SELECT package_name, sha256_fingerprints FROM android_assetlinks_config WHERE id = 1`)
-    .get() as { package_name: string; sha256_fingerprints: string } | undefined;
-
-  const pkg = String(cfg?.package_name || '').trim();
-  const fingerprints = String(cfg?.sha256_fingerprints || '')
-    .split(/[\n,]+/)
-    .map((s) => s.trim().toUpperCase())
-    .filter((s) => /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(s));
-
-  if (!pkg || fingerprints.length === 0) {
-    res.type('application/json').json([]);
-    return;
-  }
-
-  res.type('application/json').json([
-    {
-      relation: ['delegate_permission/common.handle_all_urls'],
-      target: {
-        namespace: 'android_app',
-        package_name: pkg,
-        sha256_cert_fingerprints: fingerprints,
-      },
-    },
-  ]);
+  const resolved = getResolvedAssetLinksConfig();
+  const payload = buildAssetLinksPayload(resolved.package_name, resolved.fingerprints);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.json(payload);
 }
 
 // 1. Public metadata endpoint: checks whether an official Android APK release is published & downloadable for all staff
 androidApkRouter.get('/public/android-apk/info', (_req: Request, res: Response) => {
   const release = getLatestActiveRelease();
-  const assetCfg = db
-    .prepare(`SELECT package_name, sha256_fingerprints, updated_at FROM android_assetlinks_config WHERE id = 1`)
-    .get() as { package_name: string; sha256_fingerprints: string; updated_at: string } | undefined;
+  const assetCfg = getResolvedAssetLinksConfig();
+  const assetlinksConfigured = Boolean(assetCfg.package_name && assetCfg.fingerprints.length > 0);
 
   if (!release) {
     res.json({
       available: false,
       release: null,
-      assetlinks_configured: Boolean(assetCfg?.package_name && assetCfg?.sha256_fingerprints),
-      package_name: assetCfg?.package_name || '',
+      assetlinks_configured: assetlinksConfigured,
+      package_name: assetCfg.package_name,
     });
     return;
   }
@@ -245,8 +347,8 @@ androidApkRouter.get('/public/android-apk/info', (_req: Request, res: Response) 
           download_url: '/api/public/android-apk/download',
         }
       : null,
-    assetlinks_configured: Boolean(assetCfg?.package_name && assetCfg?.sha256_fingerprints),
-    package_name: assetCfg?.package_name || '',
+    assetlinks_configured: assetlinksConfigured,
+    package_name: assetCfg.package_name,
   });
 });
 
@@ -428,6 +530,8 @@ androidApkRouter.post(
         throw dbErr;
       }
 
+      checkpointDatabase();
+
       // For smaller APKs sync immediately; for large APKs sync asynchronously so upload response stays fast
       const syncPromise = persistNowToCloudSql({
         snapshotType: 'live',
@@ -437,6 +541,8 @@ androidApkRouter.post(
       if (validation.sizeBytes <= 15 * 1024 * 1024) {
         await syncPromise;
       }
+
+      const detectedFingerprints = await extractApkSigningFingerprints(activePath);
 
       logActivity(
         req.user,
@@ -449,6 +555,7 @@ androidApkRouter.post(
       res.status(201).json({
         ok: true,
         release: getLatestActiveRelease(),
+        detected_cert_fingerprints: detectedFingerprints,
         download_url: '/api/public/android-apk/download',
       });
     } catch (err) {
@@ -490,6 +597,7 @@ androidApkRouter.put(
       db.prepare(`UPDATE android_app_releases SET is_active = 0 WHERE is_active = 1`).run();
       db.prepare(`UPDATE android_app_releases SET is_active = 1 WHERE id = ?`).run(id);
     })();
+    checkpointDatabase();
 
     await persistNowToCloudSql({
       snapshotType: 'live',
@@ -542,6 +650,7 @@ androidApkRouter.delete(
         db.prepare(`DELETE FROM files WHERE id = ? AND module = 'android_apk'`).run(release.file_id);
       }
     })();
+    checkpointDatabase();
 
     deleteConfinedApkFiles(release.storage_name);
 
@@ -564,17 +673,13 @@ androidApkRouter.delete(
 
 // 8. Admin-only: Configure Digital Asset Links (/.well-known/assetlinks.json) for fullscreen TWA APK
 androidApkRouter.get('/admin/android-apk/assetlinks', requireAuth, requireRole('admin'), (_req, res) => {
-  ensureAndroidApkTables();
-  const cfg = db
-    .prepare(`SELECT package_name, sha256_fingerprints, updated_by, updated_at FROM android_assetlinks_config WHERE id = 1`)
-    .get() as
-    | { package_name: string; sha256_fingerprints: string; updated_by: string; updated_at: string }
-    | undefined;
+  const resolved = getResolvedAssetLinksConfig();
   res.json({
     ok: true,
-    package_name: cfg?.package_name || '',
-    sha256_fingerprints: cfg?.sha256_fingerprints || '',
-    updated_at: cfg?.updated_at || '',
+    package_name: resolved.package_name,
+    sha256_fingerprints: resolved.fingerprints.join('\n'),
+    source: resolved.source,
+    updated_at: resolved.updated_at,
   });
 });
 
@@ -587,7 +692,7 @@ androidApkRouter.put(
     const packageName = String(req.body?.package_name || '').trim();
     const rawFingerprints = String(req.body?.sha256_fingerprints || '').trim();
 
-    if (packageName && !/^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(packageName)) {
+    if (packageName && !ANDROID_PACKAGE_REGEX.test(packageName)) {
       res.status(400).json({ error: 'Invalid Android package name format (example: com.gulshankumar.cms).' });
       return;
     }
@@ -598,13 +703,15 @@ androidApkRouter.put(
       .filter(Boolean);
 
     for (const fp of fingerprints) {
-      if (!/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(fp)) {
+      if (!SHA256_FINGERPRINT_REGEX.test(fp)) {
         res.status(400).json({
           error: `Invalid SHA-256 fingerprint "${fp}". Expected 32 colon-separated hex pairs (AA:BB:CC:...).`,
         });
         return;
       }
     }
+
+    const uniqueFingerprints = Array.from(new Set(fingerprints));
 
     db.prepare(
       `INSERT INTO android_assetlinks_config (id, package_name, sha256_fingerprints, updated_by, updated_at)
@@ -614,7 +721,8 @@ androidApkRouter.put(
          sha256_fingerprints = excluded.sha256_fingerprints,
          updated_by = excluded.updated_by,
          updated_at = datetime('now')`
-    ).run(packageName, fingerprints.join('\n'), req.user!.email);
+    ).run(packageName, uniqueFingerprints.join('\n'), req.user!.email);
+    checkpointDatabase();
 
     await persistNowToCloudSql({
       snapshotType: 'live',
@@ -626,14 +734,155 @@ androidApkRouter.put(
       'ANDROID_ASSETLINKS_UPDATED',
       'System',
       packageName || 'cleared',
-      `Updated Android Digital Asset Links for package ${packageName || '(none)'} (${fingerprints.length} SHA-256 fingerprint(s))`
+      `Updated Android Digital Asset Links for package ${packageName || '(none)'} (${uniqueFingerprints.length} SHA-256 fingerprint(s))`
     );
 
     res.json({
       ok: true,
       package_name: packageName,
-      sha256_fingerprints: fingerprints.join('\n'),
+      sha256_fingerprints: uniqueFingerprints.join('\n'),
       well_known_url: '/.well-known/assetlinks.json',
+      assetlinks_payload: buildAssetLinksPayload(packageName, uniqueFingerprints),
     });
   }
 );
+
+// 9. Admin-only: Verify Android Full-Screen / TWA Digital Asset Links & inspect active APK signing cert
+androidApkRouter.get(
+  '/admin/android-apk/verify-fullscreen',
+  requireAuth,
+  requireRole('admin'),
+  async (req: AuthedRequest, res: Response) => {
+    const origin = getRequestOrigin(req);
+    const host = new URL(origin).host;
+    const resolved = getResolvedAssetLinksConfig();
+    const payload = buildAssetLinksPayload(resolved.package_name, resolved.fingerprints);
+    const configured = payload.length > 0;
+
+    let activeApkCertFingerprints: string[] = [];
+    let activeApkVersion: string | null = null;
+    const activeRelease = getLatestActiveRelease();
+    if (activeRelease) {
+      activeApkVersion = activeRelease.version_name;
+      const filePath = resolveApkFilePath(activeRelease.storage_name);
+      if (filePath) {
+        activeApkCertFingerprints = await extractApkSigningFingerprints(filePath);
+      }
+    }
+
+    const apkCertMatchesAssetLinks =
+      activeApkCertFingerprints.length > 0 &&
+      activeApkCertFingerprints.some((fp) => resolved.fingerprints.includes(fp));
+
+    const twaManifest = {
+      packageId: resolved.package_name || 'com.gulshankumar.cms',
+      host,
+      name: 'M/s Gulshan Kumar — CMS',
+      launcherName: 'GK CMS',
+      display: 'standalone',
+      themeColor: '#0B4EA2',
+      themeColorDark: '#093E82',
+      navigationColor: '#FFFFFF',
+      navigationColorDark: '#0F172A',
+      navigationDividerColor: '#E2E8F0',
+      backgroundColor: '#FFFFFF',
+      enableNotifications: false,
+      startUrl: '/',
+      iconUrl: `${origin}/pwa-512x512.png`,
+      maskableIconUrl: `${origin}/pwa-maskable-512x512.png`,
+      splashScreenFadeOutDuration: 300,
+      fallbackType: 'customtabs',
+      orientation: 'portrait-primary',
+      fingerprints: resolved.fingerprints.map((value) => ({ name: 'release', value })),
+    };
+
+    res.json({
+      ok: true,
+      origin,
+      assetlinks_url: `${origin}/.well-known/assetlinks.json`,
+      assetlinks_configured: configured,
+      config_source: resolved.source,
+      package_name: resolved.package_name,
+      configured_fingerprints: resolved.fingerprints,
+      assetlinks_payload: payload,
+      active_apk_version: activeApkVersion,
+      active_apk_cert_fingerprints: activeApkCertFingerprints,
+      apk_cert_matches_assetlinks: apkCertMatchesAssetLinks,
+      webview_project_available: fs.existsSync(path.join(ANDROID_PROJECT_DIR, 'settings.gradle.kts')),
+      twa_manifest: twaManifest,
+    });
+  }
+);
+
+// 10. Admin-only: Download ready-to-build Native Android Studio Full-Screen WebView project (.zip)
+androidApkRouter.get(
+  '/admin/android-apk/download-webview-project',
+  requireAuth,
+  requireRole('admin'),
+  async (req: AuthedRequest, res: Response) => {
+    try {
+      if (!fs.existsSync(path.join(ANDROID_PROJECT_DIR, 'settings.gradle.kts'))) {
+        res.status(404).json({ error: 'Android standalone project template is not available on the server.' });
+        return;
+      }
+
+      const rawOrigin = getRequestOrigin(req);
+      const parsedOrigin = new URL(rawOrigin);
+      const safeAppUrl = `${parsedOrigin.protocol}//${parsedOrigin.host}/`;
+      const resolved = getResolvedAssetLinksConfig();
+      const targetAppId =
+        resolved.package_name && ANDROID_PACKAGE_REGEX.test(resolved.package_name)
+          ? resolved.package_name
+          : 'com.gulshankumar.cms';
+
+      const zip = new JSZip();
+      const rootFolder = zip.folder('GK-CMS-Android-Standalone')!;
+
+      const addDirRecursive = (absDir: string, relPrefix: string) => {
+        const entries = fs.readdirSync(absDir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (entry.name === '.gradle' || entry.name === 'build' || entry.name === '.idea') {
+            continue;
+          }
+          const fullPath = path.resolve(absDir, entry.name);
+          if (!fullPath.startsWith(ANDROID_PROJECT_DIR + path.sep)) continue;
+          const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+          if (entry.isDirectory()) {
+            addDirRecursive(fullPath, relPath);
+          } else if (entry.isFile()) {
+            if (relPath === 'app/build.gradle.kts') {
+              let content = fs.readFileSync(fullPath, 'utf8');
+              content = content.replace('__GK_CMS_APP_URL__', safeAppUrl);
+              content = content.replace(
+                'applicationId = "com.gulshankumar.cms"',
+                `applicationId = "${targetAppId}"`
+              );
+              rootFolder.file(relPath, content);
+            } else {
+              rootFolder.file(relPath, fs.readFileSync(fullPath));
+            }
+          }
+        }
+      };
+
+      addDirRecursive(ANDROID_PROJECT_DIR, '');
+
+      const buffer = await zip.generateAsync({
+        type: 'nodebuffer',
+        compression: 'DEFLATE',
+        compressionOptions: { level: 6 },
+      });
+
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="GK-CMS-Android-Standalone-Project.zip"');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to generate Android Studio project archive.',
+      });
+    }
+  }
+);
+

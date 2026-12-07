@@ -2068,7 +2068,17 @@ biometricAttendanceRouter.get('/biometric/mappings', requireAuth, requireRole('a
   const mappings = db
     .prepare(
       `SELECT m.*, w.name as worker_name, w.staff_code, w.work_type, w.is_active as worker_active,
-              l.name as location_name, COALESCE(c.work_order_number, '') as work_order_number
+              l.name as location_name, COALESCE(c.work_order_number, '') as work_order_number,
+              COALESCE(
+                (SELECT rp.device_emp_name FROM biometric_raw_punches rp
+                 WHERE LOWER(TRIM(rp.device_emp_code)) = LOWER(TRIM(m.device_emp_code))
+                   AND TRIM(COALESCE(rp.device_emp_name, '')) != ''
+                 ORDER BY rp.id DESC LIMIT 1),
+                m.device_emp_name,
+                ''
+              ) as original_machine_name,
+              (SELECT COUNT(*) FROM biometric_raw_punches rp
+               WHERE LOWER(TRIM(rp.device_emp_code)) = LOWER(TRIM(m.device_emp_code))) as raw_punch_count
        FROM biometric_employee_mappings m
        JOIN workers w ON w.id = m.worker_id
        LEFT JOIN locations l ON l.id = w.location_id
@@ -2080,10 +2090,29 @@ biometricAttendanceRouter.get('/biometric/mappings', requireAuth, requireRole('a
   const workers = db
     .prepare(
       `SELECT w.id, w.name, w.staff_code, w.work_type, w.is_active,
-              l.name as location_name, COALESCE(c.work_order_number, '') as work_order_number
+              l.name as location_name, COALESCE(c.work_order_number, '') as work_order_number,
+              COALESCE(
+                (SELECT m.device_emp_code FROM biometric_employee_mappings m
+                 WHERE m.worker_id = w.id AND m.is_active = 1
+                 ORDER BY m.id DESC LIMIT 1),
+                ''
+              ) as device_emp_code,
+              COALESCE(
+                (SELECT rp.device_emp_name FROM biometric_employee_mappings m
+                 LEFT JOIN biometric_raw_punches rp
+                   ON LOWER(TRIM(rp.device_emp_code)) = LOWER(TRIM(m.device_emp_code))
+                  AND TRIM(COALESCE(rp.device_emp_name, '')) != ''
+                 WHERE m.worker_id = w.id AND m.is_active = 1
+                 ORDER BY rp.id DESC LIMIT 1),
+                (SELECT m.device_emp_name FROM biometric_employee_mappings m
+                 WHERE m.worker_id = w.id AND m.is_active = 1
+                 ORDER BY m.id DESC LIMIT 1),
+                ''
+              ) as original_machine_name
        FROM workers w
        LEFT JOIN locations l ON l.id = w.location_id
        LEFT JOIN contracts c ON c.id = w.contract_id
+       WHERE w.is_deleted = 0
        ORDER BY w.is_active DESC, w.name ASC`
     )
     .all();
@@ -2123,7 +2152,7 @@ biometricAttendanceRouter.post('/biometric/mappings', requireAuth, requireRole('
     return;
   }
 
-  const worker = db.prepare(`SELECT id, name, staff_code FROM workers WHERE id = ?`).get(worker_id) as
+  const worker = db.prepare(`SELECT id, name, staff_code FROM workers WHERE id = ? AND is_deleted = 0`).get(worker_id) as
     | { id: number; name: string; staff_code: string }
     | undefined;
   if (!worker) {
@@ -2131,43 +2160,106 @@ biometricAttendanceRouter.post('/biometric/mappings', requireAuth, requireRole('
     return;
   }
 
-  db.prepare(
-    `INSERT INTO biometric_employee_mappings (
-      device_emp_code, device_emp_name, worker_id, is_active, notes, created_by, updated_by
-    ) VALUES (?, ?, ?, 1, ?, ?, ?)
-    ON CONFLICT(device_emp_code) DO UPDATE SET
-      device_emp_name = CASE WHEN excluded.device_emp_name != '' THEN excluded.device_emp_name ELSE biometric_employee_mappings.device_emp_name END,
-      worker_id = excluded.worker_id,
-      is_active = 1,
-      notes = excluded.notes,
-      updated_by = excluded.updated_by,
-      updated_at = datetime('now')`
-  ).run(device_emp_code, device_emp_name, worker_id, notes, req.user!.id, req.user!.id);
+  const prevMapping = db
+    .prepare(
+      `SELECT m.id, m.worker_id, m.device_emp_name, COALESCE(w.name, '') as old_worker_name
+       FROM biometric_employee_mappings m
+       LEFT JOIN workers w ON w.id = m.worker_id
+       WHERE LOWER(TRIM(m.device_emp_code)) = LOWER(TRIM(?))
+       LIMIT 1`
+    )
+    .get(device_emp_code) as
+    | { id: number; worker_id: number; device_emp_name: string; old_worker_name: string }
+    | undefined;
 
-  // Back-link existing raw punches for this device_emp_code so historical raw punches immediately resolve
-  const linked = db
-    .prepare(`UPDATE biometric_raw_punches SET worker_id = ? WHERE LOWER(TRIM(device_emp_code)) = LOWER(TRIM(?))`)
-    .run(worker_id, device_emp_code);
+  const rawNameRow = db
+    .prepare(
+      `SELECT device_emp_name FROM biometric_raw_punches
+       WHERE LOWER(TRIM(device_emp_code)) = LOWER(TRIM(?)) AND TRIM(COALESCE(device_emp_name, '')) != ''
+       ORDER BY id DESC LIMIT 1`
+    )
+    .get(device_emp_code) as { device_emp_name?: string } | undefined;
+
+  const originalMachineName = rawNameRow?.device_emp_name || device_emp_name || prevMapping?.device_emp_name || '';
+  const eventType = prevMapping && prevMapping.worker_id !== worker_id ? 'REMAP_MACHINE_WORKER' : 'MAP_MACHINE_WORKER';
+  const nowIso = new Date().toISOString();
+  const actorName = req.user!.full_name || req.user!.email;
+
+  let linkedChanges = 0;
+  db.transaction(() => {
+    db.prepare(
+      `INSERT INTO biometric_employee_mappings (
+        device_emp_code, device_emp_name, worker_id, is_active, notes, created_by, updated_by
+      ) VALUES (?, ?, ?, 1, ?, ?, ?)
+      ON CONFLICT(device_emp_code) DO UPDATE SET
+        device_emp_name = CASE WHEN excluded.device_emp_name != '' THEN excluded.device_emp_name ELSE biometric_employee_mappings.device_emp_name END,
+        worker_id = excluded.worker_id,
+        is_active = 1,
+        notes = excluded.notes,
+        updated_by = excluded.updated_by,
+        updated_at = datetime('now')`
+    ).run(device_emp_code, originalMachineName, worker_id, notes, req.user!.id, req.user!.id);
+
+    // Back-link existing raw punches worker_id while preserving original device_emp_name unchanged for audit
+    const linked = db
+      .prepare(`UPDATE biometric_raw_punches SET worker_id = ? WHERE LOWER(TRIM(device_emp_code)) = LOWER(TRIM(?))`)
+      .run(worker_id, device_emp_code);
+    linkedChanges = linked.changes;
+
+    // Also update worker_id on any existing date-wise work order assignments for this device_emp_code
+    db.prepare(
+      `UPDATE biometric_attendance_assignments SET worker_id = ? WHERE LOWER(TRIM(device_emp_code)) = LOWER(TRIM(?))`
+    ).run(worker_id, device_emp_code);
+
+    db.prepare(
+      `INSERT INTO worker_identity_audit (
+         event_type, worker_id, staff_code, device_emp_code, original_machine_name,
+         old_worker_name, new_worker_name, old_worker_id, new_worker_id,
+         remarks, changed_by, changed_by_name, changed_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      eventType,
+      worker_id,
+      worker.staff_code || '',
+      device_emp_code,
+      originalMachineName,
+      prevMapping?.old_worker_name || '',
+      worker.name,
+      prevMapping?.worker_id ?? null,
+      worker_id,
+      notes || (eventType === 'REMAP_MACHINE_WORKER' ? 'Admin remapped machine employee ID' : 'Admin mapped machine employee ID'),
+      req.user!.id,
+      actorName,
+      nowIso
+    );
+  })();
+
+  checkpointDatabase();
+  void persistNowToCloudSql({ snapshotType: 'live', actorEmail: req.user!.email }).catch(() => {});
 
   logActivity(
     req.user,
-    'UPSERT_BIOMETRIC_MAPPING',
+    eventType === 'REMAP_MACHINE_WORKER' ? 'REMAP_BIOMETRIC_MAPPING' : 'UPSERT_BIOMETRIC_MAPPING',
     'biometric_attendance',
     worker_id,
     JSON.stringify({
       device_emp_code,
+      original_machine_name: originalMachineName,
+      old_worker_id: prevMapping?.worker_id ?? null,
       worker_id,
       worker_name: worker.name,
-      linked_raw_punches: linked.changes,
+      linked_raw_punches: linkedChanges,
     })
   );
 
   res.status(201).json({
     ok: true,
+    event_type: eventType,
     device_emp_code,
+    original_machine_name: originalMachineName,
     worker_id,
     worker_name: worker.name,
-    linked_raw_punches: linked.changes,
+    linked_raw_punches: linkedChanges,
   });
 });
 
@@ -2177,14 +2269,60 @@ biometricAttendanceRouter.delete('/biometric/mappings/:id', requireAuth, require
     res.status(400).json({ error: 'Invalid mapping ID.' });
     return;
   }
-  const existing = db.prepare(`SELECT * FROM biometric_employee_mappings WHERE id = ?`).get(id) as
-    | { id: number; device_emp_code: string; worker_id: number }
+  const existing = db
+    .prepare(
+      `SELECT m.id, m.device_emp_code, m.device_emp_name, m.worker_id,
+              COALESCE(w.name, '') as worker_name, COALESCE(w.staff_code, '') as staff_code
+       FROM biometric_employee_mappings m
+       LEFT JOIN workers w ON w.id = m.worker_id
+       WHERE m.id = ?`
+    )
+    .get(id) as
+    | { id: number; device_emp_code: string; device_emp_name: string; worker_id: number; worker_name: string; staff_code: string }
     | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Mapping not found.' });
     return;
   }
-  db.prepare(`DELETE FROM biometric_employee_mappings WHERE id = ?`).run(id);
+
+  const rawNameRow = db
+    .prepare(
+      `SELECT device_emp_name FROM biometric_raw_punches
+       WHERE LOWER(TRIM(device_emp_code)) = LOWER(TRIM(?)) AND TRIM(COALESCE(device_emp_name, '')) != ''
+       ORDER BY id DESC LIMIT 1`
+    )
+    .get(existing.device_emp_code) as { device_emp_name?: string } | undefined;
+  const originalMachineName = rawNameRow?.device_emp_name || existing.device_emp_name || '';
+
+  db.transaction(() => {
+    db.prepare(`DELETE FROM biometric_employee_mappings WHERE id = ?`).run(id);
+    // Unlink raw punches worker_id while preserving raw punches & original machine name completely untouched
+    db.prepare(`UPDATE biometric_raw_punches SET worker_id = NULL WHERE LOWER(TRIM(device_emp_code)) = LOWER(TRIM(?))`).run(
+      existing.device_emp_code
+    );
+    db.prepare(
+      `INSERT INTO worker_identity_audit (
+         event_type, worker_id, staff_code, device_emp_code, original_machine_name,
+         old_worker_name, new_worker_name, old_worker_id, new_worker_id,
+         remarks, changed_by, changed_by_name, changed_at
+       ) VALUES ('UNMAP_MACHINE_WORKER', ?, ?, ?, ?, ?, '', ?, NULL, ?, ?, ?, ?)`
+    ).run(
+      existing.worker_id,
+      existing.staff_code || '',
+      existing.device_emp_code,
+      originalMachineName,
+      existing.worker_name || '',
+      existing.worker_id,
+      'Admin removed machine-to-worker mapping (raw punches preserved)',
+      req.user!.id,
+      req.user!.full_name || req.user!.email,
+      new Date().toISOString()
+    );
+  })();
+
+  checkpointDatabase();
+  void persistNowToCloudSql({ snapshotType: 'live', actorEmail: req.user!.email }).catch(() => {});
+
   logActivity(
     req.user,
     'DELETE_BIOMETRIC_MAPPING',
@@ -2192,6 +2330,7 @@ biometricAttendanceRouter.delete('/biometric/mappings/:id', requireAuth, require
     id,
     JSON.stringify({
       device_emp_code: existing.device_emp_code,
+      original_machine_name: originalMachineName,
       worker_id: existing.worker_id,
     })
   );

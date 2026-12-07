@@ -920,6 +920,15 @@ attendanceSuiteRouter.get('/attendance-suite/employee-configs', requireAuth, req
               w.daily_wage, w.joining_date, w.is_active, w.location_id, w.contract_id,
               l.name as location_name, COALESCE(c.work_order_number, '') as work_order_number,
               m.device_emp_code,
+              COALESCE(
+                (SELECT rp.device_emp_name FROM biometric_raw_punches rp
+                 WHERE m.device_emp_code IS NOT NULL
+                   AND LOWER(TRIM(rp.device_emp_code)) = LOWER(TRIM(m.device_emp_code))
+                   AND TRIM(COALESCE(rp.device_emp_name, '')) != ''
+                 ORDER BY rp.id DESC LIMIT 1),
+                m.device_emp_name,
+                ''
+              ) as original_machine_name,
               ec.shift_id, ec.policy_id, ec.weekly_off_day,
               COALESCE(ec.selfie_punch_enabled, 1) as selfie_punch_enabled,
               COALESCE(ec.biometric_enabled, 1) as biometric_enabled,
@@ -935,6 +944,7 @@ attendanceSuiteRouter.get('/attendance-suite/employee-configs', requireAuth, req
        LEFT JOIN employee_attendance_configs ec ON ec.worker_id = w.id
        LEFT JOIN attendance_shifts s ON s.id = ec.shift_id
        LEFT JOIN attendance_policies p ON p.id = ec.policy_id
+       WHERE w.is_deleted = 0
        ORDER BY w.is_active DESC, w.name ASC`
     )
     .all(defaultShift?.shift_name || 'General Shift', defaultPolicy?.policy_name || 'Standard Site Policy');
@@ -1381,61 +1391,579 @@ attendanceSuiteRouter.post('/attendance-suite/auto-calculate', requireAuth, requ
 //    Daily, Monthly, Periodic, Location, Leave, Salary, Yearly
 // ============================================================================
 
-// 6.1 Daily Report
+// 6.1 Combined Daily Report (Team Office Machine Data + Current App Data + Combined View)
+function parseHhmmToMinutes(val: string): number | null {
+  const m = /^(\d{1,2}):(\d{2})/.exec(String(val || '').trim());
+  if (!m) return null;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (!Number.isFinite(hh) || !Number.isFinite(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+  return hh * 60 + mm;
+}
+
+function roundHours2(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
+interface DailyReportRow {
+  row_key: string;
+  date: string;
+  record_origin: 'machine' | 'app';
+  source_code: 'machine' | 'app_manual' | 'app_selfie' | 'app_biometric' | 'not_marked';
+  source_label: string;
+  worker_id: number | null;
+  staff_code: string;
+  device_emp_code: string;
+  worker_name: string;
+  original_machine_name: string;
+  work_type: string;
+  location_id: number | null;
+  location_name: string;
+  contract_id: number | null;
+  work_order_number: string;
+  assignment_status: 'Assigned' | 'Unassigned' | 'Worker Default';
+  shift_name: string;
+  status: string;
+  approval_status: string;
+  first_in: string;
+  last_out: string;
+  total_punches: number;
+  late_minutes: number;
+  working_hours: number | null;
+  overtime_hours: number;
+  attendance_source: string;
+  remarks: string;
+  is_missing_punch: boolean;
+  is_unmatched_worker: boolean;
+  is_conflicting_attendance: boolean;
+  is_duplicate_record: boolean;
+  discrepancy_reasons: string[];
+  has_synced_app_record: boolean;
+}
+
 attendanceSuiteRouter.get('/attendance-suite/reports/daily', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
-  const date = typeof req.query.date === 'string' && isValidIsoDate(req.query.date) ? req.query.date : new Date().toISOString().slice(0, 10);
+  const date =
+    typeof req.query.date === 'string' && isValidIsoDate(req.query.date)
+      ? req.query.date
+      : new Date().toISOString().slice(0, 10);
+  const viewRaw = String(req.query.view || 'combined').trim().toLowerCase();
+  const view: 'combined' | 'machine' | 'app' =
+    viewRaw === 'machine' || viewRaw === 'app' ? viewRaw : 'combined';
   const locationId = req.query.location_id ? Number(req.query.location_id) : null;
   const contractId = req.query.contract_id ? Number(req.query.contract_id) : null;
+  const workerSearch = String(req.query.worker || '').trim().toLowerCase();
+  const sourceFilter = String(req.query.source || 'all').trim().toLowerCase();
+  const statusFilter = String(req.query.status || 'all').trim();
+  const issueFilter = String(req.query.issue || 'all').trim().toLowerCase();
 
-  const params: unknown[] = [date];
-  let where = 'w.is_active = 1';
-  if (locationId) {
-    where += ' AND w.location_id = ?';
-    params.push(locationId);
-  }
-  if (contractId) {
-    where += ' AND w.contract_id = ?';
-    params.push(contractId);
-  }
+  const defaultShift = getDefaultShift();
+  const deviceCfg = db
+    .prepare(
+      `SELECT api_base_url, corporate_id, shift_start, grace_minutes, half_day_hours, full_day_hours,
+              missing_punch_rule, last_sync_at, connection_status, last_error
+       FROM biometric_device_configs WHERE id = 1`
+    )
+    .get() as
+    | {
+        api_base_url: string;
+        corporate_id: string;
+        shift_start: string;
+        grace_minutes: number;
+        half_day_hours: number;
+        full_day_hours: number;
+        missing_punch_rule: string;
+        last_sync_at: string;
+        connection_status: string;
+        last_error: string;
+      }
+    | undefined;
 
-  const rows = db
+  const shiftStartMin = parseHhmmToMinutes(deviceCfg?.shift_start || defaultShift?.start_time || '09:00') ?? 540;
+  const graceMinutes = Number(deviceCfg?.grace_minutes ?? defaultShift?.grace_minutes ?? 15);
+  const halfDayHours = Number(deviceCfg?.half_day_hours ?? defaultShift?.half_day_hours ?? 4);
+  const fullDayHours = Number(deviceCfg?.full_day_hours ?? defaultShift?.full_day_hours ?? 8);
+  const missingPunchRule = String(deviceCfg?.missing_punch_rule || 'half_day');
+
+  // 1. Load active workers & their attendance row for the date (Current App Data)
+  const appDbRows = db
     .prepare(
       `SELECT w.id as worker_id, w.staff_code, w.name as worker_name, w.work_type,
-              l.name as location_name, COALESCE(c.work_order_number, a.work_order_number, '') as work_order_number,
-              COALESCE(a.shift_name, s.shift_name, 'General Shift') as shift_name,
+              w.location_id as worker_location_id, w.contract_id as worker_contract_id,
+              l.name as worker_location_name, COALESCE(c.work_order_number, '') as worker_work_order_number,
+              a.id as attendance_id,
+              a.location_id as att_location_id,
+              al.name as att_location_name,
+              a.contract_id as att_contract_id,
+              COALESCE(ac.work_order_number, a.work_order_number, '') as att_work_order_number,
+              COALESCE(a.shift_name, s.shift_name, ?) as shift_name,
               COALESCE(a.status, 'Not Marked') as status,
               COALESCE(a.approval_status, '—') as approval_status,
               COALESCE(a.first_in, '') as first_in,
               COALESCE(a.last_out, '') as last_out,
               COALESCE(a.total_punches, 0) as total_punches,
               COALESCE(a.late_minutes, 0) as late_minutes,
-              COALESCE(a.working_hours, 0) as working_hours,
+              a.working_hours as raw_working_hours,
               COALESCE(a.overtime_hours, 0) as overtime_hours,
-              COALESCE(a.attendance_source, CASE WHEN a.id IS NULL THEN '—' ELSE 'Manual' END) as attendance_source,
-              COALESCE(a.remarks, '') as remarks
+              COALESCE(a.attendance_source, CASE WHEN a.id IS NULL THEN 'Not Marked' ELSE 'Manual' END) as attendance_source,
+              COALESCE(a.remarks, '') as remarks,
+              COALESCE(m.device_emp_code, '') as device_emp_code,
+              COALESCE(
+                (SELECT rp.device_emp_name FROM biometric_raw_punches rp
+                 WHERE m.device_emp_code IS NOT NULL
+                   AND LOWER(TRIM(rp.device_emp_code)) = LOWER(TRIM(m.device_emp_code))
+                   AND TRIM(COALESCE(rp.device_emp_name, '')) != ''
+                 ORDER BY rp.id DESC LIMIT 1),
+                m.device_emp_name,
+                ''
+              ) as original_machine_name
        FROM workers w
        LEFT JOIN locations l ON l.id = w.location_id
        LEFT JOIN contracts c ON c.id = w.contract_id
        LEFT JOIN attendance a ON a.worker_id = w.id AND a.attendance_date = ?
+       LEFT JOIN locations al ON al.id = a.location_id
+       LEFT JOIN contracts ac ON ac.id = a.contract_id
        LEFT JOIN employee_attendance_configs ec ON ec.worker_id = w.id
        LEFT JOIN attendance_shifts s ON s.id = ec.shift_id
-       WHERE ${where}
+       LEFT JOIN biometric_employee_mappings m ON m.worker_id = w.id AND m.is_active = 1
+       WHERE w.is_active = 1 AND w.is_deleted = 0
        ORDER BY l.name ASC, w.name ASC`
     )
-    .all(...params) as Array<Record<string, unknown>>;
+    .all(defaultShift?.shift_name || 'General Shift', date) as Array<Record<string, unknown>>;
 
-  const totals = {
-    total_workers: rows.length,
-    present: rows.filter((r) => r.status === 'Present').length,
-    half_day: rows.filter((r) => r.status === 'Half-Day').length,
-    absent: rows.filter((r) => r.status === 'Absent').length,
-    leave: rows.filter((r) => r.status === 'Leave').length,
-    weekly_off: rows.filter((r) => r.status === 'Weekly Off' || r.status === 'Holiday').length,
-    not_marked: rows.filter((r) => r.status === 'Not Marked').length,
-    late_count: rows.filter((r) => Number(r.late_minutes || 0) > 0).length,
+  // 2. Load ALL Team Office machine raw punches for this date (including unmapped workers!)
+  const rawPunches = db
+    .prepare(
+      `SELECT id, device_emp_code, device_emp_name, worker_id, punch_date, punch_time, punch_timestamp,
+              punch_direction, device_serial, source_type
+       FROM biometric_raw_punches
+       WHERE punch_date = ?
+       ORDER BY LOWER(TRIM(device_emp_code)) ASC, punch_timestamp ASC, id ASC`
+    )
+    .all(date) as Array<{
+    id: number;
+    device_emp_code: string;
+    device_emp_name: string;
+    worker_id: number | null;
+    punch_date: string;
+    punch_time: string;
+    punch_timestamp: string;
+    punch_direction: string;
+    device_serial: string;
+    source_type: string;
+  }>;
+
+  // Load active mappings + date-wise assignments for fast lookup
+  const mappingRows = db
+    .prepare(
+      `SELECT m.device_emp_code, m.device_emp_name, m.worker_id,
+              w.name as worker_name, w.staff_code, w.work_type,
+              w.location_id as worker_location_id, w.contract_id as worker_contract_id,
+              COALESCE(l.name, '') as worker_location_name,
+              COALESCE(c.work_order_number, '') as worker_work_order_number,
+              COALESCE(s.shift_name, ?) as shift_name
+       FROM biometric_employee_mappings m
+       JOIN workers w ON w.id = m.worker_id AND w.is_deleted = 0
+       LEFT JOIN locations l ON l.id = w.location_id
+       LEFT JOIN contracts c ON c.id = w.contract_id
+       LEFT JOIN employee_attendance_configs ec ON ec.worker_id = w.id
+       LEFT JOIN attendance_shifts s ON s.id = ec.shift_id
+       WHERE m.is_active = 1`
+    )
+    .all(defaultShift?.shift_name || 'General Shift') as Array<{
+    device_emp_code: string;
+    device_emp_name: string;
+    worker_id: number;
+    worker_name: string;
+    staff_code: string;
+    work_type: string;
+    worker_location_id: number | null;
+    worker_contract_id: number | null;
+    worker_location_name: string;
+    worker_work_order_number: string;
+    shift_name: string;
+  }>;
+  const mappingByEmp = new Map(mappingRows.map((m) => [m.device_emp_code.trim().toLowerCase(), m]));
+
+  const assignmentRows = db
+    .prepare(
+      `SELECT a.device_emp_code, a.worker_id, a.location_id, a.contract_id, a.work_order_number,
+              COALESCE(l.name, '') as location_name, a.remarks
+       FROM biometric_attendance_assignments a
+       LEFT JOIN locations l ON l.id = a.location_id
+       WHERE a.attendance_date = ?`
+    )
+    .all(date) as Array<{
+    device_emp_code: string;
+    worker_id: number | null;
+    location_id: number | null;
+    contract_id: number | null;
+    work_order_number: string;
+    location_name: string;
+    remarks: string;
+  }>;
+  const assignmentByEmp = new Map(assignmentRows.map((a) => [a.device_emp_code.trim().toLowerCase(), a]));
+
+  // Group raw punches per normalized device_emp_code
+  const punchesByEmp = new Map<string, typeof rawPunches>();
+  for (const p of rawPunches) {
+    const key = p.device_emp_code.trim().toLowerCase();
+    const list = punchesByEmp.get(key) || [];
+    list.push(p);
+    punchesByEmp.set(key, list);
+  }
+
+  // Index app rows by worker_id so we can detect conflicts / synced pairs without silently merging
+  const appRowByWorkerId = new Map<number, Record<string, unknown>>();
+  for (const r of appDbRows) {
+    appRowByWorkerId.set(Number(r.worker_id), r);
+  }
+
+  // Build Machine Rows
+  const machineRows: DailyReportRow[] = [];
+  const machineRowByWorkerId = new Map<number, DailyReportRow>();
+
+  for (const [empKey, list] of punchesByEmp.entries()) {
+    const sorted = [...list].sort((a, b) => a.punch_timestamp.localeCompare(b.punch_timestamp));
+    const empCode = sorted[0].device_emp_code.trim();
+    const originalMachineName =
+      [...sorted].reverse().find((p) => String(p.device_emp_name || '').trim())?.device_emp_name?.trim() || '';
+
+    const mapped = mappingByEmp.get(empKey);
+    const assign = assignmentByEmp.get(empKey);
+    const workerId = mapped?.worker_id ?? null;
+    const isUnmatched = !workerId;
+
+    // Detect rapid duplicate punches (<= 2 minutes apart) without deleting them
+    let duplicatePunchCount = 0;
+    const distinctTimes: Array<{ time: string; minutes: number }> = [];
+    for (const p of sorted) {
+      const hhmm = String(p.punch_time || '').slice(0, 5);
+      const mins = parseHhmmToMinutes(hhmm);
+      if (mins === null) continue;
+      const prev = distinctTimes[distinctTimes.length - 1];
+      if (prev && Math.abs(mins - prev.minutes) <= 2) {
+        duplicatePunchCount += 1;
+      } else {
+        distinctTimes.push({ time: hhmm, minutes: mins });
+      }
+    }
+
+    const firstIn = distinctTimes.length > 0 ? distinctTimes[0].time : String(sorted[0].punch_time || '').slice(0, 5);
+    const hasDistinctOut = distinctTimes.length >= 2;
+    const lastOut = hasDistinctOut ? distinctTimes[distinctTimes.length - 1].time : '';
+    const isMissingPunch = !hasDistinctOut;
+
+    // STRICT: Only calculate working_hours when BOTH valid Punch-In and distinct Punch-Out exist! Never invent hours!
+    let workingHours: number | null = null;
+    if (hasDistinctOut) {
+      const inMin = distinctTimes[0].minutes;
+      const outMin = distinctTimes[distinctTimes.length - 1].minutes;
+      const diffMins = outMin >= inMin ? outMin - inMin : 1440 - inMin + outMin;
+      if (diffMins > 0) {
+        workingHours = roundHours2(diffMins / 60);
+      }
+    }
+
+    const firstInMin = distinctTimes.length > 0 ? distinctTimes[0].minutes : null;
+    const lateMinutes =
+      firstInMin !== null && firstInMin > shiftStartMin + graceMinutes ? firstInMin - shiftStartMin : 0;
+
+    let status = 'Present';
+    if (isMissingPunch) {
+      if (missingPunchRule === 'absent') status = 'Absent';
+      else if (missingPunchRule === 'present') status = 'Present';
+      else status = 'Half-Day';
+    } else if (workingHours !== null) {
+      if (workingHours >= fullDayHours) status = 'Present';
+      else if (workingHours >= halfDayHours) status = 'Half-Day';
+      else status = 'Absent';
+    }
+
+    const overtimeHours =
+      workingHours !== null && workingHours > fullDayHours ? roundHours2(workingHours - fullDayHours) : 0;
+
+    const reasons: string[] = [];
+    if (isUnmatched) reasons.push(`Unmatched machine ID "${empCode}" — map to an existing GK CMS worker`);
+    if (isMissingPunch) reasons.push('Missing punch (only 1 valid punch recorded; working hours not invented)');
+    if (duplicatePunchCount > 0) {
+      reasons.push(`Duplicate rapid punches detected (${duplicatePunchCount} repeat punch${duplicatePunchCount > 1 ? 'es' : ''} within 2 min)`);
+    }
+
+    const linkedApp = workerId ? appRowByWorkerId.get(workerId) : undefined;
+    const appHasEntry = Boolean(linkedApp && linkedApp.attendance_id);
+    const appSource = String(linkedApp?.attendance_source || '');
+    const hasSyncedApp = appHasEntry && appSource.toLowerCase() === 'biometric';
+    const hasSeparateApp = appHasEntry && appSource.toLowerCase() !== 'biometric';
+
+    let isConflicting = false;
+    if (hasSeparateApp && linkedApp) {
+      const appStatus = String(linkedApp.status || '');
+      const appIn = String(linkedApp.first_in || '').slice(0, 5);
+      const appOut = String(linkedApp.last_out || '').slice(0, 5);
+      if (appStatus !== status || (appIn && firstIn && appIn !== firstIn) || (appOut && lastOut && appOut !== lastOut)) {
+        isConflicting = true;
+        reasons.push(`Conflict with Current App (${appSource}) record: App=${appStatus} vs Machine=${status}`);
+      } else {
+        reasons.push(`Also exists in Current App (${appSource}) for same date — preserved separately without silent merge`);
+      }
+    }
+
+    const effLocationId = assign?.location_id ?? mapped?.worker_location_id ?? null;
+    const effLocationName = assign?.location_name || mapped?.worker_location_name || 'Unassigned';
+    const effContractId = assign?.contract_id ?? mapped?.worker_contract_id ?? null;
+    const effWorkOrder = assign?.work_order_number || mapped?.worker_work_order_number || '';
+    const assignmentStatus: 'Assigned' | 'Unassigned' | 'Worker Default' = assign
+      ? 'Assigned'
+      : effContractId || effLocationId
+        ? 'Worker Default'
+        : 'Unassigned';
+
+    const machineRow: DailyReportRow = {
+      row_key: `machine:${empKey}:${date}`,
+      date,
+      record_origin: 'machine',
+      source_code: 'machine',
+      source_label: hasSyncedApp ? 'Team Office Machine (Synced)' : 'Team Office Machine',
+      worker_id: workerId,
+      staff_code: mapped?.staff_code || '',
+      device_emp_code: empCode,
+      worker_name: mapped?.worker_name || originalMachineName || empCode,
+      original_machine_name: originalMachineName,
+      work_type: mapped?.work_type || 'Biometric',
+      location_id: effLocationId,
+      location_name: effLocationName,
+      contract_id: effContractId,
+      work_order_number: effWorkOrder,
+      assignment_status: assignmentStatus,
+      shift_name: mapped?.shift_name || defaultShift?.shift_name || 'General Shift',
+      status,
+      approval_status: hasSyncedApp ? String(linkedApp?.approval_status || 'Approved') : 'Pending Sync',
+      first_in: firstIn,
+      last_out: lastOut,
+      total_punches: sorted.length,
+      late_minutes: lateMinutes,
+      working_hours: workingHours,
+      overtime_hours: overtimeHours,
+      attendance_source: 'Team Office Machine',
+      remarks: assign?.remarks || (isMissingPunch ? 'Missing Out/In punch' : ''),
+      is_missing_punch: isMissingPunch,
+      is_unmatched_worker: isUnmatched,
+      is_conflicting_attendance: isConflicting,
+      is_duplicate_record: duplicatePunchCount > 0 || (hasSeparateApp && !isConflicting),
+      discrepancy_reasons: reasons,
+      has_synced_app_record: hasSyncedApp,
+    };
+
+    machineRows.push(machineRow);
+    if (workerId) machineRowByWorkerId.set(workerId, machineRow);
+  }
+
+  // Build Current App Rows
+  const appRows: DailyReportRow[] = appDbRows.map((r) => {
+    const workerId = Number(r.worker_id);
+    const hasEntry = Boolean(r.attendance_id);
+    const rawSource = String(r.attendance_source || (hasEntry ? 'Manual' : 'Not Marked'));
+    const lowerSource = rawSource.toLowerCase();
+
+    let sourceCode: DailyReportRow['source_code'] = 'not_marked';
+    let sourceLabel = 'Not Marked';
+    if (hasEntry) {
+      if (lowerSource === 'biometric') {
+        sourceCode = 'app_biometric';
+        sourceLabel = 'Current App (Biometric Sync)';
+      } else if (lowerSource.includes('selfie')) {
+        sourceCode = 'app_selfie';
+        sourceLabel = 'Current App (Selfie)';
+      } else {
+        sourceCode = 'app_manual';
+        sourceLabel = `Current App (${rawSource})`;
+      }
+    }
+
+    const firstIn = String(r.first_in || '').slice(0, 5);
+    const lastOut = String(r.last_out || '').slice(0, 5);
+    const totalPunches = Number(r.total_punches || 0);
+    const isMissingPunch = hasEntry && ((Boolean(firstIn) !== Boolean(lastOut)) || totalPunches === 1);
+
+    // STRICT: Do not invent working hours if punch is missing or no valid in/out pair exists
+    let workingHours: number | null = null;
+    if (hasEntry && firstIn && lastOut && !isMissingPunch) {
+      const inMin = parseHhmmToMinutes(firstIn);
+      const outMin = parseHhmmToMinutes(lastOut);
+      if (inMin !== null && outMin !== null) {
+        const diffMins = outMin >= inMin ? outMin - inMin : 1440 - inMin + outMin;
+        if (diffMins > 0) workingHours = roundHours2(diffMins / 60);
+      }
+    } else if (hasEntry && !firstIn && !lastOut && r.raw_working_hours !== null && Number(r.raw_working_hours) > 0 && lowerSource !== 'biometric') {
+      workingHours = roundHours2(Number(r.raw_working_hours));
+    }
+
+    const matchingMachine = machineRowByWorkerId.get(workerId);
+    const reasons: string[] = [];
+    if (isMissingPunch) reasons.push('Missing punch in Current App record (working hours not invented)');
+
+    let isConflicting = false;
+    let isDuplicate = false;
+    if (matchingMachine && hasEntry && sourceCode !== 'app_biometric') {
+      if (matchingMachine.is_conflicting_attendance) {
+        isConflicting = true;
+        reasons.push(`Conflict with Team Office Machine record: App=${String(r.status)} vs Machine=${matchingMachine.status}`);
+      } else {
+        isDuplicate = true;
+        reasons.push('Duplicate source entry: both Current App and Team Office Machine records exist for this date');
+      }
+    }
+
+    const effLocationId = (r.att_location_id ?? r.worker_location_id ?? null) as number | null;
+    const effLocationName = String(r.att_location_name || r.worker_location_name || 'Unassigned');
+    const effContractId = (r.att_contract_id ?? r.worker_contract_id ?? null) as number | null;
+    const effWorkOrder = String(r.att_work_order_number || r.worker_work_order_number || '');
+
+    return {
+      row_key: `app:${workerId}:${date}`,
+      date,
+      record_origin: 'app',
+      source_code: sourceCode,
+      source_label: sourceLabel,
+      worker_id: workerId,
+      staff_code: String(r.staff_code || ''),
+      device_emp_code: String(r.device_emp_code || ''),
+      worker_name: String(r.worker_name || ''),
+      original_machine_name: String(r.original_machine_name || ''),
+      work_type: String(r.work_type || ''),
+      location_id: effLocationId,
+      location_name: effLocationName,
+      contract_id: effContractId,
+      work_order_number: effWorkOrder,
+      assignment_status: effContractId || effLocationId ? 'Worker Default' : 'Unassigned',
+      shift_name: String(r.shift_name || 'General Shift'),
+      status: String(r.status || 'Not Marked'),
+      approval_status: String(r.approval_status || '—'),
+      first_in: firstIn,
+      last_out: lastOut,
+      total_punches: totalPunches,
+      late_minutes: Number(r.late_minutes || 0),
+      working_hours: workingHours,
+      overtime_hours: Number(r.overtime_hours || 0),
+      attendance_source: rawSource,
+      remarks: String(r.remarks || ''),
+      is_missing_punch: isMissingPunch,
+      is_unmatched_worker: false,
+      is_conflicting_attendance: isConflicting,
+      is_duplicate_record: isDuplicate,
+      discrepancy_reasons: reasons,
+      has_synced_app_record: sourceCode === 'app_biometric',
+    };
+  });
+
+  // Build Combined Rows: all machine rows + all app rows that are NOT already represented by an identical synced biometric row
+  const combinedRows: DailyReportRow[] = [...machineRows];
+  for (const appRow of appRows) {
+    const hasMachine = appRow.worker_id !== null && machineRowByWorkerId.has(appRow.worker_id);
+    if (hasMachine && (appRow.source_code === 'app_biometric' || appRow.source_code === 'not_marked')) {
+      // Already represented by the Team Office Machine row — avoid duplicate clutter
+      continue;
+    }
+    // If worker has BOTH a machine row AND a manual/selfie app row, keep BOTH rows visible for transparency (never silently merge or delete!)
+    combinedRows.push(appRow);
+  }
+
+  // Apply uniform filter function across Machine, App, and Combined rows
+  const matchesFilters = (row: DailyReportRow): boolean => {
+    if (locationId && row.location_id !== locationId) return false;
+    if (contractId && row.contract_id !== contractId) return false;
+    if (workerSearch) {
+      const hay = `${row.worker_name} ${row.original_machine_name} ${row.staff_code} ${row.device_emp_code} ${row.work_order_number} ${row.location_name}`.toLowerCase();
+      if (!hay.includes(workerSearch)) return false;
+    }
+    if (sourceFilter && sourceFilter !== 'all') {
+      if (sourceFilter === 'machine' && row.record_origin !== 'machine') return false;
+      if (sourceFilter === 'app' && row.record_origin !== 'app') return false;
+      if (['app_manual', 'app_selfie', 'app_biometric', 'not_marked'].includes(sourceFilter) && row.source_code !== sourceFilter) {
+        return false;
+      }
+    }
+    if (statusFilter && statusFilter !== 'all' && row.status !== statusFilter) return false;
+    if (issueFilter && issueFilter !== 'all') {
+      if (issueFilter === 'any_issue') {
+        if (!row.is_missing_punch && !row.is_unmatched_worker && !row.is_conflicting_attendance && !row.is_duplicate_record) {
+          return false;
+        }
+      } else if (issueFilter === 'missing_punch' && !row.is_missing_punch) return false;
+      else if (issueFilter === 'unmatched' && !row.is_unmatched_worker) return false;
+      else if (issueFilter === 'conflict' && !row.is_conflicting_attendance) return false;
+      else if (issueFilter === 'duplicate' && !row.is_duplicate_record) return false;
+      else if (issueFilter === 'unassigned' && row.assignment_status === 'Assigned') return false;
+    }
+    return true;
   };
 
-  res.json({ date, totals, rows });
+  const filteredMachineRows = machineRows.filter(matchesFilters);
+  const filteredAppRows = appRows.filter(matchesFilters);
+  const filteredCombinedRows = combinedRows.filter(matchesFilters);
+
+  const activeRows =
+    view === 'machine' ? filteredMachineRows : view === 'app' ? filteredAppRows : filteredCombinedRows;
+
+  // Deduplicated Totals (keyed by worker_id or device_emp_code so a worker with conflicting Machine + Manual App rows is NEVER counted twice!)
+  const dedupMap = new Map<string, DailyReportRow>();
+  for (const row of activeRows) {
+    const dedupKey = row.worker_id ? `w:${row.worker_id}` : `emp:${row.device_emp_code.toLowerCase()}`;
+    const existing = dedupMap.get(dedupKey);
+    // Prefer Machine row as canonical representative for unique headcount when both exist, while keeping conflict count accurate
+    if (!existing || (existing.record_origin === 'app' && row.record_origin === 'machine')) {
+      dedupMap.set(dedupKey, row);
+    }
+  }
+  const uniqueRows = Array.from(dedupMap.values());
+
+  const totals = {
+    total_rows: activeRows.length,
+    total_workers: uniqueRows.length,
+    present: uniqueRows.filter((r) => r.status === 'Present').length,
+    half_day: uniqueRows.filter((r) => r.status === 'Half-Day').length,
+    absent: uniqueRows.filter((r) => r.status === 'Absent').length,
+    leave: uniqueRows.filter((r) => r.status === 'Leave').length,
+    weekly_off: uniqueRows.filter((r) => r.status === 'Weekly Off' || r.status === 'Holiday').length,
+    not_marked: uniqueRows.filter((r) => r.status === 'Not Marked').length,
+    late_count: uniqueRows.filter((r) => Number(r.late_minutes || 0) > 0).length,
+    machine_count: filteredMachineRows.length,
+    app_count: filteredAppRows.length,
+    combined_count: filteredCombinedRows.length,
+    missing_punch_count: activeRows.filter((r) => r.is_missing_punch).length,
+    unmatched_count: activeRows.filter((r) => r.is_unmatched_worker).length,
+    conflict_count: new Set(
+      activeRows
+        .filter((r) => r.is_conflicting_attendance)
+        .map((r) => (r.worker_id ? `w:${r.worker_id}` : `emp:${r.device_emp_code.toLowerCase()}`))
+    ).size,
+    duplicate_count: activeRows.filter((r) => r.is_duplicate_record).length,
+  };
+
+  const lastSyncStatus = String(deviceCfg?.connection_status || '');
+  const lastSyncError = String(deviceCfg?.last_error || '');
+  const machineServerStatus = {
+    configured: Boolean(deviceCfg?.corporate_id || process.env.ETIMEOFFICE_CORPORATE_ID),
+    last_sync_at: deviceCfg?.last_sync_at || '',
+    last_sync_status: lastSyncStatus,
+    last_sync_message: lastSyncError,
+    unavailable:
+      lastSyncStatus.toLowerCase() === 'error' ||
+      lastSyncStatus.toLowerCase() === 'failed' ||
+      lastSyncStatus.toLowerCase() === 'disconnected',
+    imported_punches_for_date: rawPunches.length,
+  };
+
+  res.json({
+    date,
+    view,
+    totals,
+    rows: activeRows,
+    machine_rows: filteredMachineRows,
+    app_rows: filteredAppRows,
+    combined_rows: filteredCombinedRows,
+    machine_server_status: machineServerStatus,
+  });
 });
 
 // 6.2 Monthly Report & 6.3 Periodic Report (shared helper)

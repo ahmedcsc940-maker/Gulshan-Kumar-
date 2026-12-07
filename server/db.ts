@@ -456,12 +456,15 @@ export const BACKUP_DATA_TABLES = [
 // (kept outside BACKUP_DATA_TABLES to preserve Firestore security-rules table allowlist parity)
 export const EXTENDED_LOCAL_RESTORE_TABLES = [
   'app_crypto_keys',
+  'android_app_releases',
+  'android_assetlinks_config',
   'biometric_device_configs',
   'biometric_employee_mappings',
   'biometric_raw_punches',
   'biometric_sync_logs',
   'biometric_attendance_assignments',
   'biometric_assignment_audit',
+  'worker_identity_audit',
   'attendance_shifts',
   'attendance_policies',
   'employee_attendance_configs',
@@ -3741,6 +3744,27 @@ export function initDatabase(): void {
     );
     CREATE INDEX IF NOT EXISTS idx_bio_assign_audit_date ON biometric_assignment_audit(attendance_date);
     CREATE INDEX IF NOT EXISTS idx_bio_assign_audit_changed ON biometric_assignment_audit(changed_at DESC);
+
+    -- Audit trail for Admin worker name edits & Team Office machine-to-worker mapping changes
+    CREATE TABLE IF NOT EXISTS worker_identity_audit (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_type TEXT NOT NULL CHECK (event_type IN ('RENAME_WORKER', 'MAP_MACHINE_WORKER', 'REMAP_MACHINE_WORKER', 'UNMAP_MACHINE_WORKER')),
+      worker_id INTEGER,
+      staff_code TEXT NOT NULL DEFAULT '',
+      device_emp_code TEXT NOT NULL DEFAULT '',
+      original_machine_name TEXT NOT NULL DEFAULT '',
+      old_worker_name TEXT NOT NULL DEFAULT '',
+      new_worker_name TEXT NOT NULL DEFAULT '',
+      old_worker_id INTEGER,
+      new_worker_id INTEGER,
+      remarks TEXT NOT NULL DEFAULT '',
+      changed_by INTEGER,
+      changed_by_name TEXT NOT NULL DEFAULT '',
+      changed_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_worker_identity_audit_worker ON worker_identity_audit(worker_id);
+    CREATE INDEX IF NOT EXISTS idx_worker_identity_audit_emp ON worker_identity_audit(device_emp_code);
+    CREATE INDEX IF NOT EXISTS idx_worker_identity_audit_changed ON worker_identity_audit(changed_at DESC);
   `);
 
   db.pragma(`user_version = ${SCHEMA_VERSION}`);

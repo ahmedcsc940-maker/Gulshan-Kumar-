@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.GKCms.Standalone" parent="Theme.MaterialComponents.Light.NoActionBar">
+        <item name="colorPrimary">@color/gk_primary</item>
+        <item name="colorPrimaryDark">@color/gk_primary_dark</item>
+        <item name="colorAccent">@color/gk_primary</item>
+        <item name="android:statusBarColor">@color/gk_primary</item>
+        <item name="android:navigationBarColor">@color/gk_white</item>
+        <item name="android:windowBackground">@color/gk_surface</item>
+        <item name="windowActionBar">false</item>
+        <item name="windowNoTitle">true</item>
+    </style>
+</resources>

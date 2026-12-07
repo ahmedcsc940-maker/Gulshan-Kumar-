@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="gk_primary">#0B4EA2</color>
+    <color name="gk_primary_dark">#093E82</color>
+    <color name="gk_surface">#F8FAFC</color>
+    <color name="gk_white">#FFFFFF</color>
+    <color name="gk_text">#0F172A</color>
+    <color name="gk_muted">#475569</color>
+</resources>

@@ -31,6 +31,8 @@ import {
   CheckSquare,
   Square,
   ExternalLink,
+  AlertTriangle,
+  Link2,
 } from 'lucide-react';
 import { apiFetch, downloadPrivateFile, type AuthUser } from '../lib/api';
 import {
@@ -110,6 +112,7 @@ interface EmployeeConfigRow {
   location_name: string | null;
   work_order_number: string;
   device_emp_code: string | null;
+  original_machine_name?: string;
   shift_id: number | null;
   policy_id: number | null;
   weekly_off_day: string | null;
@@ -906,6 +909,28 @@ export function AttendanceSuiteModule({
 
   // Report Filter & Data states
   const [repDate, setRepDate] = useState(TODAY_ISO());
+  const [repDailyView, setRepDailyView] = useState<'combined' | 'machine' | 'app'>('combined');
+  const [repWorkerSearch, setRepWorkerSearch] = useState('');
+  const [repSourceFilter, setRepSourceFilter] = useState('all');
+  const [repStatusFilter, setRepStatusFilter] = useState('all');
+  const [repIssueFilter, setRepIssueFilter] = useState('all');
+  const [repSelectedRowKeys, setRepSelectedRowKeys] = useState<string[]>([]);
+  const [repBulkContractId, setRepBulkContractId] = useState('');
+  const [repBulkLocationId, setRepBulkLocationId] = useState('');
+  const [repAssignSaving, setRepAssignSaving] = useState(false);
+
+  // Admin Worker Rename modal state
+  const [renameModalWorker, setRenameModalWorker] = useState<{
+    worker_id: number;
+    worker_name: string;
+    staff_code: string;
+    device_emp_code?: string;
+    original_machine_name?: string;
+  } | null>(null);
+  const [renameNewName, setRenameNewName] = useState('');
+  const [renameRemarks, setRenameRemarks] = useState('');
+  const [renameSaving, setRenameSaving] = useState(false);
+
   const [repMonth, setRepMonth] = useState(CURRENT_MONTH_ISO());
   const [repFromDate, setRepFromDate] = useState(daysAgoIso(14));
   const [repToDate, setRepToDate] = useState(TODAY_ISO());
@@ -943,7 +968,10 @@ export function AttendanceSuiteModule({
     }
   }
 
-  async function loadActiveReport(targetSection: SuiteSection = section) {
+  async function loadActiveReport(
+    targetSection: SuiteSection = section,
+    overrideDailyView?: 'combined' | 'machine' | 'app'
+  ) {
     if (!targetSection.startsWith('report-')) return;
     setReportLoading(true);
     setError('');
@@ -954,7 +982,13 @@ export function AttendanceSuiteModule({
 
       let url = '';
       if (targetSection === 'report-daily') {
+        const activeView = overrideDailyView ?? repDailyView;
         params.set('date', repDate);
+        params.set('view', activeView);
+        if (repWorkerSearch.trim()) params.set('worker', repWorkerSearch.trim());
+        if (repSourceFilter && repSourceFilter !== 'all') params.set('source', repSourceFilter);
+        if (repStatusFilter && repStatusFilter !== 'all') params.set('status', repStatusFilter);
+        if (repIssueFilter && repIssueFilter !== 'all') params.set('issue', repIssueFilter);
         url = `/api/attendance-suite/reports/daily?${params.toString()}`;
       } else if (targetSection === 'report-monthly') {
         params.set('month', repMonth);
@@ -986,11 +1020,138 @@ export function AttendanceSuiteModule({
       if (url) {
         const res = await apiFetch<Record<string, unknown>>(url);
         setReportData(res);
+        setRepSelectedRowKeys([]);
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load report');
     } finally {
       setReportLoading(false);
+    }
+  }
+
+  function openRenameWorkerModal(target: {
+    worker_id: number;
+    worker_name: string;
+    staff_code: string;
+    device_emp_code?: string;
+    original_machine_name?: string;
+  }) {
+    setRenameModalWorker(target);
+    setRenameNewName(target.worker_name);
+    setRenameRemarks('');
+  }
+
+  async function handleSaveWorkerRename(e: React.FormEvent) {
+    e.preventDefault();
+    if (!renameModalWorker) return;
+    const clean = renameNewName.trim();
+    if (clean.length < 2) {
+      setError('Worker name must be at least 2 characters.');
+      return;
+    }
+    setRenameSaving(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        unchanged?: boolean;
+        worker: { id: number; name: string; old_name: string };
+      }>(`/api/workers/${renameModalWorker.worker_id}/rename`, {
+        method: 'PATCH',
+        body: { name: clean, remarks: renameRemarks.trim() },
+      });
+      setSuccess(
+        res.unchanged
+          ? `Worker name is already "${res.worker.name}".`
+          : `Renamed worker from "${res.worker.old_name}" to "${res.worker.name}". Worker ID, login account, bank details, wages, attendance history, and original machine name remain preserved.`
+      );
+      setRenameModalWorker(null);
+      if (section === 'employee-master' || section === 'employee-config') {
+        await loadMasterData();
+      } else if (section.startsWith('report-')) {
+        await loadActiveReport(section);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to rename worker');
+    } finally {
+      setRenameSaving(false);
+    }
+  }
+
+  async function handleInlineDailyMachineAssign(
+    row: Record<string, unknown>,
+    nextContractId: number | null,
+    nextLocationId: number | null
+  ) {
+    const deviceEmpCode = String(row.device_emp_code || '').trim();
+    if (!deviceEmpCode) return;
+    setRepAssignSaving(true);
+    setError('');
+    setSuccess('');
+    try {
+      await apiFetch('/api/biometric-assignments/assign', {
+        method: 'POST',
+        body: {
+          mode: 'single',
+          contract_id: nextContractId,
+          location_id: nextLocationId,
+          remarks: `Assigned from Combined Daily Report (${repDate})`,
+          items: [
+            {
+              device_emp_code: deviceEmpCode,
+              worker_id: row.worker_id ? Number(row.worker_id) : null,
+              attendance_date: repDate,
+            },
+          ],
+        },
+      });
+      setSuccess(`Saved Work Order / Location assignment for ${String(row.worker_name)} (${repDate}). Original punch timestamps unchanged.`);
+      await loadActiveReport('report-daily');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to assign Work Order / Location');
+    } finally {
+      setRepAssignSaving(false);
+    }
+  }
+
+  async function handleBulkDailyMachineAssign() {
+    if (repSelectedRowKeys.length === 0) return;
+    if (!repBulkContractId && !repBulkLocationId) {
+      setError('Select a Work Order or Location to apply to selected machine records.');
+      return;
+    }
+    const rows = (reportData?.rows as Array<Record<string, unknown>>) || [];
+    const selectedMachineRows = rows.filter(
+      (r) => r.record_origin === 'machine' && repSelectedRowKeys.includes(String(r.row_key))
+    );
+    if (selectedMachineRows.length === 0) return;
+
+    setRepAssignSaving(true);
+    setError('');
+    setSuccess('');
+    try {
+      await apiFetch('/api/biometric-assignments/assign', {
+        method: 'POST',
+        body: {
+          mode: 'bulk',
+          contract_id: repBulkContractId ? Number(repBulkContractId) : null,
+          location_id: repBulkLocationId ? Number(repBulkLocationId) : null,
+          remarks: `Bulk assigned from Combined Daily Report (${repDate})`,
+          items: selectedMachineRows.map((r) => ({
+            device_emp_code: String(r.device_emp_code || ''),
+            worker_id: r.worker_id ? Number(r.worker_id) : null,
+            attendance_date: repDate,
+          })),
+        },
+      });
+      setSuccess(`Assigned ${selectedMachineRows.length} machine record(s) for ${repDate} without altering original punches.`);
+      setRepSelectedRowKeys([]);
+      await loadActiveReport('report-daily');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Bulk assignment failed');
+    } finally {
+      setRepAssignSaving(false);
     }
   }
 
@@ -1318,28 +1479,54 @@ export function AttendanceSuiteModule({
 
     if (section === 'report-daily') {
       const rows = (reportData.rows as Array<Record<string, unknown>>) || [];
+      const activeView = String(reportData.view || repDailyView);
+      const totals = (reportData.totals as Record<string, number>) || {};
       await exportStructuredReport({
         format,
-        filenameBase: `daily-attendance-report-${repDate}`,
-        title: `Daily Attendance Report (${repDate})`,
-        subtitle: `Total Workers: ${rows.length}`,
-        columns: ['Staff Code', 'Worker Name', 'Location', 'Work Order', 'Shift', 'First In', 'Last Out', 'Punches', 'Late (m)', 'Hours', 'OT (h)', 'Status', 'Source', 'Approval'],
-        rows: rows.map((r) => [
-          String(r.staff_code || ''),
-          String(r.worker_name || ''),
-          String(r.location_name || ''),
-          String(r.work_order_number || ''),
-          String(r.shift_name || ''),
-          String(r.first_in || '—'),
-          String(r.last_out || '—'),
-          Number(r.total_punches || 0),
-          Number(r.late_minutes || 0),
-          Number(r.working_hours || 0),
-          Number(r.overtime_hours || 0),
-          String(r.status || ''),
-          String(r.attendance_source || ''),
-          String(r.approval_status || ''),
-        ]),
+        filenameBase: `daily-attendance-${activeView}-${repDate}`,
+        title: `Daily Attendance Report — ${activeView.toUpperCase()} (${repDate})`,
+        subtitle: `Unique Workers: ${totals.total_workers ?? rows.length} · Rows: ${rows.length} · Discrepancies: Missing=${totals.missing_punch_count ?? 0}, Unmatched=${totals.unmatched_count ?? 0}, Conflicts=${totals.conflict_count ?? 0}`,
+        columns: [
+          'Date',
+          'Source',
+          'Staff Code',
+          'GK CMS Worker Name',
+          'Team Office ID',
+          'Original Machine Name',
+          'Location',
+          'Work Order',
+          'Punch In',
+          'Punch Out',
+          'Punches',
+          'Working Hrs',
+          'OT (h)',
+          'Status',
+          'Discrepancies',
+        ],
+        rows: rows.map((r) => {
+          const flags: string[] = [];
+          if (r.is_missing_punch) flags.push('Missing Punch');
+          if (r.is_unmatched_worker) flags.push('Unmatched Worker');
+          if (r.is_conflicting_attendance) flags.push('Conflict');
+          if (r.is_duplicate_record) flags.push('Duplicate');
+          return [
+            String(r.date || repDate),
+            String(r.source_label || r.attendance_source || ''),
+            String(r.staff_code || '—'),
+            String(r.worker_name || ''),
+            String(r.device_emp_code || '—'),
+            String(r.original_machine_name || '—'),
+            String(r.location_name || 'Unassigned'),
+            String(r.work_order_number || 'Unassigned'),
+            String(r.first_in || '—'),
+            String(r.last_out || '—'),
+            Number(r.total_punches || 0),
+            r.working_hours === null || r.working_hours === undefined ? '— (Incomplete)' : Number(r.working_hours),
+            Number(r.overtime_hours || 0),
+            String(r.status || ''),
+            flags.join('; ') || 'OK',
+          ];
+        }),
       });
     } else if (section === 'report-monthly' || section === 'report-periodic') {
       const rows = (reportData.rows as Array<Record<string, unknown>>) || [];
@@ -1878,14 +2065,14 @@ export function AttendanceSuiteModule({
                 <table className="w-full text-sm text-left">
                   <thead className="bg-slate-50 text-xs font-semibold text-slate-600 border-b border-slate-200">
                     <tr>
-                      <th className="px-4 py-2.5">Worker</th>
-                      <th className="px-4 py-2.5">eTimeOffice ID</th>
+                      <th className="px-4 py-2.5">GK CMS Worker</th>
+                      <th className="px-4 py-2.5">Team Office ID &amp; Raw Name</th>
                       <th className="px-4 py-2.5">Site &amp; Work Order</th>
                       <th className="px-4 py-2.5">Effective Shift</th>
                       <th className="px-4 py-2.5">Effective Policy</th>
                       <th className="px-4 py-2.5">Daily Wage</th>
                       <th className="px-4 py-2.5">Status</th>
-                      <th className="px-4 py-2.5 text-right">Action</th>
+                      <th className="px-4 py-2.5 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -1897,11 +2084,18 @@ export function AttendanceSuiteModule({
                             {emp.staff_code} {emp.designation ? `· ${emp.designation}` : ''}
                           </div>
                         </td>
-                        <td className="px-4 py-2.5 font-mono text-xs text-slate-800">
+                        <td className="px-4 py-2.5 text-xs text-slate-800">
                           {emp.device_emp_code ? (
-                            <span className="px-2 py-0.5 rounded bg-blue-50 text-[#0B4EA2] border border-blue-200">
-                              {emp.device_emp_code}
-                            </span>
+                            <div className="space-y-0.5">
+                              <span className="font-mono px-2 py-0.5 rounded bg-blue-50 text-[#0B4EA2] border border-blue-200 inline-block">
+                                {emp.device_emp_code}
+                              </span>
+                              {emp.original_machine_name && (
+                                <div className="text-[11px] text-slate-500">
+                                  Machine: <span className="text-slate-700">{emp.original_machine_name}</span>
+                                </div>
+                              )}
+                            </div>
                           ) : (
                             <span className="text-slate-400">Unmapped</span>
                           )}
@@ -1916,14 +2110,32 @@ export function AttendanceSuiteModule({
                         <td className="px-4 py-2.5">
                           <StatusText status={emp.is_active ? 'Active' : 'Inactive'} />
                         </td>
-                        <td className="px-4 py-2.5 text-right">
-                          <button
-                            type="button"
-                            onClick={() => openEmployeeConfig(emp)}
-                            className="text-xs font-medium text-[#0B4EA2] hover:underline"
-                          >
-                            Configure
-                          </button>
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-2.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openRenameWorkerModal({
+                                  worker_id: emp.worker_id,
+                                  worker_name: emp.worker_name,
+                                  staff_code: emp.staff_code,
+                                  device_emp_code: emp.device_emp_code || '',
+                                  original_machine_name: emp.original_machine_name || '',
+                                })
+                              }
+                              className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-[#0B4EA2]"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              Rename
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEmployeeConfig(emp)}
+                              className="text-xs font-medium text-[#0B4EA2] hover:underline"
+                            >
+                              Configure
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -2427,61 +2639,430 @@ export function AttendanceSuiteModule({
                 </div>
               </div>
 
-              {/* 1. DAILY REPORT VIEW */}
-              {section === 'report-daily' && reportData && (
-                <>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                    <StatCell label="Present" value={Number((reportData.totals as Record<string, number>)?.present || 0)} tone="positive" />
-                    <StatCell label="Half-Day / Late" value={`${Number((reportData.totals as Record<string, number>)?.half_day || 0)} / ${Number((reportData.totals as Record<string, number>)?.late_count || 0)}`} tone="warning" />
-                    <StatCell label="Absent / Leave" value={`${Number((reportData.totals as Record<string, number>)?.absent || 0)} / ${Number((reportData.totals as Record<string, number>)?.leave || 0)}`} tone="danger" />
-                    <StatCell label="Not Marked" value={Number((reportData.totals as Record<string, number>)?.not_marked || 0)} />
-                  </div>
-                  <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-sm text-left">
-                        <thead className="bg-slate-50 text-xs font-semibold text-slate-600 border-b border-slate-200">
-                          <tr>
-                            <th className="px-4 py-2.5">Worker</th>
-                            <th className="px-4 py-2.5">Site / WO</th>
-                            <th className="px-4 py-2.5">Shift</th>
-                            <th className="px-4 py-2.5">First In / Last Out</th>
-                            <th className="px-4 py-2.5">Hrs / OT</th>
-                            <th className="px-4 py-2.5">Late</th>
-                            <th className="px-4 py-2.5">Status</th>
-                            <th className="px-4 py-2.5">Source</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                          {((reportData.rows as Array<Record<string, unknown>>) || []).map((r) => (
-                            <tr key={String(r.worker_id)} className="hover:bg-slate-50/70">
-                              <td className="px-4 py-2.5">
-                                <div className="font-medium text-slate-900">{String(r.worker_name)}</div>
-                                <div className="text-xs font-mono text-slate-500">{String(r.staff_code)}</div>
-                              </td>
-                              <td className="px-4 py-2.5 text-xs text-slate-600">
-                                <div>{String(r.location_name || '—')}</div>
-                                {Boolean(r.work_order_number) && <div className="font-mono text-slate-500">{String(r.work_order_number)}</div>}
-                              </td>
-                              <td className="px-4 py-2.5 text-xs text-slate-700">{String(r.shift_name)}</td>
-                              <td className="px-4 py-2.5 font-mono text-xs whitespace-nowrap">
-                                {String(r.first_in || '—')} / {String(r.last_out || '—')}
-                              </td>
-                              <td className="px-4 py-2.5 font-mono text-xs">
-                                {Number(r.working_hours || 0)}h {Number(r.overtime_hours || 0) > 0 ? `+ ${Number(r.overtime_hours)}h` : ''}
-                              </td>
-                              <td className="px-4 py-2.5 font-mono text-xs text-amber-700">
-                                {Number(r.late_minutes || 0) > 0 ? `${Number(r.late_minutes)}m` : '—'}
-                              </td>
-                              <td className="px-4 py-2.5"><StatusText status={String(r.status)} /></td>
-                              <td className="px-4 py-2.5 text-xs text-slate-600">{String(r.attendance_source)}</td>
-                            </tr>
+              {/* 1. COMBINED DAILY REPORT VIEW (Machine Data + Current App Data + Combined Report) */}
+              {section === 'report-daily' && reportData && (() => {
+                const totals = (reportData.totals as Record<string, number>) || {};
+                const rows = (reportData.rows as Array<Record<string, unknown>>) || [];
+                const srvStatus = (reportData.machine_server_status as {
+                  configured?: boolean;
+                  last_sync_at?: string;
+                  last_sync_status?: string;
+                  last_sync_message?: string;
+                  unavailable?: boolean;
+                  imported_punches_for_date?: number;
+                }) || {};
+                const selectableMachineKeys = rows
+                  .filter((r) => r.record_origin === 'machine')
+                  .map((r) => String(r.row_key));
+                const allSelected =
+                  selectableMachineKeys.length > 0 &&
+                  selectableMachineKeys.every((k) => repSelectedRowKeys.includes(k));
+
+                return (
+                  <div className="space-y-4">
+                    {/* Non-Destructive Team Office Server Status Alert */}
+                    {srvStatus.unavailable && (
+                      <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950 flex items-start gap-2.5">
+                        <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                        <div>
+                          <div className="font-semibold">
+                            Team Office Server Temporarily Unavailable — Previously Imported Data Preserved
+                          </div>
+                          <div className="text-amber-900 mt-0.5">
+                            Last sync error: {srvStatus.last_sync_message || 'Unable to reach eTimeOffice API'}. All previously imported machine records ({srvStatus.imported_punches_for_date ?? 0} punches for {repDate}) and Current App attendance records remain intact.
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* View Switcher Tabs + Extended Daily Filters */}
+                    <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-1">
+                          {(
+                            [
+                              { id: 'combined', label: `Combined Report (${totals.combined_count ?? rows.length})` },
+                              { id: 'machine', label: `Machine Data (${totals.machine_count ?? 0})` },
+                              { id: 'app', label: `Current App Data (${totals.app_count ?? 0})` },
+                            ] as const
+                          ).map((tabOpt) => (
+                            <button
+                              key={tabOpt.id}
+                              type="button"
+                              onClick={() => {
+                                setRepDailyView(tabOpt.id);
+                                void loadActiveReport('report-daily', tabOpt.id);
+                              }}
+                              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                                repDailyView === tabOpt.id
+                                  ? 'bg-[#0B4EA2] text-white shadow-xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              {tabOpt.label}
+                            </button>
                           ))}
-                        </tbody>
-                      </table>
+                        </div>
+                        {onNavigate && (
+                          <button
+                            type="button"
+                            onClick={() => onNavigate('biometric')}
+                            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0B4EA2] hover:underline"
+                          >
+                            <Link2 className="w-3.5 h-3.5" />
+                            Open Worker Mapping &amp; Audit
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+                        <div>
+                          <label className={labelCls}>Worker / Machine Name / ID</label>
+                          <input
+                            type="text"
+                            value={repWorkerSearch}
+                            onChange={(e) => setRepWorkerSearch(e.target.value)}
+                            placeholder="Search name, raw machine name, Empcode..."
+                            className={inputCls}
+                          />
+                        </div>
+                        <div>
+                          <label className={labelCls}>Source</label>
+                          <select value={repSourceFilter} onChange={(e) => setRepSourceFilter(e.target.value)} className={inputCls}>
+                            <option value="all">All Sources</option>
+                            <option value="machine">Team Office Machine</option>
+                            <option value="app_manual">Current App (Manual)</option>
+                            <option value="app_selfie">Current App (Selfie)</option>
+                            <option value="app_biometric">Current App (Biometric Sync)</option>
+                            <option value="not_marked">Not Marked</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className={labelCls}>Attendance Status</label>
+                          <select value={repStatusFilter} onChange={(e) => setRepStatusFilter(e.target.value)} className={inputCls}>
+                            <option value="all">All Statuses</option>
+                            <option value="Present">Present</option>
+                            <option value="Half-Day">Half-Day</option>
+                            <option value="Absent">Absent</option>
+                            <option value="Leave">Leave</option>
+                            <option value="Weekly Off">Weekly Off</option>
+                            <option value="Not Marked">Not Marked</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className={labelCls}>Discrepancies / Flags</label>
+                          <select value={repIssueFilter} onChange={(e) => setRepIssueFilter(e.target.value)} className={inputCls}>
+                            <option value="all">All Records</option>
+                            <option value="any_issue">Any Discrepancy</option>
+                            <option value="missing_punch">Missing Punch</option>
+                            <option value="unmatched">Unmatched Worker</option>
+                            <option value="conflict">Conflicting Attendance</option>
+                            <option value="duplicate">Duplicate Record</option>
+                            <option value="unassigned">Unassigned Work Order</option>
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Deduplicated Summary Stats */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
+                      <StatCell label="Unique Workers" value={Number(totals.total_workers || 0)} />
+                      <StatCell label="Present" value={Number(totals.present || 0)} tone="positive" />
+                      <StatCell
+                        label="Half-Day / Late"
+                        value={`${Number(totals.half_day || 0)} / ${Number(totals.late_count || 0)}`}
+                        tone="warning"
+                      />
+                      <StatCell
+                        label="Absent / Leave"
+                        value={`${Number(totals.absent || 0)} / ${Number(totals.leave || 0)}`}
+                        tone="danger"
+                      />
+                      <StatCell
+                        label="Missing / Unmatched"
+                        value={`${Number(totals.missing_punch_count || 0)} / ${Number(totals.unmatched_count || 0)}`}
+                        tone={Number(totals.missing_punch_count || 0) + Number(totals.unmatched_count || 0) > 0 ? 'warning' : 'default'}
+                      />
+                      <StatCell
+                        label="Conflicts / Dups"
+                        value={`${Number(totals.conflict_count || 0)} / ${Number(totals.duplicate_count || 0)}`}
+                        tone={Number(totals.conflict_count || 0) + Number(totals.duplicate_count || 0) > 0 ? 'danger' : 'default'}
+                      />
+                    </div>
+
+                    {/* Bulk Work Order & Location Assignment Bar for Selected Machine Records */}
+                    {repSelectedRowKeys.length > 0 && (
+                      <div className="bg-blue-50 border border-blue-200 rounded-lg p-3.5 flex flex-wrap items-end gap-3">
+                        <div className="text-xs font-semibold text-[#0B4EA2] mr-auto">
+                          {repSelectedRowKeys.length} Team Office machine record(s) selected for {repDate}
+                        </div>
+                        <div className="min-w-[180px]">
+                          <label className="block text-[11px] font-semibold text-slate-700 mb-1">Assign Work Order</label>
+                          <select
+                            value={repBulkContractId}
+                            onChange={(e) => setRepBulkContractId(e.target.value)}
+                            className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded"
+                          >
+                            <option value="">— Select Work Order —</option>
+                            {contracts.map((c) => (
+                              <option key={c.id} value={c.id}>{c.work_order_number}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="min-w-[160px]">
+                          <label className="block text-[11px] font-semibold text-slate-700 mb-1">Assign Location</label>
+                          <select
+                            value={repBulkLocationId}
+                            onChange={(e) => setRepBulkLocationId(e.target.value)}
+                            className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded"
+                          >
+                            <option value="">— Use WO / Select Site —</option>
+                            {locations.map((l) => (
+                              <option key={l.id} value={l.id}>{l.name}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={repAssignSaving}
+                          onClick={() => void handleBulkDailyMachineAssign()}
+                          className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#0B4EA2] hover:bg-[#093E82] rounded disabled:opacity-50"
+                        >
+                          {repAssignSaving ? 'Assigning...' : 'Apply Bulk Assignment'}
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Combined Daily Report Table */}
+                    <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-sm text-left">
+                          <thead className="bg-slate-50 text-xs font-semibold text-slate-600 border-b border-slate-200">
+                            <tr>
+                              <th className="px-3 py-2.5 w-8">
+                                {selectableMachineKeys.length > 0 && (
+                                  <input
+                                    type="checkbox"
+                                    checked={allSelected}
+                                    onChange={(e) =>
+                                      setRepSelectedRowKeys(e.target.checked ? selectableMachineKeys : [])
+                                    }
+                                    aria-label="Select all machine rows"
+                                  />
+                                )}
+                              </th>
+                              <th className="px-3 py-2.5">Worker &amp; Original Machine Name</th>
+                              <th className="px-3 py-2.5">Work Order &amp; Location</th>
+                              <th className="px-3 py-2.5">Punch In / Out</th>
+                              <th className="px-3 py-2.5">Working Hrs</th>
+                              <th className="px-3 py-2.5">Status</th>
+                              <th className="px-3 py-2.5">Source</th>
+                              <th className="px-3 py-2.5">Flags / Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {rows.length === 0 ? (
+                              <tr>
+                                <td colSpan={8} className="px-4 py-8 text-center text-xs text-slate-500">
+                                  No attendance records matched the selected date and filters.
+                                </td>
+                              </tr>
+                            ) : (
+                              rows.map((r) => {
+                                const rowKey = String(r.row_key || `${r.record_origin}-${r.worker_id}-${r.device_emp_code}`);
+                                const isMachine = r.record_origin === 'machine';
+                                const isSelected = repSelectedRowKeys.includes(rowKey);
+                                const reasons = (r.discrepancy_reasons as string[]) || [];
+                                const workHrs = r.working_hours as number | null | undefined;
+                                return (
+                                  <tr
+                                    key={rowKey}
+                                    className={
+                                      r.is_conflicting_attendance
+                                        ? 'bg-red-50/40 hover:bg-red-50/70'
+                                        : r.is_unmatched_worker || r.is_missing_punch
+                                          ? 'bg-amber-50/35 hover:bg-amber-50/60'
+                                          : 'hover:bg-slate-50/70'
+                                    }
+                                  >
+                                    <td className="px-3 py-2.5 align-top">
+                                      {isMachine ? (
+                                        <input
+                                          type="checkbox"
+                                          checked={isSelected}
+                                          onChange={(e) =>
+                                            setRepSelectedRowKeys((prev) =>
+                                              e.target.checked ? [...prev, rowKey] : prev.filter((k) => k !== rowKey)
+                                            )
+                                          }
+                                        />
+                                      ) : null}
+                                    </td>
+                                    <td className="px-3 py-2.5 align-top">
+                                      <div className="font-medium text-slate-900">{String(r.worker_name || '—')}</div>
+                                      <div className="text-[11px] font-mono text-slate-500">
+                                        {r.staff_code ? String(r.staff_code) : r.worker_id ? `Worker #${r.worker_id}` : 'Unmatched ID'}
+                                        {Boolean(r.device_emp_code) && ` · Emp: ${String(r.device_emp_code)}`}
+                                      </div>
+                                      {Boolean(r.original_machine_name) && (
+                                        <div className="text-[11px] text-slate-500 mt-0.5">
+                                          Machine Name: <span className="text-slate-700 font-medium">{String(r.original_machine_name)}</span>
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="px-3 py-2.5 align-top text-xs">
+                                      {isMachine ? (
+                                        <div className="space-y-1 min-w-[180px]">
+                                          <select
+                                            disabled={repAssignSaving}
+                                            value={r.contract_id ? String(r.contract_id) : ''}
+                                            onChange={(e) => {
+                                              const cid = e.target.value ? Number(e.target.value) : null;
+                                              void handleInlineDailyMachineAssign(
+                                                r,
+                                                cid,
+                                                r.location_id ? Number(r.location_id) : null
+                                              );
+                                            }}
+                                            className="w-full px-2 py-1 text-[11px] bg-white border border-slate-300 rounded"
+                                            title="Assign Work Order for this date"
+                                          >
+                                            <option value="">— Unassigned WO —</option>
+                                            {contracts.map((c) => (
+                                              <option key={c.id} value={c.id}>{c.work_order_number}</option>
+                                            ))}
+                                          </select>
+                                          <select
+                                            disabled={repAssignSaving}
+                                            value={r.location_id ? String(r.location_id) : ''}
+                                            onChange={(e) => {
+                                              const lid = e.target.value ? Number(e.target.value) : null;
+                                              void handleInlineDailyMachineAssign(
+                                                r,
+                                                r.contract_id ? Number(r.contract_id) : null,
+                                                lid
+                                              );
+                                            }}
+                                            className="w-full px-2 py-1 text-[11px] bg-white border border-slate-300 rounded"
+                                            title="Assign Location for this date"
+                                          >
+                                            <option value="">— Unassigned Site —</option>
+                                            {locations.map((l) => (
+                                              <option key={l.id} value={l.id}>{l.name}</option>
+                                            ))}
+                                          </select>
+                                        </div>
+                                      ) : (
+                                        <div className="text-slate-600">
+                                          <div>{String(r.location_name || '—')}</div>
+                                          {Boolean(r.work_order_number) && (
+                                            <div className="font-mono text-slate-500">{String(r.work_order_number)}</div>
+                                          )}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="px-3 py-2.5 align-top font-mono text-xs whitespace-nowrap">
+                                      <div>
+                                        {String(r.first_in || '—')} / {String(r.last_out || '—')}
+                                      </div>
+                                      <div className="text-[10px] text-slate-400 font-sans">
+                                        {Number(r.total_punches || 0)} punch{Number(r.total_punches || 0) === 1 ? '' : 'es'}
+                                        {Number(r.late_minutes || 0) > 0 ? ` · Late ${Number(r.late_minutes)}m` : ''}
+                                      </div>
+                                    </td>
+                                    <td className="px-3 py-2.5 align-top font-mono text-xs whitespace-nowrap">
+                                      {workHrs === null || workHrs === undefined ? (
+                                        <span className="text-amber-700 font-sans text-[11px]">— (Incomplete)</span>
+                                      ) : (
+                                        <>
+                                          {workHrs}h
+                                          {Number(r.overtime_hours || 0) > 0 ? ` + ${Number(r.overtime_hours)}h OT` : ''}
+                                        </>
+                                      )}
+                                    </td>
+                                    <td className="px-3 py-2.5 align-top">
+                                      <StatusText status={String(r.status)} />
+                                    </td>
+                                    <td className="px-3 py-2.5 align-top text-xs whitespace-nowrap">
+                                      <span
+                                        className={`inline-block px-2 py-0.5 rounded text-[11px] font-medium ${
+                                          isMachine
+                                            ? 'bg-blue-50 text-[#0B4EA2] border border-blue-200'
+                                            : 'bg-slate-100 text-slate-700 border border-slate-200'
+                                        }`}
+                                      >
+                                        {String(r.source_label || r.attendance_source)}
+                                      </span>
+                                    </td>
+                                    <td className="px-3 py-2.5 align-top text-xs space-y-1">
+                                      <div className="flex flex-wrap gap-1">
+                                        {Boolean(r.is_missing_punch) && (
+                                          <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-900 rounded">
+                                            Missing Punch
+                                          </span>
+                                        )}
+                                        {Boolean(r.is_unmatched_worker) && (
+                                          <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-orange-100 text-orange-900 rounded">
+                                            Unmatched
+                                          </span>
+                                        )}
+                                        {Boolean(r.is_conflicting_attendance) && (
+                                          <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-red-100 text-red-800 rounded">
+                                            Conflict
+                                          </span>
+                                        )}
+                                        {Boolean(r.is_duplicate_record) && (
+                                          <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-purple-100 text-purple-900 rounded">
+                                            Duplicate
+                                          </span>
+                                        )}
+                                      </div>
+                                      {reasons.length > 0 && (
+                                        <div className="text-[10px] text-slate-600 max-w-[220px] leading-snug">
+                                          {reasons[0]}
+                                        </div>
+                                      )}
+                                      <div className="flex items-center gap-2 pt-0.5">
+                                        {Boolean(r.worker_id) ? (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              openRenameWorkerModal({
+                                                worker_id: Number(r.worker_id),
+                                                worker_name: String(r.worker_name || ''),
+                                                staff_code: String(r.staff_code || ''),
+                                                device_emp_code: String(r.device_emp_code || ''),
+                                                original_machine_name: String(r.original_machine_name || ''),
+                                              })
+                                            }
+                                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0B4EA2] hover:underline"
+                                          >
+                                            <Pencil className="w-3 h-3" />
+                                            Rename
+                                          </button>
+                                        ) : onNavigate ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => onNavigate('biometric')}
+                                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800 hover:underline"
+                                          >
+                                            <Link2 className="w-3 h-3" />
+                                            Map Worker
+                                          </button>
+                                        ) : null}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
                     </div>
                   </div>
-                </>
-              )}
+                );
+              })()}
 
               {/* 2 & 3. MONTHLY & PERIODIC REPORT VIEW */}
               {(section === 'report-monthly' || section === 'report-periodic') && reportData && (
@@ -3039,6 +3620,74 @@ export function AttendanceSuiteModule({
             <button type="submit" className={primaryBtnCls}>Save Configuration</button>
           </div>
         </form>
+      </Modal>
+
+      {/* Admin Worker Rename Modal */}
+      <Modal
+        open={Boolean(renameModalWorker)}
+        onClose={() => !renameSaving && setRenameModalWorker(null)}
+        title="Edit GK CMS Worker Name"
+        maxWidth="max-w-md"
+      >
+        {renameModalWorker && (
+          <form onSubmit={handleSaveWorkerRename} className="space-y-4">
+            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1">
+              <div>
+                <span className="text-slate-500">Worker ID / Staff Code:</span>{' '}
+                <span className="font-mono font-semibold text-slate-900">
+                  {renameModalWorker.staff_code || `#${renameModalWorker.worker_id}`}
+                </span>
+              </div>
+              {Boolean(renameModalWorker.device_emp_code || renameModalWorker.original_machine_name) && (
+                <div>
+                  <span className="text-slate-500">Original Team Office Name (preserved for audit):</span>{' '}
+                  <span className="font-semibold text-slate-900">
+                    {renameModalWorker.original_machine_name || '—'}
+                    {renameModalWorker.device_emp_code ? ` (${renameModalWorker.device_emp_code})` : ''}
+                  </span>
+                </div>
+              )}
+            </div>
+            <div>
+              <label className={labelCls}>Updated GK CMS Worker Name *</label>
+              <input
+                type="text"
+                value={renameNewName}
+                onChange={(e) => setRenameNewName(e.target.value)}
+                maxLength={120}
+                required
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className={labelCls}>Audit Remarks (Optional)</label>
+              <input
+                type="text"
+                value={renameRemarks}
+                onChange={(e) => setRenameRemarks(e.target.value)}
+                placeholder="e.g. Corrected name spelling per Aadhaar / gate pass"
+                maxLength={240}
+                className={inputCls}
+              />
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Existing Worker ID, login account, attendance history, bank details, wage records, and original machine punching records are preserved unchanged.
+            </p>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+              <button
+                type="button"
+                disabled={renameSaving}
+                onClick={() => setRenameModalWorker(null)}
+                className={secondaryBtnCls}
+              >
+                Cancel
+              </button>
+              <button type="submit" disabled={renameSaving} className={primaryBtnCls}>
+                {renameSaving ? 'Saving...' : 'Save Worker Name'}
+              </button>
+            </div>
+          </form>
+        )}
       </Modal>
     </div>
   );

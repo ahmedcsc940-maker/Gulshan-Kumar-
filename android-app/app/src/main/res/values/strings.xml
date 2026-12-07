@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GK CMS</string>
+    <string name="offline_title">Unable to connect to GK CMS</string>
+    <string name="offline_subtitle">Please check your mobile data or Wi-Fi connection and tap Retry.</string>
+    <string name="retry_button">Retry Connection</string>
+</resources>

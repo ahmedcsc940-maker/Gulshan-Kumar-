@@ -3,10 +3,10 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
+  Code2,
   Copy,
   Download,
+  ExternalLink,
   FileArchive,
   HardDrive,
   Loader2,
@@ -51,6 +51,25 @@ interface AdminApkReleaseItem {
   created_at: string;
   file_exists: boolean;
   download_url: string;
+}
+
+interface FullscreenVerifyResponse {
+  ok: boolean;
+  origin: string;
+  assetlinks_url: string;
+  assetlinks_configured: boolean;
+  config_source: 'database' | 'environment' | 'unconfigured';
+  package_name: string;
+  configured_fingerprints: string[];
+  assetlinks_payload: Array<{
+    relation: string[];
+    target: { namespace: string; package_name: string; sha256_cert_fingerprints: string[] };
+  }>;
+  active_apk_version: string | null;
+  active_apk_cert_fingerprints: string[];
+  apk_cert_matches_assetlinks: boolean;
+  webview_project_available: boolean;
+  twa_manifest: Record<string, unknown>;
 }
 
 function formatBytes(bytes: number): string {
@@ -105,11 +124,12 @@ export function AndroidAppApkModule({ user }: { user: AuthUser }) {
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [downloadingArchivedId, setDownloadingArchivedId] = useState<number | null>(null);
 
-  // Collapsible Digital Asset Links config (Admin only)
-  const [showAssetLinks, setShowAssetLinks] = useState(false);
+  // Full-Screen Android Setup & Digital Asset Links (Admin only)
   const [packageName, setPackageName] = useState('');
   const [fingerprints, setFingerprints] = useState('');
   const [savingAssetLinks, setSavingAssetLinks] = useState(false);
+  const [fullscreenDiag, setFullscreenDiag] = useState<FullscreenVerifyResponse | null>(null);
+  const [downloadingWebviewZip, setDownloadingWebviewZip] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -123,13 +143,15 @@ export function AndroidAppApkModule({ user }: { user: AuthUser }) {
       }
 
       if (isAdmin) {
-        const [relRes, assetRes] = await Promise.all([
+        const [relRes, assetRes, verifyRes] = await Promise.all([
           apiFetch<{ ok: boolean; releases: AdminApkReleaseItem[] }>('/api/admin/android-apk/releases'),
           apiFetch<{ ok: boolean; package_name: string; sha256_fingerprints: string }>('/api/admin/android-apk/assetlinks'),
+          apiFetch<FullscreenVerifyResponse>('/api/admin/android-apk/verify-fullscreen'),
         ]);
         setReleases(relRes.releases || []);
         setPackageName(assetRes.package_name || '');
         setFingerprints(assetRes.sha256_fingerprints || '');
+        setFullscreenDiag(verifyRes);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load Android APK information.');
@@ -323,13 +345,56 @@ export function AndroidAppApkModule({ user }: { user: AuthUser }) {
           sha256_fingerprints: fingerprints.trim(),
         },
       });
-      setSuccessMsg('Digital Asset Links (/.well-known/assetlinks.json) saved successfully.');
+      setSuccessMsg('Digital Asset Links (/.well-known/assetlinks.json) saved permanently.');
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save Digital Asset Links.');
     } finally {
       setSavingAssetLinks(false);
     }
+  }
+
+  async function handleDownloadWebviewProject() {
+    if (!isAdmin) return;
+    setDownloadingWebviewZip(true);
+    setError('');
+    try {
+      const token = getAuthToken();
+      const res = await fetch('/api/admin/android-apk/download-webview-project', {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || `Download failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'GK-CMS-Android-Standalone-Project.zip';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setSuccessMsg('Downloaded ready-to-build Android Studio Standalone Project (.zip) with your live GK CMS URL pre-configured.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to download Android Studio project.');
+    } finally {
+      setDownloadingWebviewZip(false);
+    }
+  }
+
+  function handleDownloadTwaManifest() {
+    if (!fullscreenDiag?.twa_manifest) return;
+    const blob = new Blob([JSON.stringify(fullscreenDiag.twa_manifest, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'twa-manifest.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   }
 
   const activeRelease = publicInfo?.available ? publicInfo.release : null;
@@ -794,42 +859,149 @@ export function AndroidAppApkModule({ user }: { user: AuthUser }) {
             )}
           </section>
 
-          {/* 4. OPTIONAL COLLAPSIBLE DIGITAL ASSET LINKS CONFIG */}
+          {/* 4. FULL-SCREEN ANDROID APP SETUP — HIDE TOP URL / ADDRESS BAR */}
           <section className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
-            <button
-              type="button"
-              onClick={() => setShowAssetLinks((v) => !v)}
-              className="w-full px-5 py-3.5 bg-slate-50 hover:bg-slate-100/70 flex items-center justify-between gap-2 text-left transition-colors"
-            >
+            <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-slate-600" />
-                <span className="text-xs font-bold text-slate-800">
-                  Advanced (Optional): Android Digital Asset Links (/.well-known/assetlinks.json)
-                </span>
+                <ShieldCheck className="w-4 h-4 text-[#0B4EA2]" />
+                <h2 className="text-sm font-bold text-slate-900">
+                  Full-Screen Android App Setup (Hide Top URL / Address Bar)
+                </h2>
               </div>
-              {showAssetLinks ? (
-                <ChevronUp className="w-4 h-4 text-slate-500" />
+              {fullscreenDiag?.assetlinks_configured ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold bg-emerald-100 text-emerald-800 rounded">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  TWA Digital Asset Links Active
+                </span>
               ) : (
-                <ChevronDown className="w-4 h-4 text-slate-500" />
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold bg-amber-100 text-amber-900 rounded">
+                  <AlertCircle className="w-3.5 h-3.5" />
+                  Asset Links Not Configured Yet
+                </span>
               )}
-            </button>
+            </div>
 
-            {showAssetLinks && (
-              <form onSubmit={handleSaveAssetLinks} className="p-5 space-y-3 border-t border-slate-200">
-                <p className="text-xs text-slate-600">
-                  Only needed if you wrap this site as a Trusted Web Activity (TWA) APK and want the browser address bar hidden automatically.
-                </p>
+            <div className="p-5 sm:p-6 space-y-6">
+              {/* Option A: Native Standalone WebView APK (Guaranteed Zero URL Bar) */}
+              <div className="p-4 rounded-lg bg-blue-50/60 border border-blue-200 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="space-y-1 max-w-2xl">
+                    <div className="text-xs font-bold text-[#0B4EA2] flex items-center gap-1.5">
+                      <Code2 className="w-4 h-4" />
+                      Option 1 (Recommended — Guaranteed Zero URL Bar): Native Android WebView APK
+                    </div>
+                    <p className="text-xs text-slate-700 leading-relaxed">
+                      Download the pre-configured Android Studio project with your live GK CMS URL already filled in. It uses a dedicated full-screen WebView (<code className="font-mono text-[11px] bg-white px-1 py-0.5 rounded border border-blue-200">NoActionBar</code>) with `#0B4EA2` status bar, Android safe-area handling, camera/GPS Selfie Punch, file upload, and report downloads — so the browser URL bar can never appear.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={downloadingWebviewZip || !fullscreenDiag?.webview_project_available}
+                    onClick={() => void handleDownloadWebviewProject()}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-[#0B4EA2] hover:bg-[#093E82] disabled:opacity-50 rounded-lg shadow-xs shrink-0"
+                  >
+                    {downloadingWebviewZip ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Preparing ZIP...
+                      </>
+                    ) : (
+                      <>
+                        <Download className="w-3.5 h-3.5" />
+                        Download Android Studio Project (.zip)
+                      </>
+                    )}
+                  </button>
+                </div>
+                <ol className="text-[11px] text-slate-700 space-y-1 list-decimal list-inside">
+                  <li>Extract the ZIP and open the folder in <strong>Android Studio</strong>.</li>
+                  <li>Click <strong>Build → Generate Signed App Bundle / APK → APK</strong> (release build).</li>
+                  <li>Upload the newly built <code className="font-mono">app-release.apk</code> in the Admin APK Upload form above.</li>
+                </ol>
+              </div>
+
+              {/* Option B: TWA Digital Asset Links (/.well-known/assetlinks.json) */}
+              <form onSubmit={handleSaveAssetLinks} className="space-y-4 pt-1 border-t border-slate-200">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                  <div>
+                    <h3 className="text-xs font-bold text-slate-900">
+                      Option 2 (For TWA / Bubblewrap / PWABuilder APKs): Digital Asset Links Verification
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Chrome shows a URL bar at the top of a TWA APK whenever <code className="font-mono text-[11px]">/.well-known/assetlinks.json</code> is empty or its SHA-256 fingerprint does not match the APK&apos;s signing certificate.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <a
+                      href="/.well-known/assetlinks.json"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      View assetlinks.json
+                    </a>
+                    {fullscreenDiag?.twa_manifest && (
+                      <button
+                        type="button"
+                        onClick={handleDownloadTwaManifest}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-[#0B4EA2] bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-md"
+                      >
+                        <Download className="w-3 h-3" />
+                        twa-manifest.json
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {fullscreenDiag && fullscreenDiag.active_apk_cert_fingerprints.length > 0 && (
+                  <div
+                    className={`p-3 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                      fullscreenDiag.apk_cert_matches_assetlinks
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-amber-50 border-amber-200 text-amber-900'
+                    }`}
+                  >
+                    <div className="space-y-0.5">
+                      <div className="font-semibold">
+                        {fullscreenDiag.apk_cert_matches_assetlinks
+                          ? `Active APK v${fullscreenDiag.active_apk_version} signing certificate matches /.well-known/assetlinks.json`
+                          : `Detected signing SHA-256 from active APK v${fullscreenDiag.active_apk_version} (not yet saved in Asset Links)`}
+                      </div>
+                      <div className="font-mono text-[10px] break-all">
+                        {fullscreenDiag.active_apk_cert_fingerprints.join(', ')}
+                      </div>
+                    </div>
+                    {!fullscreenDiag.apk_cert_matches_assetlinks && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const existing = fingerprints
+                            .split(/[\n,]+/)
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          const merged = Array.from(new Set([...existing, ...fullscreenDiag.active_apk_cert_fingerprints]));
+                          setFingerprints(merged.join('\n'));
+                        }}
+                        className="px-2.5 py-1 text-[11px] font-semibold bg-amber-700 text-white hover:bg-amber-800 rounded shrink-0"
+                      >
+                        Fill Detected SHA-256
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Android Package Name
+                      Android Package Name (applicationId)
                     </label>
                     <input
                       type="text"
                       value={packageName}
                       onChange={(e) => setPackageName(e.target.value)}
                       placeholder="com.gulshankumar.cms"
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[#0B4EA2]/20 focus:border-[#0B4EA2]"
                     />
                   </div>
                   <div>
@@ -840,23 +1012,27 @@ export function AndroidAppApkModule({ user }: { user: AuthUser }) {
                       value={fingerprints}
                       onChange={(e) => setFingerprints(e.target.value)}
                       rows={2}
-                      placeholder="AA:BB:CC:..."
-                      className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                      placeholder="AA:BB:CC:DD:EE:FF:..."
+                      className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[#0B4EA2]/20 focus:border-[#0B4EA2]"
                     />
                   </div>
                 </div>
-                <div className="flex justify-end">
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500">
+                    Saved permanently in database &amp; Cloud SQL backup so redeploys never clear Digital Asset Links.
+                  </span>
                   <button
                     type="submit"
                     disabled={savingAssetLinks}
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-900 disabled:opacity-50 rounded-md"
                   >
                     {savingAssetLinks ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
-                    Save Asset Links
+                    Save Digital Asset Links
                   </button>
                 </div>
               </form>
-            )}
+            </div>
           </section>
         </>
       )}

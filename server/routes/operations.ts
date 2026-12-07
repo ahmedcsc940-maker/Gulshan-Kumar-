@@ -1268,6 +1268,47 @@ operationsRouter.put('/workers/:id', requireAuth, requireRole('admin', 'manager'
       req.user!.id,
       id
     );
+
+    if (nextName.trim() !== String(existing.name || '').trim()) {
+      const mapping = db
+        .prepare(
+          `SELECT m.device_emp_code,
+                  COALESCE(
+                    (SELECT rp.device_emp_name FROM biometric_raw_punches rp
+                     WHERE LOWER(TRIM(rp.device_emp_code)) = LOWER(TRIM(m.device_emp_code))
+                       AND TRIM(COALESCE(rp.device_emp_name, '')) != ''
+                     ORDER BY rp.id DESC LIMIT 1),
+                    m.device_emp_name,
+                    ''
+                  ) as original_machine_name
+           FROM biometric_employee_mappings m
+           WHERE m.worker_id = ? AND m.is_active = 1
+           ORDER BY m.id DESC
+           LIMIT 1`
+        )
+        .get(id) as { device_emp_code: string; original_machine_name: string } | undefined;
+
+      db.prepare(
+        `INSERT INTO worker_identity_audit (
+           event_type, worker_id, staff_code, device_emp_code, original_machine_name,
+           old_worker_name, new_worker_name, old_worker_id, new_worker_id,
+           remarks, changed_by, changed_by_name, changed_at
+         ) VALUES ('RENAME_WORKER', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        id,
+        String((existing as Record<string, unknown>).staff_code || ''),
+        mapping?.device_emp_code || '',
+        mapping?.original_machine_name || '',
+        String(existing.name || '').trim(),
+        nextName.trim(),
+        id,
+        id,
+        'Renamed via worker profile edit',
+        req.user!.id,
+        req.user!.full_name || req.user!.email,
+        new Date().toISOString()
+      );
+    }
   })();
 
   logActivity(req.user, 'WORKER_UPDATED', 'Manpower', id, `Updated worker ${nextName} (KYC/statutory profile)`);

@@ -17,6 +17,7 @@ import {
   Send,
   Info,
   Calendar,
+  Pencil,
 } from 'lucide-react';
 import { apiFetch, getAuthToken } from '../lib/api';
 import {
@@ -24,6 +25,7 @@ import {
   StatCell,
   StatusText,
   InlineAlert,
+  Modal,
   inputCls,
   labelCls,
   primaryBtnCls,
@@ -97,6 +99,8 @@ interface MappingRow {
   id: number;
   device_emp_code: string;
   device_emp_name: string;
+  original_machine_name?: string;
+  raw_punch_count?: number;
   worker_id: number;
   worker_name: string;
   staff_code: string;
@@ -105,6 +109,22 @@ interface MappingRow {
   location_name: string;
   work_order_number: string;
   notes: string;
+}
+
+interface WorkerIdentityAuditRow {
+  id: number;
+  event_type: 'RENAME_WORKER' | 'MAP_MACHINE_WORKER' | 'REMAP_MACHINE_WORKER' | 'UNMAP_MACHINE_WORKER';
+  worker_id: number | null;
+  staff_code: string;
+  device_emp_code: string;
+  original_machine_name: string;
+  old_worker_name: string;
+  new_worker_name: string;
+  old_worker_id: number | null;
+  new_worker_id: number | null;
+  remarks: string;
+  changed_by_name: string;
+  changed_at: string;
 }
 
 interface WorkerOpt {
@@ -244,6 +264,19 @@ export function BiometricAttendanceModule({
   const [newWorkerId, setNewWorkerId] = useState('');
   const [newNotes, setNewNotes] = useState('');
   const [quickAssignWorker, setQuickAssignWorker] = useState<Record<string, string>>({});
+  const [identityAudit, setIdentityAudit] = useState<WorkerIdentityAuditRow[]>([]);
+  const [remapTargetEmp, setRemapTargetEmp] = useState<string | null>(null);
+  const [remapWorkerId, setRemapWorkerId] = useState('');
+  const [renameTarget, setRenameTarget] = useState<{
+    worker_id: number;
+    worker_name: string;
+    staff_code: string;
+    device_emp_code: string;
+    original_machine_name: string;
+  } | null>(null);
+  const [renameName, setRenameName] = useState('');
+  const [renameRemarks, setRenameRemarks] = useState('');
+  const [savingRename, setSavingRename] = useState(false);
 
   // Records state
   const [calculatedRows, setCalculatedRows] = useState<CalculatedRow[]>([]);
@@ -312,14 +345,18 @@ export function BiometricAttendanceModule({
 
   async function loadMappings() {
     try {
-      const res = await apiFetch<{
-        mappings: MappingRow[];
-        workers: WorkerOpt[];
-        unmapped_codes: UnmappedEmpCode[];
-      }>('/api/biometric/mappings');
+      const [res, auditRes] = await Promise.all([
+        apiFetch<{
+          mappings: MappingRow[];
+          workers: WorkerOpt[];
+          unmapped_codes: UnmappedEmpCode[];
+        }>('/api/biometric/mappings'),
+        apiFetch<{ logs: WorkerIdentityAuditRow[] }>('/api/worker-identity-audit?limit=100').catch(() => ({ logs: [] })),
+      ]);
       setMappings(res.mappings || []);
       setWorkers(res.workers || []);
       setUnmappedCodes(res.unmapped_codes || []);
+      setIdentityAudit(auditRes.logs || []);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load employee mappings');
     }
@@ -526,6 +563,52 @@ export function BiometricAttendanceModule({
       await Promise.all([loadOverview(), loadMappings()]);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to remove mapping');
+    }
+  }
+
+  function openRenameModal(m: MappingRow) {
+    setRenameTarget({
+      worker_id: m.worker_id,
+      worker_name: m.worker_name,
+      staff_code: m.staff_code,
+      device_emp_code: m.device_emp_code,
+      original_machine_name: m.original_machine_name || m.device_emp_name || '',
+    });
+    setRenameName(m.worker_name);
+    setRenameRemarks('');
+  }
+
+  async function handleSubmitRename(e: React.FormEvent) {
+    e.preventDefault();
+    if (!renameTarget) return;
+    const clean = renameName.trim();
+    if (clean.length < 2) {
+      setError('Worker name must be at least 2 characters.');
+      return;
+    }
+    setSavingRename(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        unchanged?: boolean;
+        worker: { id: number; name: string; old_name: string; original_machine_name: string };
+      }>(`/api/workers/${renameTarget.worker_id}/rename`, {
+        method: 'PATCH',
+        body: { name: clean, remarks: renameRemarks.trim() },
+      });
+      setSuccess(
+        res.unchanged
+          ? `Worker name is already "${res.worker.name}".`
+          : `Renamed GK CMS worker from "${res.worker.old_name}" to "${res.worker.name}". Worker ID, login account, bank details, wages, attendance history, and original machine name ("${res.worker.original_machine_name || '—'}") were preserved.`
+      );
+      setRenameTarget(null);
+      await Promise.all([loadOverview(), loadMappings()]);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to rename worker');
+    } finally {
+      setSavingRename(false);
     }
   }
 
@@ -1287,8 +1370,13 @@ export function BiometricAttendanceModule({
 
           {/* Active Mappings Table */}
           <div className="bg-white border border-slate-200 rounded-lg overflow-x-auto">
-            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-slate-900">Active Employee Mappings ({mappings.length})</h3>
+            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">Active Employee Mappings ({mappings.length})</h3>
+                <p className="text-xs text-slate-500">
+                  Original Team Office machine name and mapped GK CMS worker name are shown separately. Renaming a GK CMS worker preserves IDs, logins, attendance, bank details, wages, and raw machine names.
+                </p>
+              </div>
             </div>
             {mappings.length === 0 ? (
               <div className="p-8 text-center text-sm text-slate-500">
@@ -1298,49 +1386,257 @@ export function BiometricAttendanceModule({
               <table className="w-full text-left border-collapse text-sm">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
-                    <th className="py-3 px-4">eTimeOffice Empcode</th>
-                    <th className="py-3 px-4">GK CMS Worker &amp; ID</th>
+                    <th className="py-3 px-4">Team Office ID</th>
+                    <th className="py-3 px-4">Original Team Office Name</th>
+                    <th className="py-3 px-4">Mapped GK CMS Worker &amp; ID</th>
                     <th className="py-3 px-4">Site &amp; Work Order</th>
-                    <th className="py-3 px-4">Trade</th>
                     <th className="py-3 px-4">Notes</th>
-                    <th className="py-3 px-4 text-right">Action</th>
+                    <th className="py-3 px-4 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {mappings.map((m) => (
-                    <tr key={m.id} className="hover:bg-slate-50/70">
-                      <td className="py-3 px-4 font-mono font-semibold text-slate-900">
-                        {m.device_emp_code}
-                        {m.device_emp_name && <div className="text-[11px] font-sans font-normal text-slate-500">{m.device_emp_name}</div>}
-                      </td>
-                      <td className="py-3 px-4">
-                        <div className="font-medium text-slate-900">{m.worker_name}</div>
-                        <div className="text-xs font-mono text-slate-500">
-                          {m.staff_code || `Worker #${m.worker_id}`}
-                        </div>
-                      </td>
-                      <td className="py-3 px-4 text-xs text-slate-600">
-                        {m.location_name || '—'}
-                        {m.work_order_number ? ` · ${m.work_order_number}` : ''}
-                      </td>
-                      <td className="py-3 px-4 text-xs text-slate-600">{m.work_type || '—'}</td>
-                      <td className="py-3 px-4 text-xs text-slate-500">{m.notes || '—'}</td>
-                      <td className="py-3 px-4 text-right">
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteMapping(m.id, m.device_emp_code)}
-                          className={dangerBtnCls}
+                  {mappings.map((m) => {
+                    const origName = m.original_machine_name || m.device_emp_name || '';
+                    const isRemapping = remapTargetEmp === m.device_emp_code;
+                    return (
+                      <tr key={m.id} className="hover:bg-slate-50/70">
+                        <td className="py-3 px-4 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                          {m.device_emp_code}
+                          {typeof m.raw_punch_count === 'number' && (
+                            <div className="text-[10px] font-sans font-normal text-slate-400">
+                              {m.raw_punch_count} raw punch{m.raw_punch_count === 1 ? '' : 'es'}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="text-xs font-medium text-slate-800">{origName || '—'}</div>
+                          <div className="text-[10px] text-slate-400">Preserved from machine</div>
+                        </td>
+                        <td className="py-3 px-4">
+                          {isRemapping ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <select
+                                value={remapWorkerId}
+                                onChange={(e) => setRemapWorkerId(e.target.value)}
+                                className="px-2 py-1 text-xs border border-slate-300 rounded bg-white max-w-[220px]"
+                              >
+                                <option value="">— Select GK CMS Worker —</option>
+                                {workers.map((w) => (
+                                  <option key={w.id} value={String(w.id)}>
+                                    {w.staff_code ? `${w.staff_code} · ` : ''}
+                                    {w.name}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                disabled={!remapWorkerId}
+                                onClick={async () => {
+                                  await handleSaveMapping(m.device_emp_code, remapWorkerId, origName, m.notes);
+                                  setRemapTargetEmp(null);
+                                  setRemapWorkerId('');
+                                }}
+                                className="px-2 py-1 text-[11px] font-semibold text-white bg-[#0B4EA2] hover:bg-[#083B7D] rounded disabled:opacity-40"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRemapTargetEmp(null);
+                                  setRemapWorkerId('');
+                                }}
+                                className="px-2 py-1 text-[11px] text-slate-600 bg-slate-100 hover:bg-slate-200 rounded"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <div className="font-medium text-slate-900">{m.worker_name}</div>
+                              <div className="text-xs font-mono text-slate-500">
+                                {m.staff_code || `Worker #${m.worker_id}`} · {m.work_type || 'Manpower'}
+                              </div>
+                            </>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-slate-600">
+                          {m.location_name || '—'}
+                          {m.work_order_number ? ` · ${m.work_order_number}` : ''}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-slate-500">{m.notes || '—'}</td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openRenameModal(m)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#0B4EA2] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded"
+                              title="Edit GK CMS worker name without changing ID or raw machine name"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              Rename
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRemapTargetEmp(m.device_emp_code);
+                                setRemapWorkerId(String(m.worker_id));
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded"
+                              title="Re-map this machine ID to a different existing GK CMS worker"
+                            >
+                              <Link2 className="w-3 h-3" />
+                              Re-map
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteMapping(m.id, m.device_emp_code)}
+                              className={dangerBtnCls}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Unlink
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+
+          {/* Worker Name & Mapping Audit History */}
+          <div className="bg-white border border-slate-200 rounded-lg overflow-x-auto">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                  <History className="w-4 h-4 text-[#0B4EA2]" />
+                  Worker Name &amp; Mapping Audit History ({identityAudit.length})
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Tracks every Admin rename, mapping, re-mapping, and unlink event while keeping raw Team Office names unchanged.
+                </p>
+              </div>
+            </div>
+            {identityAudit.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                No worker name or mapping changes recorded yet.
+              </div>
+            ) : (
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                    <th className="py-2.5 px-4">When</th>
+                    <th className="py-2.5 px-4">Event</th>
+                    <th className="py-2.5 px-4">Team Office ID &amp; Raw Name</th>
+                    <th className="py-2.5 px-4">Change (Old → New GK CMS Worker)</th>
+                    <th className="py-2.5 px-4">Changed By</th>
+                    <th className="py-2.5 px-4">Remarks</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {identityAudit.map((a) => (
+                    <tr key={a.id} className="hover:bg-slate-50/70">
+                      <td className="py-2.5 px-4 whitespace-nowrap text-slate-600">{fmtDateTime(a.changed_at)}</td>
+                      <td className="py-2.5 px-4 whitespace-nowrap">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                            a.event_type === 'RENAME_WORKER'
+                              ? 'bg-blue-50 text-[#0B4EA2] border border-blue-200'
+                              : a.event_type === 'REMAP_MACHINE_WORKER'
+                                ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                : a.event_type === 'UNMAP_MACHINE_WORKER'
+                                  ? 'bg-red-50 text-red-700 border border-red-200'
+                                  : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                          }`}
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          Unlink
-                        </button>
+                          {a.event_type.replace(/_/g, ' ')}
+                        </span>
                       </td>
+                      <td className="py-2.5 px-4">
+                        <div className="font-mono font-semibold text-slate-800">{a.device_emp_code || '—'}</div>
+                        <div className="text-[11px] text-slate-500">{a.original_machine_name || '—'}</div>
+                      </td>
+                      <td className="py-2.5 px-4">
+                        <span className="text-slate-500">{a.old_worker_name || 'Unmapped'}</span>
+                        <span className="mx-1.5 text-slate-400">→</span>
+                        <span className="font-semibold text-slate-900">{a.new_worker_name || 'Unmapped'}</span>
+                        {a.staff_code && <span className="ml-1.5 font-mono text-[10px] text-slate-400">({a.staff_code})</span>}
+                      </td>
+                      <td className="py-2.5 px-4 text-slate-700">{a.changed_by_name || 'Admin'}</td>
+                      <td className="py-2.5 px-4 text-slate-500">{a.remarks || '—'}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             )}
           </div>
+
+          {/* Admin Rename Worker Modal */}
+          {renameTarget && (
+            <Modal
+              open={Boolean(renameTarget)}
+              onClose={() => !savingRename && setRenameTarget(null)}
+              title="Edit GK CMS Worker Name"
+              maxWidth="max-w-md"
+            >
+              <form onSubmit={handleSubmitRename} className="space-y-4">
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1">
+                  <div>
+                    <span className="text-slate-500">Worker ID / Staff Code:</span>{' '}
+                    <span className="font-mono font-semibold text-slate-900">
+                      {renameTarget.staff_code || `#${renameTarget.worker_id}`}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Original Team Office Name (kept unchanged for audit):</span>{' '}
+                    <span className="font-semibold text-slate-900">
+                      {renameTarget.original_machine_name || '—'} ({renameTarget.device_emp_code})
+                    </span>
+                  </div>
+                </div>
+                <div>
+                  <label className={labelCls}>Updated GK CMS Worker Name *</label>
+                  <input
+                    type="text"
+                    value={renameName}
+                    onChange={(e) => setRenameName(e.target.value)}
+                    maxLength={120}
+                    required
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>Audit Remarks (Optional)</label>
+                  <input
+                    type="text"
+                    value={renameRemarks}
+                    onChange={(e) => setRenameRemarks(e.target.value)}
+                    placeholder="e.g. Corrected spelling as per Aadhaar / gate pass"
+                    maxLength={240}
+                    className={inputCls}
+                  />
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Existing Worker ID, login account, attendance history, bank details, wage records, and original machine punching records remain untouched.
+                </p>
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={savingRename}
+                    onClick={() => setRenameTarget(null)}
+                    className={secondaryBtnCls}
+                  >
+                    Cancel
+                  </button>
+                  <button type="submit" disabled={savingRename} className={primaryBtnCls}>
+                    {savingRename ? 'Saving...' : 'Save Worker Name'}
+                  </button>
+                </div>
+              </form>
+            </Modal>
+          )}
         </div>
       )}
 
