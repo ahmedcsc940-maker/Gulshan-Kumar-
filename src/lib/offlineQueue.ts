@@ -184,37 +184,142 @@ export async function flushOfflineQueue(
   return flushingPromise;
 }
 
-let listenersBound = false;
+const AUTO_SYNC_INTERVAL_MS = 30_000;
+const HEALTH_PROBE_TIMEOUT_MS = 4_000;
 
-export function initOfflineQueueSync(getToken: () => string | null): () => void {
-  const syncNow = () => {
-    void flushOfflineQueue(getToken);
+interface NetworkInformationLike {
+  effectiveType?: string;
+  saveData?: boolean;
+  rtt?: number;
+}
+
+/**
+ * Verifies that the browser is online and has a genuinely stable, reachable connection
+ * to the backend server before attempting an automatic background queue flush.
+ */
+export async function hasStableConnection(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return false;
+  }
+
+  // Respect Network Information API hints when available to avoid flushing on unstable/broken links
+  const navWithConn = typeof navigator !== 'undefined'
+    ? (navigator as Navigator & { connection?: NetworkInformationLike })
+    : null;
+  const conn = navWithConn?.connection;
+  if (conn) {
+    if (conn.effectiveType === 'slow-2g') {
+      return false;
+    }
+    if (typeof conn.rtt === 'number' && conn.rtt > 3000) {
+      return false;
+    }
+  }
+
+  if (typeof fetch === 'undefined') return true;
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId = controller
+    ? globalThis.setTimeout(() => controller.abort(), HEALTH_PROBE_TIMEOUT_MS)
+    : null;
+
+  try {
+    const res = await fetch('/api/health', {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller?.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    if (timeoutId !== null) {
+      globalThis.clearTimeout(timeoutId);
+    }
+  }
+}
+
+let listenersBound = false;
+let autoSyncIntervalId: number | null = null;
+let autoSyncCheckInFlight = false;
+
+export function initOfflineQueueSync(
+  getToken: () => string | null,
+  intervalMs: number = AUTO_SYNC_INTERVAL_MS
+): () => void {
+  const attemptAutoSync = async (requireStabilityCheck: boolean) => {
+    if (autoSyncCheckInFlight || flushingPromise) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      const cnt = await getOfflineQueueCount();
+      setNetworkAndQueueStatus(false, cnt);
+      return;
+    }
+
+    autoSyncCheckInFlight = true;
+    try {
+      const cnt = await getOfflineQueueCount();
+      setNetworkAndQueueStatus(true, cnt);
+      if (cnt === 0) return;
+      if (!getToken()) return;
+
+      if (requireStabilityCheck) {
+        const stable = await hasStableConnection();
+        if (!stable) return;
+      }
+
+      await flushOfflineQueue(getToken);
+    } finally {
+      autoSyncCheckInFlight = false;
+    }
   };
+
   const onOffline = async () => {
     const count = await getOfflineQueueCount();
     setNetworkAndQueueStatus(false, count);
   };
   const onOnline = () => {
-    void flushOfflineQueue(getToken);
+    void attemptAutoSync(true);
+  };
+  const onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      void attemptAutoSync(true);
+    }
   };
 
   if (typeof window !== 'undefined' && !listenersBound) {
     listenersBound = true;
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
-    void getOfflineQueueCount().then((cnt) => {
-      setNetworkAndQueueStatus(navigator.onLine, cnt);
-      if (navigator.onLine && cnt > 0) {
-        syncNow();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    // Immediate startup check
+    void attemptAutoSync(true);
+
+    // Automatic background 'Sync Now' polling interval (default: every 30 seconds)
+    const safeInterval = Math.max(5_000, intervalMs);
+    autoSyncIntervalId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
       }
-    });
+      void attemptAutoSync(true);
+    }, safeInterval);
   }
 
   return () => {
     if (typeof window !== 'undefined' && listenersBound) {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      if (autoSyncIntervalId !== null) {
+        window.clearInterval(autoSyncIntervalId);
+        autoSyncIntervalId = null;
+      }
       listenersBound = false;
     }
   };
 }
+

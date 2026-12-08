@@ -27,6 +27,7 @@ import {
   buildWorkOrderScopeSql,
   canAccessContract,
   canAccessWorkerRow,
+  getManagerLocationIds,
   getUserWorkOrderIds,
   hasGranularPermission,
   logActivity,
@@ -3885,6 +3886,126 @@ financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) =
       detail: `${c.client_name} (${c.location_name}) — End date: ${c.end_date}.`,
       module: 'contracts',
     });
+  }
+
+  // 8. Accommodation Rent Reminders, Low Kitchen Stock & Low Full LPG Cylinder Alerts
+  const canSeeAccAlerts =
+    isAdmin ||
+    hasGranularPermission(user, 'accommodation_view') ||
+    hasGranularPermission(user, 'accommodation_manage') ||
+    hasGranularPermission(user, 'rent_manage') ||
+    hasGranularPermission(user, 'kitchen_manage') ||
+    hasGranularPermission(user, 'cylinder_manage');
+
+  if (canSeeAccAlerts) {
+    const in7Days = new Date(Date.now() + 7 * 86400 * 1000).toISOString().slice(0, 10);
+    const mgrLocIds = isAdmin ? [] : getManagerLocationIds(user.id);
+    const explicitRoomLocs = isAdmin
+      ? []
+      : (db
+          .prepare(
+            `SELECT DISTINCT ar.location_id, ara.room_id
+             FROM accommodation_room_access ara
+             JOIN accommodation_rooms ar ON ar.id = ara.room_id
+             WHERE ara.user_id = ? AND ar.is_deleted = 0`
+          )
+          .all(user.id) as Array<{ location_id: number; room_id: number }>);
+    const allowedLocIds = Array.from(new Set([...mgrLocIds, ...explicitRoomLocs.map((r) => r.location_id)]));
+
+    if (isAdmin || allowedLocIds.length > 0) {
+      const locSql = isAdmin ? '1=1' : `rr.location_id IN (${allowedLocIds.map(() => '?').join(',')})`;
+      const locParams = isAdmin ? [] : allowedLocIds;
+
+      const dueRents = db
+        .prepare(
+          `SELECT rr.id, rr.rent_month, rr.rent_year, rr.due_date, rr.balance_due,
+                  ar.room_code, l.name as location_name
+           FROM accommodation_rent_records rr
+           JOIN accommodation_rooms ar ON ar.id = rr.room_id
+           JOIN locations l ON l.id = rr.location_id
+           WHERE rr.is_deleted = 0 AND ar.is_deleted = 0 AND rr.balance_due > 0 AND rr.due_date <= ? AND ${locSql}
+           ORDER BY rr.due_date ASC LIMIT 12`
+        )
+        .all(in7Days, ...locParams) as Array<{
+        id: number;
+        rent_month: number;
+        rent_year: number;
+        due_date: string;
+        balance_due: number;
+        room_code: string;
+        location_name: string;
+      }>;
+
+      for (const r of dueRents) {
+        const isOverdue = r.due_date < today;
+        alerts.push({
+          id: `acc-rent-${r.id}`,
+          category: 'Room Rent Reminder',
+          severity: isOverdue ? 'critical' : 'warning',
+          title: `Room ${r.room_code} Rent ${isOverdue ? 'Overdue' : 'Due Soon'}`,
+          detail: `${r.location_name} (${String(r.rent_month).padStart(2, '0')}/${r.rent_year}) — Due ${r.due_date}, Balance: INR ${Math.round(r.balance_due).toLocaleString('en-IN')}.`,
+          module: 'acc-rent',
+        });
+      }
+
+      const kLocSql = isAdmin ? '1=1' : `ki.location_id IN (${allowedLocIds.map(() => '?').join(',')})`;
+      const lowKitchen = db
+        .prepare(
+          `SELECT ki.id, ki.item_name, ki.current_stock, ki.min_stock_level, ki.unit, l.name as location_name
+           FROM kitchen_inventory_items ki
+           JOIN locations l ON l.id = ki.location_id
+           WHERE ki.is_deleted = 0 AND ki.current_stock <= ki.min_stock_level AND ${kLocSql}
+           ORDER BY ki.current_stock ASC LIMIT 12`
+        )
+        .all(...locParams) as Array<{
+        id: number;
+        item_name: string;
+        current_stock: number;
+        min_stock_level: number;
+        unit: string;
+        location_name: string;
+      }>;
+
+      for (const item of lowKitchen) {
+        alerts.push({
+          id: `kitchen-low-${item.id}`,
+          category: 'Kitchen Low Stock',
+          severity: item.current_stock <= 0 ? 'critical' : 'warning',
+          title: `Low Kitchen Stock: ${item.item_name}`,
+          detail: `${item.location_name} — Current: ${item.current_stock} ${item.unit} (Min alert: ${item.min_stock_level} ${item.unit}).`,
+          module: 'acc-kitchen',
+        });
+      }
+
+      const cLocSql = isAdmin ? '1=1' : `lc.location_id IN (${allowedLocIds.map(() => '?').join(',')})`;
+      const lowLpg = db
+        .prepare(
+          `SELECT lc.id, lc.cylinder_type, lc.full_count, lc.empty_count, lc.min_full_alert, l.name as location_name
+           FROM lpg_cylinders lc
+           JOIN locations l ON l.id = lc.location_id
+           WHERE lc.is_deleted = 0 AND lc.full_count <= lc.min_full_alert AND ${cLocSql}
+           ORDER BY lc.full_count ASC LIMIT 10`
+        )
+        .all(...locParams) as Array<{
+        id: number;
+        cylinder_type: string;
+        full_count: number;
+        empty_count: number;
+        min_full_alert: number;
+        location_name: string;
+      }>;
+
+      for (const cyl of lowLpg) {
+        alerts.push({
+          id: `lpg-low-${cyl.id}`,
+          category: 'LPG Cylinder Alert',
+          severity: cyl.full_count <= 0 ? 'critical' : 'warning',
+          title: `Low Full LPG Cylinders: ${cyl.cylinder_type}`,
+          detail: `${cyl.location_name} — Full: ${cyl.full_count} (Min: ${cyl.min_full_alert}), Empty: ${cyl.empty_count}. Order refill immediately.`,
+          module: 'acc-cylinders',
+        });
+      }
+    }
   }
 
   res.json({ alerts, count: alerts.length });

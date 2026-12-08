@@ -63,6 +63,11 @@ export interface GranularPermissions {
   reports_view: boolean;
   reports_export: boolean;
   can_self_approve: boolean;
+  accommodation_view: boolean;
+  accommodation_manage: boolean;
+  rent_manage: boolean;
+  kitchen_manage: boolean;
+  cylinder_manage: boolean;
 }
 
 export const ALL_TRUE_PERMISSIONS: GranularPermissions = {
@@ -104,6 +109,11 @@ export const ALL_TRUE_PERMISSIONS: GranularPermissions = {
   reports_view: true,
   reports_export: true,
   can_self_approve: true,
+  accommodation_view: true,
+  accommodation_manage: true,
+  rent_manage: true,
+  kitchen_manage: true,
+  cylinder_manage: true,
 };
 
 export const ALL_FALSE_PERMISSIONS: GranularPermissions = {
@@ -145,6 +155,11 @@ export const ALL_FALSE_PERMISSIONS: GranularPermissions = {
   reports_view: false,
   reports_export: false,
   can_self_approve: false,
+  accommodation_view: false,
+  accommodation_manage: false,
+  rent_manage: false,
+  kitchen_manage: false,
+  cylinder_manage: false,
 };
 
 export const GRANULAR_PERMISSION_KEYS = Object.keys(ALL_TRUE_PERMISSIONS) as Array<keyof GranularPermissions>;
@@ -196,6 +211,11 @@ export function getDefaultGranularPermissionsForRole(
       materials_manage: Boolean(sp.can_record_material_issue),
       documents_view: true,
       documents_upload: Boolean(sp.can_upload_site_docs),
+      accommodation_view: true,
+      accommodation_manage: false,
+      rent_manage: false,
+      kitchen_manage: Boolean(sp.can_record_material_issue),
+      cylinder_manage: Boolean(sp.can_record_material_issue),
     };
   }
   if (/\bhr\b|human\s*resource/i.test(lower)) {
@@ -215,6 +235,11 @@ export function getDefaultGranularPermissionsForRole(
       documents_upload: true,
       reports_view: true,
       reports_export: true,
+      accommodation_view: true,
+      accommodation_manage: true,
+      rent_manage: false,
+      kitchen_manage: false,
+      cylinder_manage: false,
     };
   }
   // Standard Staff / Site Manager defaults (backward-compatible)
@@ -243,6 +268,11 @@ export function getDefaultGranularPermissionsForRole(
     ra_bills_view: true,
     reports_view: true,
     reports_export: true,
+    accommodation_view: true,
+    accommodation_manage: true,
+    rent_manage: true,
+    kitchen_manage: true,
+    cylinder_manage: true,
   };
 }
 

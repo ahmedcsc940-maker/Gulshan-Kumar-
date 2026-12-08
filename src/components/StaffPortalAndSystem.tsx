@@ -244,6 +244,16 @@ interface StaffBankAccount {
 export function StaffPortalModule({ user }: { user: AuthUser }) {
   const [data, setData] = useState<StaffPortalData | null>(null);
   const [myBank, setMyBank] = useState<StaffBankAccount | null>(null);
+  const [myRoom, setMyRoom] = useState<{
+    room_code: string;
+    room_name: string;
+    address: string;
+    status: string;
+    location_name: string;
+    work_order_number: string;
+    bed_label: string;
+    assigned_date: string;
+  } | null>(null);
   const [copiedMyAcct, setCopiedMyAcct] = useState(false);
   const [tab, setTab] = useState<
     'overview' | 'bank' | 'payslips' | 'deductions' | 'attendance' | 'leaves' | 'payments' | 'documents' | 'corrections'
@@ -291,14 +301,18 @@ export function StaffPortalModule({ user }: { user: AuthUser }) {
   async function loadPortal() {
     setLoading(true);
     try {
-      const [res, bankRes] = await Promise.all([
+      const [res, bankRes, roomRes] = await Promise.all([
         apiFetch<StaffPortalData>('/api/staff/my-portal'),
         apiFetch<{ bank_account: StaffBankAccount | null }>('/api/staff/my-bank-account').catch(() => ({
           bank_account: null,
         })),
+        apiFetch<{ assigned: boolean; room: typeof myRoom }>('/api/accommodation/my-room', {
+          skipActiveWorkOrder: true,
+        }).catch(() => ({ assigned: false, room: null })),
       ]);
       setData(res);
       setMyBank(bankRes.bank_account || null);
+      setMyRoom(roomRes.assigned ? roomRes.room : null);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load worker portal');
     } finally {
@@ -603,6 +617,18 @@ export function StaffPortalModule({ user }: { user: AuthUser }) {
                 <dd className="font-mono text-slate-800">{p.joining_date || '—'}</dd>
                 <dt className="text-slate-500">Address</dt>
                 <dd className="text-slate-800">{p.address || '—'}</dd>
+                <dt className="text-slate-500">Assigned Room</dt>
+                <dd className="text-slate-800">
+                  {myRoom ? (
+                    <span className="font-medium text-[#0B4EA2]">
+                      {myRoom.room_code}
+                      {myRoom.bed_label ? ` (${myRoom.bed_label})` : ''} · {myRoom.location_name}
+                      {myRoom.address ? ` — ${myRoom.address}` : ''}
+                    </span>
+                  ) : (
+                    <span className="text-slate-400">Not assigned</span>
+                  )}
+                </dd>
               </dl>
             </div>
 

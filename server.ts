@@ -39,6 +39,7 @@ import { biometricAttendanceRouter, startBiometricAutoSyncScheduler } from './se
 import { biometricWorkOrderAssignmentsRouter } from './server/routes/biometricWorkOrderAssignments.ts';
 import { attendanceSuiteRouter } from './server/routes/attendanceSuite.ts';
 import { gatePassFormsRouter } from './server/routes/gatePassForms.ts';
+import { accommodationKitchenRouter } from './server/routes/accommodationKitchen.ts';
 import { idempotencyMiddleware } from './server/idempotency.ts';
 
 function registerGracefulDbShutdown() {
@@ -144,6 +145,7 @@ async function startServer() {
   app.use('/api', biometricWorkOrderAssignmentsRouter);
   app.use('/api', attendanceSuiteRouter);
   app.use('/api', gatePassFormsRouter);
+  app.use('/api', accommodationKitchenRouter);
   app.use('/api', cloudSyncRouter);
 
   app.get('/.well-known/assetlinks.json', async (req, res) => {

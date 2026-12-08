@@ -150,6 +150,17 @@ const PERMISSION_GROUPS: PermissionGroup[] = [
       { key: 'can_self_approve', label: 'Allow Self-Approval (Opt-In)' },
     ],
   },
+  {
+    title: 'Accommodation, Rent & Kitchen',
+    subtitle: 'Worker rooms, room rent register, kitchen stock, and LPG cylinders',
+    items: [
+      { key: 'accommodation_view', label: 'View Assigned Rooms, Rent & Kitchen' },
+      { key: 'accommodation_manage', label: 'Manage Rooms & Transfer Workers' },
+      { key: 'rent_manage', label: 'Manage Room Rent & Upload Receipts' },
+      { key: 'kitchen_manage', label: 'Manage Kitchen Stock & Purchases' },
+      { key: 'cylinder_manage', label: 'Manage LPG Cylinders & Refills' },
+    ],
+  },
 ];
 
 const ALL_FALSE: GranularPermissions = {
@@ -191,6 +202,11 @@ const ALL_FALSE: GranularPermissions = {
   reports_view: false,
   reports_export: false,
   can_self_approve: false,
+  accommodation_view: false,
+  accommodation_manage: false,
+  rent_manage: false,
+  kitchen_manage: false,
+  cylinder_manage: false,
 };
 
 export function PermissionsAssignmentsModule({ user }: { user: AuthUser }) {

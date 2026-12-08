@@ -57,6 +57,11 @@ export interface GranularPermissions {
   reports_view: boolean;
   reports_export: boolean;
   can_self_approve: boolean;
+  accommodation_view?: boolean;
+  accommodation_manage?: boolean;
+  rent_manage?: boolean;
+  kitchen_manage?: boolean;
+  cylinder_manage?: boolean;
 }
 
 export function isHrUser(user?: { role?: string; sub_role?: string } | null): boolean {

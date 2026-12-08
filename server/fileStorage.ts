@@ -69,6 +69,7 @@ export const ALLOWED_EXTENSIONS: Record<string, string[]> = {
     '.rtf',
   ],
   material_doc: ['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.xls', '.xlsx', '.csv'],
+  accommodation_receipt: ['.pdf', '.jpg', '.jpeg', '.png', '.webp'],
 };
 
 export const memoryUpload = multer({
@@ -255,6 +256,32 @@ export function resolveAuthorizedFile(
         .get(record.worker_id) as { contract_id: number | null } | undefined;
       if (!worker || !canAccessContract(user, worker.contract_id)) {
         return { error: 'You do not have access to this worker document (outside your assigned work orders)', status: 403 };
+      }
+    } else if (record.module === 'accommodation_receipt') {
+      const hasContractAccess = record.contract_id ? canAccessContract(user, record.contract_id) : false;
+      let hasLocationOrRoomAccess = false;
+      if (!hasContractAccess && record.location_id) {
+        const locCheck = db
+          .prepare(
+            `SELECT 1 as ok FROM work_order_assignments wa
+             JOIN contracts c ON c.id = wa.contract_id
+             WHERE wa.user_id = ? AND wa.is_active = 1 AND c.is_deleted = 0 AND c.location_id = ?
+               AND (wa.end_date = '' OR wa.end_date >= date('now'))
+             LIMIT 1`
+          )
+          .get(user.id, record.location_id);
+        const roomCheck = db
+          .prepare(
+            `SELECT 1 as ok FROM accommodation_room_access ara
+             JOIN accommodation_rooms ar ON ar.id = ara.room_id
+             WHERE ara.user_id = ? AND ar.is_deleted = 0 AND ar.location_id = ?
+             LIMIT 1`
+          )
+          .get(user.id, record.location_id);
+        hasLocationOrRoomAccess = Boolean(locCheck || roomCheck);
+      }
+      if (!hasContractAccess && !hasLocationOrRoomAccess && record.uploaded_by !== user.id) {
+        return { error: 'You do not have access to this accommodation or kitchen receipt', status: 403 };
       }
     } else if (record.contract_id) {
       if (!canAccessContract(user, record.contract_id)) {

@@ -47,6 +47,9 @@ import {
   Fingerprint,
   Camera,
   SlidersHorizontal,
+  BedDouble,
+  UtensilsCrossed,
+  Flame,
 } from 'lucide-react';
 import { apiFetch, getAuthToken, getRoleLabel, hasGranularPermission, isHrUser, isSupervisorUser, retryLastFailedSave, setAuthToken, type AuthUser, type UserRole } from './lib/api';
 import { clearGoogleDriveAccessToken } from './lib/firebase';
@@ -95,6 +98,7 @@ import { AndroidAppApkModule } from './components/AndroidAppApkModule';
 import { BiometricAttendanceModule } from './components/BiometricAttendanceModule';
 import { WorkOrderAttendanceAssignmentModule } from './components/WorkOrderAttendanceAssignmentModule';
 import { AttendanceSuiteModule, SelfiePunchModule } from './components/AttendanceSuiteModule';
+import { AccommodationKitchenModule } from './components/AccommodationKitchenModule';
 import { COMPANY_BRAND, CompanyBrandLockup, CompanyLogoMark } from './components/CompanyBrand';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallBanner';
 
@@ -140,6 +144,12 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'bank-statements', label: 'Bank Statements', group: 'Finance & Billing', roles: ['admin', 'manager'], icon: <Landmark className="w-4 h-4" /> },
   { id: 'ra-bills', label: 'RA Bills', group: 'Finance & Billing', roles: ['admin', 'manager'], icon: <FileCheck2 className="w-4 h-4" /> },
 
+  { id: 'acc-rooms', label: 'Rooms & Workers', group: 'Accommodation & Kitchen Management', roles: ['admin', 'manager'], icon: <BedDouble className="w-4 h-4" /> },
+  { id: 'acc-rent', label: 'Rent Register', group: 'Accommodation & Kitchen Management', roles: ['admin', 'manager'], icon: <Receipt className="w-4 h-4" /> },
+  { id: 'acc-kitchen', label: 'Kitchen Stock', group: 'Accommodation & Kitchen Management', roles: ['admin', 'manager'], icon: <UtensilsCrossed className="w-4 h-4" /> },
+  { id: 'acc-cylinders', label: 'LPG Cylinders', group: 'Accommodation & Kitchen Management', roles: ['admin', 'manager'], icon: <Flame className="w-4 h-4" /> },
+  { id: 'acc-reports', label: 'Reports', group: 'Accommodation & Kitchen Management', roles: ['admin', 'manager'], icon: <BarChart3 className="w-4 h-4" /> },
+
   { id: 'document-folders', label: 'Document & Folder Manager', group: 'Documents & Files', roles: ['admin'], icon: <FolderOpen className="w-4 h-4" /> },
   { id: 'iocl-forms', label: 'IOCL Forms & Annexure IV', group: 'Documents & Files', roles: ['admin', 'manager'], icon: <FileSpreadsheet className="w-4 h-4" /> },
   { id: 'hr-documents', label: 'HR Documents', group: 'Documents & Files', roles: ['admin', 'manager'], icon: <FolderCheck className="w-4 h-4" /> },
@@ -175,6 +185,11 @@ const HR_ALLOWED_MODULE_IDS = new Set([
   'worker-documents',
   'pdf-tools',
   'email-center',
+  'acc-rooms',
+  'acc-rent',
+  'acc-kitchen',
+  'acc-cylinders',
+  'acc-reports',
 ]);
 
 function WorkOrderScopedView({ children }: { children: React.ReactNode }) {
@@ -412,6 +427,15 @@ export default function App() {
       if (item.id === 'pdf-tools' || item.id === 'email-center') {
         return hasGranularPermission(user, 'documents_view') || hasGranularPermission(user, 'reports_view');
       }
+      if (item.id.startsWith('acc-')) {
+        return (
+          hasGranularPermission(user, 'accommodation_view') ||
+          hasGranularPermission(user, 'accommodation_manage') ||
+          hasGranularPermission(user, 'rent_manage') ||
+          hasGranularPermission(user, 'kitchen_manage') ||
+          hasGranularPermission(user, 'cylinder_manage')
+        );
+      }
       return false;
     }
 
@@ -422,6 +446,15 @@ export default function App() {
       if (item.id === 'materials') return Boolean(user.permissions?.can_view_materials);
       if (item.id === 'painting' || item.id === 'scaffolding') return Boolean(user.permissions?.can_submit_work_progress);
       if (item.id === 'worker-documents' || item.id === 'measurements') return Boolean(user.permissions?.can_upload_site_docs);
+      if (item.id.startsWith('acc-')) {
+        return (
+          hasGranularPermission(user, 'accommodation_view') ||
+          hasGranularPermission(user, 'accommodation_manage') ||
+          hasGranularPermission(user, 'rent_manage') ||
+          hasGranularPermission(user, 'kitchen_manage') ||
+          hasGranularPermission(user, 'cylinder_manage')
+        );
+      }
       return false;
     }
     if (item.id === 'supervisor-dashboard') return false;
@@ -508,6 +541,18 @@ export default function App() {
         return <BankStatementsModule user={user!} />;
       case 'ra-bills':
         return <RaBillsModule user={user!} />;
+      case 'acc-rooms':
+      case 'acc-rent':
+      case 'acc-kitchen':
+      case 'acc-cylinders':
+      case 'acc-reports':
+        return user!.role === 'admin' || user!.role === 'manager' ? (
+          <AccommodationKitchenModule
+            user={user!}
+            initialTab={currentNav.id.replace('acc-', '') as 'rooms' | 'rent' | 'kitchen' | 'cylinders' | 'reports'}
+            onTabChange={(tab) => navigateTo(`acc-${tab}`)}
+          />
+        ) : null;
       case 'document-folders':
         return user!.role === 'admin' ? <DocumentFolderManagerModule /> : null;
       case 'iocl-forms':
@@ -736,7 +781,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => void flushOfflineQueue(getAuthToken)}
-                  title="Click to sync queued changes immediately"
+                  title="Auto-syncs every 30 seconds on a stable connection, or click to sync queued changes now"
                   className="inline-flex items-center gap-1.5 text-amber-700 hover:text-amber-800 font-medium whitespace-nowrap"
                 >
                   <Clock className="w-3.5 h-3.5" />

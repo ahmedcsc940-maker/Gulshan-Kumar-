@@ -473,6 +473,16 @@ export const EXTENDED_LOCAL_RESTORE_TABLES = [
   'gate_pass_forms',
   'gate_pass_form_audit',
   'contractor_gate_pass_defaults',
+  'accommodation_rooms',
+  'accommodation_room_workers',
+  'accommodation_worker_transfers',
+  'accommodation_room_access',
+  'accommodation_rent_records',
+  'accommodation_rent_payments',
+  'kitchen_inventory_items',
+  'kitchen_stock_transactions',
+  'lpg_cylinders',
+  'lpg_cylinder_logs',
 ];
 
 export function getDatabaseVerificationSummary(targetDb: Database.Database = db) {
@@ -3875,6 +3885,228 @@ export function initDatabase(): void {
       updated_by INTEGER,
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    -- =========================================================================
+    -- ACCOMMODATION, WORKER ROOMS, RENT REGISTER, KITCHEN INVENTORY & LPG MODULE
+    -- Additive, backward-compatible tables preserving all existing data
+    -- =========================================================================
+    CREATE TABLE IF NOT EXISTS accommodation_rooms (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      room_code TEXT NOT NULL,
+      room_name TEXT NOT NULL DEFAULT '',
+      location_id INTEGER NOT NULL REFERENCES locations(id),
+      contract_id INTEGER REFERENCES contracts(id),
+      address TEXT NOT NULL DEFAULT '',
+      capacity INTEGER NOT NULL DEFAULT 4 CHECK (capacity >= 1),
+      status TEXT NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Maintenance', 'Inactive')),
+      monthly_rent REAL NOT NULL DEFAULT 0 CHECK (monthly_rent >= 0),
+      rent_due_day INTEGER NOT NULL DEFAULT 5 CHECK (rent_due_day >= 1 AND rent_due_day <= 31),
+      landlord_name TEXT NOT NULL DEFAULT '',
+      landlord_contact TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      created_by INTEGER,
+      created_by_name TEXT NOT NULL DEFAULT '',
+      updated_by INTEGER,
+      updated_by_name TEXT NOT NULL DEFAULT '',
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_acc_room_code_active ON accommodation_rooms(LOWER(TRIM(room_code))) WHERE is_deleted = 0;
+    CREATE INDEX IF NOT EXISTS idx_acc_rooms_loc ON accommodation_rooms(location_id, is_deleted);
+    CREATE INDEX IF NOT EXISTS idx_acc_rooms_contract ON accommodation_rooms(contract_id, is_deleted);
+
+    CREATE TABLE IF NOT EXISTS accommodation_room_workers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      room_id INTEGER NOT NULL REFERENCES accommodation_rooms(id),
+      worker_id INTEGER NOT NULL REFERENCES workers(id),
+      bed_label TEXT NOT NULL DEFAULT '',
+      assigned_date TEXT NOT NULL DEFAULT (date('now')),
+      vacated_date TEXT NOT NULL DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      remarks TEXT NOT NULL DEFAULT '',
+      assigned_by INTEGER,
+      assigned_by_name TEXT NOT NULL DEFAULT '',
+      updated_by INTEGER,
+      updated_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_acc_worker_single_active ON accommodation_room_workers(worker_id) WHERE is_active = 1;
+    CREATE INDEX IF NOT EXISTS idx_acc_room_workers_room ON accommodation_room_workers(room_id, is_active);
+
+    CREATE TABLE IF NOT EXISTS accommodation_worker_transfers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      worker_id INTEGER NOT NULL REFERENCES workers(id),
+      from_room_id INTEGER REFERENCES accommodation_rooms(id),
+      to_room_id INTEGER REFERENCES accommodation_rooms(id),
+      transfer_type TEXT NOT NULL DEFAULT 'Transfer' CHECK (transfer_type IN ('Assigned', 'Transfer', 'Vacated')),
+      transfer_date TEXT NOT NULL DEFAULT (date('now')),
+      reason TEXT NOT NULL DEFAULT '',
+      transferred_by INTEGER,
+      transferred_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_acc_transfers_worker ON accommodation_worker_transfers(worker_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS accommodation_room_access (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      room_id INTEGER NOT NULL REFERENCES accommodation_rooms(id),
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      can_manage INTEGER NOT NULL DEFAULT 1,
+      assigned_by INTEGER,
+      assigned_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(room_id, user_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_acc_room_access_user ON accommodation_room_access(user_id);
+
+    CREATE TABLE IF NOT EXISTS accommodation_rent_records (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      room_id INTEGER NOT NULL REFERENCES accommodation_rooms(id),
+      location_id INTEGER NOT NULL REFERENCES locations(id),
+      contract_id INTEGER REFERENCES contracts(id),
+      rent_month INTEGER NOT NULL CHECK (rent_month >= 1 AND rent_month <= 12),
+      rent_year INTEGER NOT NULL CHECK (rent_year >= 2000 AND rent_year <= 2100),
+      monthly_rent REAL NOT NULL CHECK (monthly_rent >= 0),
+      due_date TEXT NOT NULL,
+      payment_date TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Paid', 'Pending', 'Partially Paid', 'Overdue')),
+      amount_paid REAL NOT NULL DEFAULT 0 CHECK (amount_paid >= 0),
+      balance_due REAL NOT NULL DEFAULT 0 CHECK (balance_due >= 0),
+      payment_method TEXT NOT NULL DEFAULT '',
+      landlord_name TEXT NOT NULL DEFAULT '',
+      landlord_contact TEXT NOT NULL DEFAULT '',
+      receipt_file_id TEXT,
+      remarks TEXT NOT NULL DEFAULT '',
+      is_duplicate_authorized INTEGER NOT NULL DEFAULT 0,
+      duplicate_auth_reason TEXT NOT NULL DEFAULT '',
+      duplicate_authorized_by INTEGER,
+      created_by INTEGER,
+      created_by_name TEXT NOT NULL DEFAULT '',
+      updated_by INTEGER,
+      updated_by_name TEXT NOT NULL DEFAULT '',
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_acc_rent_room_ym ON accommodation_rent_records(room_id, rent_year, rent_month, is_deleted);
+    CREATE INDEX IF NOT EXISTS idx_acc_rent_loc_ym ON accommodation_rent_records(location_id, rent_year, rent_month, is_deleted);
+    CREATE INDEX IF NOT EXISTS idx_acc_rent_due ON accommodation_rent_records(due_date, status, is_deleted);
+
+    CREATE TABLE IF NOT EXISTS accommodation_rent_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      rent_record_id INTEGER NOT NULL REFERENCES accommodation_rent_records(id),
+      room_id INTEGER NOT NULL REFERENCES accommodation_rooms(id),
+      payment_date TEXT NOT NULL,
+      amount REAL NOT NULL CHECK (amount > 0),
+      payment_method TEXT NOT NULL DEFAULT 'Cash',
+      reference_no TEXT NOT NULL DEFAULT '',
+      receipt_file_id TEXT,
+      remarks TEXT NOT NULL DEFAULT '',
+      recorded_by INTEGER,
+      recorded_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_acc_rent_pay_record ON accommodation_rent_payments(rent_record_id, payment_date DESC);
+
+    CREATE TABLE IF NOT EXISTS kitchen_inventory_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      location_id INTEGER NOT NULL REFERENCES locations(id),
+      room_id INTEGER REFERENCES accommodation_rooms(id),
+      contract_id INTEGER REFERENCES contracts(id),
+      item_name TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'Other Kitchen Essentials',
+      unit TEXT NOT NULL DEFAULT 'kg',
+      opening_stock REAL NOT NULL DEFAULT 0 CHECK (opening_stock >= 0),
+      purchased_qty REAL NOT NULL DEFAULT 0 CHECK (purchased_qty >= 0),
+      consumed_qty REAL NOT NULL DEFAULT 0 CHECK (consumed_qty >= 0),
+      current_stock REAL NOT NULL DEFAULT 0 CHECK (current_stock >= 0),
+      min_stock_level REAL NOT NULL DEFAULT 5 CHECK (min_stock_level >= 0),
+      last_unit_price REAL NOT NULL DEFAULT 0 CHECK (last_unit_price >= 0),
+      default_supplier TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      created_by INTEGER,
+      created_by_name TEXT NOT NULL DEFAULT '',
+      updated_by INTEGER,
+      updated_by_name TEXT NOT NULL DEFAULT '',
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_kitchen_items_loc ON kitchen_inventory_items(location_id, is_deleted);
+
+    CREATE TABLE IF NOT EXISTS kitchen_stock_transactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      item_id INTEGER NOT NULL REFERENCES kitchen_inventory_items(id),
+      location_id INTEGER NOT NULL REFERENCES locations(id),
+      room_id INTEGER REFERENCES accommodation_rooms(id),
+      tx_type TEXT NOT NULL CHECK (tx_type IN ('Purchase', 'Consumption', 'Adjustment')),
+      tx_date TEXT NOT NULL,
+      quantity REAL NOT NULL,
+      unit_price REAL NOT NULL DEFAULT 0 CHECK (unit_price >= 0),
+      total_cost REAL NOT NULL DEFAULT 0 CHECK (total_cost >= 0),
+      supplier TEXT NOT NULL DEFAULT '',
+      bill_file_id TEXT,
+      stock_before REAL NOT NULL DEFAULT 0,
+      stock_after REAL NOT NULL DEFAULT 0,
+      remarks TEXT NOT NULL DEFAULT '',
+      created_by INTEGER,
+      created_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_kitchen_tx_item ON kitchen_stock_transactions(item_id, tx_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_kitchen_tx_loc_date ON kitchen_stock_transactions(location_id, tx_date DESC);
+
+    CREATE TABLE IF NOT EXISTS lpg_cylinders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      location_id INTEGER NOT NULL REFERENCES locations(id),
+      room_id INTEGER REFERENCES accommodation_rooms(id),
+      contract_id INTEGER REFERENCES contracts(id),
+      cylinder_type TEXT NOT NULL DEFAULT '14.2 kg Domestic',
+      cylinder_number TEXT NOT NULL DEFAULT '',
+      full_count INTEGER NOT NULL DEFAULT 0 CHECK (full_count >= 0),
+      in_use_count INTEGER NOT NULL DEFAULT 0 CHECK (in_use_count >= 0),
+      empty_count INTEGER NOT NULL DEFAULT 0 CHECK (empty_count >= 0),
+      refill_pending_count INTEGER NOT NULL DEFAULT 0 CHECK (refill_pending_count >= 0),
+      min_full_alert INTEGER NOT NULL DEFAULT 2 CHECK (min_full_alert >= 0),
+      last_refill_date TEXT NOT NULL DEFAULT '',
+      last_cost REAL NOT NULL DEFAULT 0 CHECK (last_cost >= 0),
+      supplier TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      created_by INTEGER,
+      created_by_name TEXT NOT NULL DEFAULT '',
+      updated_by INTEGER,
+      updated_by_name TEXT NOT NULL DEFAULT '',
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_lpg_cyl_loc ON lpg_cylinders(location_id, is_deleted);
+
+    CREATE TABLE IF NOT EXISTS lpg_cylinder_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cylinder_id INTEGER NOT NULL REFERENCES lpg_cylinders(id),
+      location_id INTEGER NOT NULL REFERENCES locations(id),
+      action_type TEXT NOT NULL CHECK (action_type IN ('New Full Purchase', 'Refill Received', 'Issue to Kitchen (In-Use)', 'Mark Empty (Consumed)', 'Send Empty for Refill', 'Return/Adjustment')),
+      action_date TEXT NOT NULL,
+      quantity INTEGER NOT NULL CHECK (quantity > 0),
+      cylinder_number TEXT NOT NULL DEFAULT '',
+      unit_cost REAL NOT NULL DEFAULT 0 CHECK (unit_cost >= 0),
+      total_cost REAL NOT NULL DEFAULT 0 CHECK (total_cost >= 0),
+      supplier TEXT NOT NULL DEFAULT '',
+      receipt_file_id TEXT,
+      full_after INTEGER NOT NULL DEFAULT 0,
+      in_use_after INTEGER NOT NULL DEFAULT 0,
+      empty_after INTEGER NOT NULL DEFAULT 0,
+      refill_pending_after INTEGER NOT NULL DEFAULT 0,
+      remarks TEXT NOT NULL DEFAULT '',
+      created_by INTEGER,
+      created_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_lpg_logs_cyl ON lpg_cylinder_logs(cylinder_id, action_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_lpg_logs_loc_date ON lpg_cylinder_logs(location_id, action_date DESC);
   `);
 
   db.pragma(`user_version = ${SCHEMA_VERSION}`);
