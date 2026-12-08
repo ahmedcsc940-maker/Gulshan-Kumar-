@@ -12,14 +12,27 @@ import {
   History,
   Link2,
   MapPin,
+  Pencil,
   RefreshCw,
   Save,
   Search,
   Trash2,
+  UserPlus,
   Users,
   XCircle,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { useActiveWorkOrder } from '../lib/workOrderContext';
+import {
+  PunchingMachineWorkersPanel,
+  QuickRenameWorkerModal,
+  type QuickRenameTarget,
+} from './PunchingMachineWorkersPanel';
+import {
+  AdminManualPunchModal,
+  type AdminPunchTarget,
+  type ManualPunchBadgeItem,
+} from './AdminManualPunchModal';
 import { CURRENT_MONTH_ISO, exportStructuredReport, type ExportFormat } from '../lib/exportUtils';
 import {
   EmptyState,
@@ -70,6 +83,9 @@ interface ImportedAttendanceRow {
   default_contract_id: number | null;
   default_work_order_number: string;
   is_unmatched: boolean;
+  missing_punch?: boolean;
+  manual_punch_count?: number;
+  manual_punches?: ManualPunchBadgeItem[];
   has_duplicate_flag: boolean;
   duplicate_flag_reason: string;
 }
@@ -111,6 +127,7 @@ interface RecordsResponse {
     assigned_count: number;
     unassigned_count: number;
     unmatched_count: number;
+    missing_punch_count?: number;
     duplicate_flagged_count: number;
   };
   records: ImportedAttendanceRow[];
@@ -237,9 +254,13 @@ export function WorkOrderAttendanceAssignmentModule({
 }: {
   onNavigate?: (moduleId: string) => void;
 }) {
-  const [activeTab, setActiveTab] = useState<'assign' | 'monthly' | 'reports' | 'audit'>('assign');
+  const { activeContractId, activeContract } = useActiveWorkOrder();
+  const [activeTab, setActiveTab] = useState<'assign' | 'machine_workers' | 'monthly' | 'reports' | 'audit'>('assign');
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [renameTarget, setRenameTarget] = useState<QuickRenameTarget | null>(null);
+  const [adminPunchOpen, setAdminPunchOpen] = useState(false);
+  const [adminPunchTarget, setAdminPunchTarget] = useState<AdminPunchTarget | null>(null);
 
   // Filters for Date-Wise & Bulk Assignment tab
   const [month, setMonth] = useState(CURRENT_MONTH_ISO());
@@ -247,7 +268,7 @@ export function WorkOrderAttendanceAssignmentModule({
   const [assignmentStatus, setAssignmentStatus] = useState<'all' | 'unassigned' | 'assigned'>('all');
   const [filterContractId, setFilterContractId] = useState('');
   const [filterLocationId, setFilterLocationId] = useState('');
-  const [flagFilter, setFlagFilter] = useState<'all' | 'unmatched' | 'duplicates'>('all');
+  const [flagFilter, setFlagFilter] = useState<'all' | 'unmatched' | 'missing_punch' | 'duplicates'>('all');
   const [search, setSearch] = useState('');
 
   const [loading, setLoading] = useState(true);
@@ -259,15 +280,15 @@ export function WorkOrderAttendanceAssignmentModule({
 
   // Bulk selection state
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
-  const [bulkContractId, setBulkContractId] = useState('');
-  const [bulkLocationId, setBulkLocationId] = useState('');
+  const [bulkContractId, setBulkContractId] = useState(activeContractId || '');
+  const [bulkLocationId, setBulkLocationId] = useState(activeContract ? String(activeContract.location_id) : '');
   const [bulkRemarks, setBulkRemarks] = useState('');
   const [savingBulk, setSavingBulk] = useState(false);
 
   // Monthly Assignment tab state
   const [monthlySelectedEmps, setMonthlySelectedEmps] = useState<Set<string>>(new Set());
-  const [monthlyContractId, setMonthlyContractId] = useState('');
-  const [monthlyLocationId, setMonthlyLocationId] = useState('');
+  const [monthlyContractId, setMonthlyContractId] = useState(activeContractId || '');
+  const [monthlyLocationId, setMonthlyLocationId] = useState(activeContract ? String(activeContract.location_id) : '');
   const [monthlyOverwrite, setMonthlyOverwrite] = useState(false);
   const [monthlyRemarks, setMonthlyRemarks] = useState('');
   const [savingMonthly, setSavingMonthly] = useState(false);
@@ -277,7 +298,7 @@ export function WorkOrderAttendanceAssignmentModule({
   const [reportMonth, setReportMonth] = useState(CURRENT_MONTH_ISO());
   const [reportFromDate, setReportFromDate] = useState('');
   const [reportToDate, setReportToDate] = useState('');
-  const [reportContractId, setReportContractId] = useState('');
+  const [reportContractId, setReportContractId] = useState(activeContractId || '');
   const [reportLocationId, setReportLocationId] = useState('');
   const [reportIncludeUnassigned, setReportIncludeUnassigned] = useState(false);
   const [reportLoading, setReportLoading] = useState(false);
@@ -854,6 +875,17 @@ export function WorkOrderAttendanceAssignmentModule({
         subtitle="Manually assign imported Team Office server attendance to Work Orders and Locations (date-wise, bulk, or monthly) while keeping original punching timestamps unchanged."
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setAdminPunchTarget(specificDate ? { attendance_date: specificDate } : null);
+                setAdminPunchOpen(true);
+              }}
+              className={primaryBtnCls}
+            >
+              <Clock className="w-4 h-4" />
+              Admin Manual Punch
+            </button>
             {onNavigate && (
               <>
                 <button
@@ -930,6 +962,7 @@ export function WorkOrderAttendanceAssignmentModule({
       <div className="border-b border-slate-200 flex flex-wrap gap-1">
         {[
           { id: 'assign' as const, label: 'Date-Wise & Bulk Assignment', icon: <Briefcase className="w-4 h-4" /> },
+          { id: 'machine_workers' as const, label: 'Machine Workers → Manpower', icon: <UserPlus className="w-4 h-4" /> },
           { id: 'monthly' as const, label: 'Monthly Assignment', icon: <CalendarRange className="w-4 h-4" /> },
           { id: 'reports' as const, label: 'WO / Location / Worker Reports', icon: <BarChart3 className="w-4 h-4" /> },
           { id: 'audit' as const, label: 'Assignment Audit History', icon: <History className="w-4 h-4" /> },
@@ -952,6 +985,13 @@ export function WorkOrderAttendanceAssignmentModule({
           );
         })}
       </div>
+
+      {/* ================================================================= */}
+      {/* TAB 1B: PUNCHING MACHINE WORKERS -> SAVE TO MANPOWER + RENAME     */}
+      {/* ================================================================= */}
+      {activeTab === 'machine_workers' && (
+        <PunchingMachineWorkersPanel onChanged={() => void loadRecords()} />
+      )}
 
       {/* ================================================================= */}
       {/* TAB 1: DATE-WISE & BULK ASSIGNMENT                                */}
@@ -1028,10 +1068,11 @@ export function WorkOrderAttendanceAssignmentModule({
                 <label className={labelCls}>Admin Review Flag</label>
                 <select
                   value={flagFilter}
-                  onChange={(e) => setFlagFilter(e.target.value as 'all' | 'unmatched' | 'duplicates')}
+                  onChange={(e) => setFlagFilter(e.target.value as 'all' | 'unmatched' | 'missing_punch' | 'duplicates')}
                   className={inputCls}
                 >
                   <option value="all">All Flags</option>
+                  <option value="missing_punch">Missing Punches ({summary.missing_punch_count || 0})</option>
                   <option value="unmatched">Unmatched Workers ({summary.unmatched_count})</option>
                   <option value="duplicates">Duplicate Flags ({summary.duplicate_flagged_count})</option>
                 </select>
@@ -1222,7 +1263,30 @@ export function WorkOrderAttendanceAssignmentModule({
                             />
                           </td>
                           <td className="px-3 py-3 align-top">
-                            <div className="font-medium text-slate-900">{row.worker_name}</div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-medium text-slate-900">{row.worker_name}</span>
+                              {row.worker_id && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setRenameTarget({
+                                      worker_id: row.worker_id!,
+                                      name: row.worker_name,
+                                      staff_code: row.staff_code,
+                                      contract_id: row.default_contract_id || row.assigned_contract_id,
+                                      work_order_number: row.default_work_order_number || row.assigned_work_order_number,
+                                      device_emp_code: row.device_emp_code,
+                                      original_machine_name: row.device_emp_name,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[#0B4EA2] hover:underline"
+                                  title="Rename worker or change their default Work Order"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  Rename
+                                </button>
+                              )}
+                            </div>
                             <div className="text-xs text-slate-500 font-mono mt-0.5">
                               {row.staff_code ? `ID: ${row.staff_code} · ` : ''}
                               EmpCode: {row.device_emp_code}
@@ -1231,16 +1295,14 @@ export function WorkOrderAttendanceAssignmentModule({
                               {row.is_unmatched && (
                                 <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
                                   <AlertTriangle className="w-3 h-3" />
-                                  Unmatched Worker
-                                  {onNavigate && (
-                                    <button
-                                      type="button"
-                                      onClick={() => onNavigate('biometric-attendance')}
-                                      className="underline ml-1 text-[#0B4EA2]"
-                                    >
-                                      Map
-                                    </button>
-                                  )}
+                                  Not in Manpower
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveTab('machine_workers')}
+                                    className="underline ml-1 text-[#0B4EA2] font-semibold"
+                                  >
+                                    Save to Manpower
+                                  </button>
                                 </span>
                               )}
                               {row.has_duplicate_flag && (
@@ -1271,6 +1333,59 @@ export function WorkOrderAttendanceAssignmentModule({
                             <div className="text-[11px] text-slate-500 mt-0.5">
                               {row.total_punches} punch{row.total_punches === 1 ? '' : 'es'}
                               {row.late_minutes > 0 ? ` · Late ${row.late_minutes}m` : ''}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                              {(row.missing_punch || row.total_punches < 2 || !row.last_out) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAdminPunchTarget({
+                                      worker_id: row.worker_id,
+                                      device_emp_code: row.device_emp_code,
+                                      worker_name: row.worker_name,
+                                      staff_code: row.staff_code,
+                                      attendance_date: row.attendance_date,
+                                      first_in: row.first_in,
+                                      last_out: row.last_out,
+                                      total_punches: row.total_punches,
+                                      contract_id: row.assigned_contract_id || row.default_contract_id,
+                                      work_order_number: row.assigned_work_order_number || row.default_work_order_number,
+                                      existing_approval_status: row.approval_status,
+                                      manual_punches: row.manual_punches,
+                                    });
+                                    setAdminPunchOpen(true);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-semibold rounded bg-amber-600 text-white hover:bg-amber-700"
+                                >
+                                  <Clock className="w-3 h-3" />
+                                  Add Missing Punch
+                                </button>
+                              )}
+                              {(row.manual_punch_count || 0) > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAdminPunchTarget({
+                                      worker_id: row.worker_id,
+                                      device_emp_code: row.device_emp_code,
+                                      worker_name: row.worker_name,
+                                      staff_code: row.staff_code,
+                                      attendance_date: row.attendance_date,
+                                      first_in: row.first_in,
+                                      last_out: row.last_out,
+                                      total_punches: row.total_punches,
+                                      contract_id: row.assigned_contract_id || row.default_contract_id,
+                                      work_order_number: row.assigned_work_order_number || row.default_work_order_number,
+                                      existing_approval_status: row.approval_status,
+                                      manual_punches: row.manual_punches,
+                                    });
+                                    setAdminPunchOpen(true);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded bg-blue-50 text-[#0B4EA2] border border-blue-200 hover:bg-blue-100"
+                                >
+                                  Admin Punch ({row.manual_punch_count})
+                                </button>
+                              )}
                             </div>
                           </td>
                           <td className="px-3 py-3 align-top whitespace-nowrap">
@@ -2030,6 +2145,26 @@ export function WorkOrderAttendanceAssignmentModule({
           )}
         </div>
       )}
+
+      <QuickRenameWorkerModal
+        target={renameTarget}
+        contracts={contracts}
+        onClose={() => setRenameTarget(null)}
+        onSaved={(msg) => {
+          setSuccess(msg);
+          void loadRecords();
+        }}
+      />
+
+      <AdminManualPunchModal
+        open={adminPunchOpen}
+        target={adminPunchTarget}
+        onClose={() => setAdminPunchOpen(false)}
+        onSaved={(msg) => {
+          setSuccess(msg);
+          void loadRecords();
+        }}
+      />
     </div>
   );
 }

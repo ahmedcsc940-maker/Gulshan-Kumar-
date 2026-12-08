@@ -21,6 +21,7 @@ import {
 } from '../lib/exportUtils';
 import { EmptyState, InlineAlert, ReportExportMenu, secondaryBtnCls, SectionHeader, StatCell } from './ui';
 import { MaterialStockOverview } from './MaterialStockOverview';
+import { useActiveWorkOrder } from '../lib/workOrderContext';
 
 interface DashboardSummary {
   role: string;
@@ -75,6 +76,26 @@ interface DashboardSummary {
     ytd_ra_received: number;
   }>;
   monthlySeries: Array<{ month: string; income: number; expenses: number }>;
+  workOrderReport?: Array<{
+    id: number;
+    work_order_number: string;
+    client_name: string;
+    status: string;
+    start_date: string;
+    end_date: string;
+    contract_value: number;
+    location_id: number;
+    location_name: string;
+    work_type: string;
+    workers: number;
+    today_present: number;
+    approved_expenses: number;
+    ration_rent: number;
+    labour_paid: number;
+    payroll_paid: number;
+    ra_billed: number;
+    ra_received: number;
+  }>;
   locationReport: Array<{
     id: number;
     name: string;
@@ -199,11 +220,12 @@ export function DashboardReports({
   mode: 'dashboard' | 'reports';
   onNavigate: (moduleId: string) => void;
 }) {
+  const { activeContract, activeContractId, setActiveContractId } = useActiveWorkOrder();
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [alerts, setAlerts] = useState<NotificationItem[]>([]);
   const [recentWork, setRecentWork] = useState<RecentWorkResponse | null>(null);
   const [showAllRecentWork, setShowAllRecentWork] = useState(false);
-  const [reportTab, setReportTab] = useState<'location' | 'site-ytd' | 'monthly' | 'category'>('location');
+  const [reportTab, setReportTab] = useState<'work-order' | 'location' | 'site-ytd' | 'monthly' | 'category'>('work-order');
   const [selectedMonth, setSelectedMonth] = useState<string>(CURRENT_MONTH_ISO());
   const [fyStartYear, setFyStartYear] = useState<number>(getDefaultFyStartYear());
   const [loading, setLoading] = useState(true);
@@ -213,7 +235,9 @@ export function DashboardReports({
     setLoading(true);
     setError('');
     try {
-      const qs = new URLSearchParams({ month: monthParam, fy: String(fyParam) }).toString();
+      const params = new URLSearchParams({ month: monthParam, fy: String(fyParam) });
+      if (activeContractId) params.set('contract_id', activeContractId);
+      const qs = params.toString();
       const [sumRes, notifRes, workRes] = await Promise.all([
         apiFetch<DashboardSummary>(`/api/dashboard/summary?${qs}`),
         apiFetch<{ alerts: NotificationItem[] }>('/api/notifications'),
@@ -233,14 +257,16 @@ export function DashboardReports({
 
   useEffect(() => {
     loadData(selectedMonth, fyStartYear);
-  }, [selectedMonth, fyStartYear, mode]);
+  }, [selectedMonth, fyStartYear, mode, activeContractId]);
 
   const isAdmin = user.role === 'admin';
   const currentFyBase = getDefaultFyStartYear();
   const fyOptions = [currentFyBase + 1, currentFyBase, currentFyBase - 1, currentFyBase - 2];
 
   const activeReportLabel =
-    reportTab === 'location'
+    reportTab === 'work-order'
+      ? 'Work Order-Wise Operations & Financial Report'
+      : reportTab === 'location'
       ? 'Location-Wise Operations Report'
       : reportTab === 'site-ytd'
       ? `Site Monthly (${selectedMonth}) & YTD`
@@ -250,6 +276,36 @@ export function DashboardReports({
 
   async function handleExportReport(format: ExportFormat) {
     if (!data) return;
+    const woTag = activeContract ? ` · WO ${activeContract.work_order_number}` : '';
+    if (reportTab === 'work-order') {
+      const rows = data.workOrderReport || [];
+      const cols = isAdmin
+        ? ['Work Order No', 'Client', 'Location', 'Status', 'Active Workers', 'Today Present', 'Labour Paid (INR)', 'Payroll Paid (INR)', 'Approved Expenses (INR)', 'RA Billed (INR)', 'RA Received (INR)']
+        : ['Work Order No', 'Client', 'Location', 'Status', 'Active Workers', 'Today Present', 'Labour Paid (INR)', 'Payroll Paid (INR)', 'Approved Expenses (INR)'];
+      const pdfCols = isAdmin
+        ? ['Work Order', 'Location', 'Status', 'Workers', 'Labour Paid', 'Expenses', 'RA Billed', 'RA Recd']
+        : ['Work Order', 'Location', 'Status', 'Workers', 'Labour Paid', 'Payroll', 'Expenses'];
+      await exportStructuredReport({
+        format,
+        filenameBase: `gulshan-kumar-work-order-report-${TODAY_ISO()}`,
+        sheetName: 'Work Order Report',
+        title: `Work Order-Wise Operations & Financial Report${woTag}`,
+        subtitle: `Period: ${selectedMonth} · ${data.financialYear || `FY ${fyStartYear}-${String((fyStartYear + 1) % 100).padStart(2, '0')}`}`,
+        columns: cols,
+        rows: rows.map((r) =>
+          isAdmin
+            ? [r.work_order_number, r.client_name, r.location_name, r.status, r.workers, r.today_present, r.labour_paid, r.payroll_paid, r.approved_expenses, r.ra_billed, r.ra_received]
+            : [r.work_order_number, r.client_name, r.location_name, r.status, r.workers, r.today_present, r.labour_paid, r.payroll_paid, r.approved_expenses]
+        ),
+        pdfColumns: pdfCols,
+        pdfRows: rows.map((r) =>
+          isAdmin
+            ? [r.work_order_number, r.location_name, r.status, r.workers, formatINRPlain(r.labour_paid), formatINRPlain(r.approved_expenses), formatINRPlain(r.ra_billed), formatINRPlain(r.ra_received)]
+            : [r.work_order_number, r.location_name, r.status, r.workers, formatINRPlain(r.labour_paid), formatINRPlain(r.payroll_paid), formatINRPlain(r.approved_expenses)]
+        ),
+      });
+      return;
+    }
     if (reportTab === 'location') {
       const cols = isAdmin
         ? ['Location', 'Work Type', 'Contracts', 'Active Workers', 'Labour Paid (INR)', 'Ration & Room Rent (INR)', 'Approved Expenses (INR)', 'RA Bills Received (INR)']
@@ -845,7 +901,8 @@ export function DashboardReports({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-5 py-4 border-b border-slate-200">
               <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-md w-fit">
                 {[
-                  { id: 'location', label: 'Location-Wise Report' },
+                  { id: 'work-order', label: 'Work Order-Wise' },
+                  { id: 'location', label: 'Location-Wise' },
                   { id: 'site-ytd', label: `Site Monthly & ${data?.financialYear || 'FY'} YTD` },
                   { id: 'monthly', label: 'Monthly Report' },
                   { id: 'category', label: 'Expense Categories' },
@@ -853,7 +910,7 @@ export function DashboardReports({
                   <button
                     key={t.id}
                     type="button"
-                    onClick={() => setReportTab(t.id as 'location' | 'site-ytd' | 'monthly' | 'category')}
+                    onClick={() => setReportTab(t.id as 'work-order' | 'location' | 'site-ytd' | 'monthly' | 'category')}
                     className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
                       reportTab === t.id ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                     }`}
@@ -864,6 +921,93 @@ export function DashboardReports({
               </div>
               <div className="text-xs text-slate-500">All currency figures formatted in INR</div>
             </div>
+
+            {reportTab === 'work-order' && (
+              <div className="overflow-x-auto">
+                {!data?.workOrderReport || data.workOrderReport.length === 0 ? (
+                  <div className="p-6">
+                    <EmptyState
+                      title="No Work Orders found"
+                      description="Create a Work Order under Contracts & WO to track workers, attendance, expenses, materials, and RA bills Work Order-wise."
+                      actionLabel={isAdmin ? 'Go to Contracts & WO' : undefined}
+                      onAction={isAdmin ? () => onNavigate('contracts') : undefined}
+                    />
+                  </div>
+                ) : (
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                        <th className="py-3 px-4">Work Order</th>
+                        <th className="py-3 px-4">Location</th>
+                        <th className="py-3 px-4 text-right">Workers / Present</th>
+                        <th className="py-3 px-4 text-right">Labour Paid</th>
+                        <th className="py-3 px-4 text-right">Approved Exp</th>
+                        {isAdmin && (
+                          <>
+                            <th className="py-3 px-4 text-right">RA Billed</th>
+                            <th className="py-3 px-4 text-right">RA Received</th>
+                          </>
+                        )}
+                        <th className="py-3 px-4 text-right">Workspace</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-sm">
+                      {data.workOrderReport.map((wo) => {
+                        const isSelected = activeContractId === String(wo.id);
+                        return (
+                          <tr
+                            key={wo.id}
+                            className={`hover:bg-slate-50/80 ${isSelected ? 'bg-[#0B4EA2]/[0.04]' : ''}`}
+                          >
+                            <td className="py-3 px-4">
+                              <div className="font-semibold text-slate-900 font-mono text-xs">{wo.work_order_number}</div>
+                              <div className="text-xs text-slate-500 truncate max-w-[200px]">{wo.client_name}</div>
+                            </td>
+                            <td className="py-3 px-4">
+                              <div className="text-slate-800 font-medium">{wo.location_name}</div>
+                              <div className="text-[11px] text-slate-500">{wo.status}</div>
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums">
+                              <span className="font-semibold text-slate-900">{wo.workers}</span>
+                              <span className="text-xs text-emerald-700 ml-1">({wo.today_present} P)</span>
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(wo.labour_paid)}</td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(wo.approved_expenses)}</td>
+                            {isAdmin && (
+                              <>
+                                <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(wo.ra_billed)}</td>
+                                <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-700 font-medium">
+                                  {formatINR(wo.ra_received)}
+                                </td>
+                              </>
+                            )}
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              {isSelected ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveContractId('')}
+                                  className="px-2.5 py-1 text-xs font-semibold text-[#0B4EA2] bg-[#0B4EA2]/10 border border-[#0B4EA2]/30 rounded hover:bg-[#0B4EA2]/15"
+                                >
+                                  Active · Show All
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveContractId(String(wo.id))}
+                                  className="px-2.5 py-1 text-xs font-medium text-white bg-[#0B4EA2] hover:bg-[#083B7D] rounded"
+                                >
+                                  Open WO
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            )}
 
             {reportTab === 'location' && (
               <div className="overflow-x-auto">

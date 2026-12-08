@@ -136,6 +136,136 @@ export interface AuthUser {
 // Keep auth token strictly in memory (never localStorage/sessionStorage)
 let memoryToken: string | null = null;
 
+// Active Work Order workspace context (synchronized by WorkOrderProvider)
+export interface GlobalActiveWorkOrderRef {
+  id: number;
+  location_id: number;
+  work_order_number: string;
+}
+
+let activeWorkOrderRef: GlobalActiveWorkOrderRef | null = null;
+
+export function setGlobalActiveWorkOrder(wo: GlobalActiveWorkOrderRef | null): void {
+  activeWorkOrderRef = wo;
+}
+
+export function getGlobalActiveWorkOrder(): GlobalActiveWorkOrderRef | null {
+  return activeWorkOrderRef;
+}
+
+// Explicit allowlist of Work Order-scoped GET endpoints
+const WORK_ORDER_SCOPED_GET_PATHS = new Set<string>([
+  '/api/dashboard/summary',
+  '/api/supervisor/dashboard',
+  '/api/painting',
+  '/api/scaffolding',
+  '/api/materials',
+  '/api/material-stock/overview',
+  '/api/workers',
+  '/api/attendance',
+  '/api/attendance/approvals',
+  '/api/attendance/approvals/details',
+  '/api/labour-payments',
+  '/api/expenses',
+  '/api/daily-credits',
+  '/api/daily-finance/summary',
+  '/api/ration-files',
+  '/api/bank-statements',
+  '/api/ra-bills',
+  '/api/customer-receipts',
+  '/api/site-financials',
+  '/api/hr-documents',
+  '/api/worker-documents',
+  '/api/measurements',
+  '/api/payroll',
+  '/api/payroll/attendance-readiness',
+  '/api/deductions',
+  '/api/iocl-forms/history',
+  '/api/leave-requests',
+  '/api/leave-requests/pending-count',
+  '/api/worker-bank-accounts',
+  '/api/worker-bank-accounts/export-data',
+  '/api/staff-registrations',
+  '/api/worker-corrections',
+  '/api/attendance-suite/employee-configs',
+  '/api/attendance-suite/selfie-punches',
+  '/api/attendance-suite/reports/daily',
+  '/api/attendance-suite/reports/monthly',
+  '/api/attendance-suite/reports/periodic',
+  '/api/attendance-suite/reports/location',
+  '/api/attendance-suite/reports/leave',
+  '/api/attendance-suite/reports/salary',
+  '/api/attendance-suite/reports/yearly',
+  '/api/biometric-assignments/records',
+  '/api/biometric-assignments/reports',
+]);
+
+// Explicit allowlist of Work Order-scoped POST endpoints where missing contract_id defaults to active Work Order
+const WORK_ORDER_SCOPED_POST_PATHS = new Set<string>([
+  '/api/painting',
+  '/api/scaffolding',
+  '/api/materials',
+  '/api/material-stock/items',
+  '/api/material-stock/transactions',
+  '/api/workers',
+  '/api/attendance/bulk',
+  '/api/attendance/submit',
+  '/api/labour-payments',
+  '/api/expenses',
+  '/api/daily-credits',
+  '/api/ration-files',
+  '/api/ra-bills',
+  '/api/customer-receipts',
+  '/api/hr-documents',
+  '/api/measurements',
+  '/api/deductions',
+  '/api/payroll/generate',
+]);
+
+function applyActiveWorkOrderToPath(path: string, method: string, skip?: boolean): string {
+  if (skip || !activeWorkOrderRef || method !== 'GET') return path;
+  const qIndex = path.indexOf('?');
+  const pathname = qIndex >= 0 ? path.slice(0, qIndex) : path;
+  if (!WORK_ORDER_SCOPED_GET_PATHS.has(pathname)) return path;
+  const params = new URLSearchParams(qIndex >= 0 ? path.slice(qIndex + 1) : '');
+  if (params.has('contract_id')) return path;
+  params.set('contract_id', String(activeWorkOrderRef.id));
+  return `${pathname}?${params.toString()}`;
+}
+
+function applyActiveWorkOrderToBody(path: string, method: string, rawBody: unknown, skip?: boolean): unknown {
+  if (skip || !activeWorkOrderRef || method !== 'POST') return rawBody;
+  const qIndex = path.indexOf('?');
+  const pathname = qIndex >= 0 ? path.slice(0, qIndex) : path;
+  if (!WORK_ORDER_SCOPED_POST_PATHS.has(pathname)) return rawBody;
+
+  if (rawBody instanceof FormData) {
+    const existingContract = rawBody.get('contract_id');
+    if (!existingContract || String(existingContract).trim() === '') {
+      rawBody.set('contract_id', String(activeWorkOrderRef.id));
+    }
+    const existingLoc = rawBody.get('location_id');
+    if (!existingLoc || String(existingLoc).trim() === '') {
+      rawBody.set('location_id', String(activeWorkOrderRef.location_id));
+    }
+    return rawBody;
+  }
+
+  if (rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)) {
+    const obj = rawBody as Record<string, unknown>;
+    const needsContract = obj.contract_id === undefined || obj.contract_id === null || obj.contract_id === '';
+    const needsLocation = obj.location_id === undefined || obj.location_id === null || obj.location_id === '';
+    if (needsContract || needsLocation) {
+      return {
+        ...obj,
+        ...(needsContract ? { contract_id: activeWorkOrderRef.id } : {}),
+        ...(needsLocation ? { location_id: activeWorkOrderRef.location_id } : {}),
+      };
+    }
+  }
+  return rawBody;
+}
+
 // Short-window duplicate-submit guard + in-memory last-failed mutation for safe Retry
 interface PendingMutationReplay {
   path: string;
@@ -153,6 +283,7 @@ export function setAuthToken(token: string | null): void {
   if (!token) {
     lastFailedMutation = null;
     recentMutationKeys.clear();
+    activeWorkOrderRef = null;
   }
 }
 
@@ -212,7 +343,7 @@ function computeMutationFingerprint(method: string, path: string, bodyString: st
 }
 
 export async function apiFetch<T = unknown>(
-  path: string,
+  rawPath: string,
   options: {
     method?: string;
     body?: unknown;
@@ -220,17 +351,20 @@ export async function apiFetch<T = unknown>(
     idempotencyKey?: string;
     allowOfflineQueue?: boolean;
     extraHeaders?: Record<string, string>;
+    skipActiveWorkOrder?: boolean;
   } = {}
 ): Promise<T> {
   const method = (options.method || 'GET').toUpperCase();
+  const path = applyActiveWorkOrderToPath(rawPath, method, options.skipActiveWorkOrder);
+  const resolvedBodyInput = applyActiveWorkOrderToBody(path, method, options.body, options.skipActiveWorkOrder);
   const tracked = isTrackedDatabaseMutation(path, method);
-  const isFormData = options.body instanceof FormData || Boolean(options.isFormData);
+  const isFormData = resolvedBodyInput instanceof FormData || Boolean(options.isFormData);
   const serializedBody =
-    options.body === undefined || options.body instanceof FormData
+    resolvedBodyInput === undefined || resolvedBodyInput instanceof FormData
       ? undefined
-      : typeof options.body === 'string'
-      ? options.body
-      : JSON.stringify(options.body);
+      : typeof resolvedBodyInput === 'string'
+      ? resolvedBodyInput
+      : JSON.stringify(resolvedBodyInput);
 
   let idempotencyKey = options.idempotencyKey;
   let fingerprint: string | null = null;
@@ -275,8 +409,8 @@ export async function apiFetch<T = unknown>(
   }
 
   let body: BodyInit | undefined;
-  if (options.body instanceof FormData) {
-    body = options.body;
+  if (resolvedBodyInput instanceof FormData) {
+    body = resolvedBodyInput;
   } else if (serializedBody !== undefined) {
     headers['Content-Type'] = 'application/json';
     body = serializedBody;
@@ -288,7 +422,7 @@ export async function apiFetch<T = unknown>(
     isEligibleForOfflineQueue(path, method, isFormData);
 
   if (canQueueOffline && typeof navigator !== 'undefined' && !navigator.onLine && idempotencyKey) {
-    await enqueueOfflineMutation(path, method, options.body, idempotencyKey);
+    await enqueueOfflineMutation(path, method, resolvedBodyInput, idempotencyKey);
     return { ok: true, queued_offline: true } as T;
   }
 

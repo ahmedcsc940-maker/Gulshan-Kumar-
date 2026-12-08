@@ -1017,6 +1017,10 @@ authUsersRouter.get('/staff-registrations', requireAuth, requireRole('admin', 'm
   if (user.role === 'manager') {
     where = buildWorkOrderScopeSql(user, 'sr.requested_contract_id', params);
   }
+  if (req.query.contract_id && Number(req.query.contract_id) > 0) {
+    where += ' AND sr.requested_contract_id = ?';
+    params.push(Number(req.query.contract_id));
+  }
 
   const registrations = db
     .prepare(

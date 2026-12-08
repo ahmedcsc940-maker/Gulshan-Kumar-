@@ -1,9 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Plus, Pencil, Check, Upload, MessageSquare, Send, ShieldCheck, ArrowRight, AlertTriangle, Clock, CheckCircle2, Landmark, Copy, Trash2, ScanText, Fingerprint, FileCheck2 } from 'lucide-react';
 import { apiFetch, computeClearFields, isSupervisorUser, type AuthUser } from '../lib/api';
+import { useActiveWorkOrder } from '../lib/workOrderContext';
 import { WorkerBankDetailsPanel } from './WorkerBankAccountsModule';
 import { WorkerGatePassPanel } from './WorkerGatePassPanel';
 import { WorkerDocumentAiModal } from './WorkerDocumentAiModal';
+import {
+  PunchingMachineWorkersPanel,
+  QuickRenameWorkerModal,
+  type QuickRenameTarget,
+} from './PunchingMachineWorkersPanel';
 import {
   CURRENT_MONTH_ISO,
   exportStructuredReport,
@@ -116,6 +122,7 @@ interface WorkerCorrectionRow {
 }
 
 export function ManpowerModule({ user }: { user: AuthUser }) {
+  const { activeContract, activeContractId } = useActiveWorkOrder();
   const isAdmin = user.role === 'admin';
   const [workers, setWorkers] = useState<WorkerRow[]>([]);
   const [locations, setLocations] = useState<LocOpt[]>([]);
@@ -132,6 +139,8 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
   const [profileTab, setProfileTab] = useState<'profile' | 'bank' | 'gatepass'>('profile');
   const [aiDocOpen, setAiDocOpen] = useState(false);
   const [aiPreselectedWorker, setAiPreselectedWorker] = useState<{ id: number; staff_code?: string; name: string } | null>(null);
+  const [machineWorkersOpen, setMachineWorkersOpen] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<QuickRenameTarget | null>(null);
   const canAccessBankDetails = !isSupervisorUser(user) && (user.role === 'admin' || user.role === 'manager');
 
   // Bulk Excel/CSV worker master import state
@@ -229,8 +238,14 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
       date_of_birth: '',
       address: '',
       daily_wage: '',
-      location_id: !isAdmin && contracts[0] ? String(contracts[0].location_id) : locations[0] ? String(locations[0].id) : '',
-      contract_id: !isAdmin && contracts[0] ? String(contracts[0].id) : '',
+      location_id: activeContract
+        ? String(activeContract.location_id)
+        : !isAdmin && contracts[0]
+        ? String(contracts[0].location_id)
+        : locations[0]
+        ? String(locations[0].id)
+        : '',
+      contract_id: activeContractId || (!isAdmin && contracts[0] ? String(contracts[0].id) : ''),
       work_type: 'Painting',
       joining_date: TODAY_ISO(),
       aadhaar_number: '',
@@ -544,6 +559,17 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
               <MessageSquare className="w-4 h-4" />
               Corrections ({corrections.filter((c) => c.status === 'Pending').length})
             </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => setMachineWorkersOpen(true)}
+                className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-sm font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md transition-colors"
+                title="Save Team Office punching machine workers into Manpower Work Order-wise & rename"
+              >
+                <Fingerprint className="w-4 h-4" />
+                Punching Machine Workers
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -674,6 +700,25 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                         <ScanText className="w-3.5 h-3.5" />
                         Scan Docs
                       </button>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRenameTarget({
+                              worker_id: w.id,
+                              name: w.name,
+                              staff_code: w.staff_code,
+                              contract_id: w.contract_id,
+                              work_order_number: w.work_order_number,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-[#0B4EA2] hover:underline"
+                          title="Quick rename worker or change Work Order (preserves ID, attendance & raw machine name)"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          Rename
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => openEdit(w, 'profile')}
@@ -1146,6 +1191,35 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
           loadAll();
         }}
       />
+
+      {/* Team Office Punching Machine Workers -> Save to Manpower (WO-Wise) Modal */}
+      {isAdmin && (
+        <Modal
+          open={machineWorkersOpen}
+          title="Punching Machine Workers — Save to Manpower (Work Order-Wise) & Rename"
+          onClose={() => setMachineWorkersOpen(false)}
+          maxWidth="max-w-6xl"
+        >
+          <PunchingMachineWorkersPanel onChanged={loadAll} />
+        </Modal>
+      )}
+
+      {/* Quick Admin Rename / Change Work Order Modal */}
+      {isAdmin && (
+        <QuickRenameWorkerModal
+          target={renameTarget}
+          contracts={contracts.map((c) => ({
+            id: c.id,
+            work_order_number: c.work_order_number,
+            location_name: locations.find((l) => l.id === c.location_id)?.name,
+          }))}
+          onClose={() => setRenameTarget(null)}
+          onSaved={(msg) => {
+            setSuccess(msg);
+            loadAll();
+          }}
+        />
+      )}
 
       {/* Admin-Only Remove Manpower Modal */}
       <Modal

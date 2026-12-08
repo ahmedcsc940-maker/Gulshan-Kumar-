@@ -3,6 +3,7 @@ import { Plus, Pencil, Trash2, Search, RotateCcw, History, FileCheck2 } from 'lu
 import { apiFetch, computeClearFields, getRoleLabel, isHrUser, isSupervisorUser, type AuthUser, type LoginPortal, type UserRole } from '../lib/api';
 import { formatINR, TODAY_ISO } from '../lib/exportUtils';
 import { WorkerGatePassPanel } from './WorkerGatePassPanel';
+import { notifyContractsUpdated, useActiveWorkOrder } from '../lib/workOrderContext';
 import {
   ConfirmDeleteModal,
   dangerBtnCls,
@@ -1216,7 +1217,14 @@ interface ContractRow {
   assigned_team?: Array<{ id: number; full_name: string; email: string; designation: string; sub_role?: string }>;
 }
 
-export function ContractsModule({ user }: { user: AuthUser }) {
+export function ContractsModule({
+  user,
+  onNavigate,
+}: {
+  user: AuthUser;
+  onNavigate?: (moduleId: string) => void;
+}) {
+  const { activeContractId, setActiveContractId } = useActiveWorkOrder();
   const isAdmin = user.role === 'admin';
   const canManageGatePass = user.role === 'admin' || (user.role === 'manager' && !isSupervisorUser(user));
   const [contracts, setContracts] = useState<ContractRow[]>([]);
@@ -1366,6 +1374,7 @@ export function ContractsModule({ user }: { user: AuthUser }) {
       }
       setModalOpen(false);
       await loadAll();
+      notifyContractsUpdated();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to save contract');
     }
@@ -1383,6 +1392,7 @@ export function ContractsModule({ user }: { user: AuthUser }) {
       setSuccess(`Archived contract ${deleteTarget.work_order_number} (recoverable from Admin Recovery Vault)`);
       setDeleteTarget(null);
       await loadAll();
+      notifyContractsUpdated();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Archive failed');
     } finally {
@@ -1488,6 +1498,25 @@ export function ContractsModule({ user }: { user: AuthUser }) {
                     <StatusText status={c.status} />
                   </td>
                   <td className="py-3 px-4 text-right whitespace-nowrap space-x-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (activeContractId === String(c.id)) {
+                          setActiveContractId('');
+                        } else {
+                          setActiveContractId(String(c.id));
+                          if (onNavigate) onNavigate('dashboard');
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded ${
+                        activeContractId === String(c.id)
+                          ? 'bg-[#0B4EA2]/10 text-[#0B4EA2] border border-[#0B4EA2]/30 font-semibold'
+                          : 'bg-[#0B4EA2] text-white hover:bg-[#083B7D]'
+                      }`}
+                      title="Open this Work Order workspace across all modules"
+                    >
+                      {activeContractId === String(c.id) ? 'Active WO' : 'Open WO'}
+                    </button>
                     {canManageGatePass && (
                       <button
                         type="button"

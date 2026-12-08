@@ -36,6 +36,11 @@ import {
 } from 'lucide-react';
 import { apiFetch, downloadPrivateFile, type AuthUser } from '../lib/api';
 import {
+  AdminManualPunchModal,
+  type AdminPunchTarget,
+  type ManualPunchBadgeItem,
+} from './AdminManualPunchModal';
+import {
   CURRENT_MONTH_ISO,
   TODAY_ISO,
   exportStructuredReport,
@@ -928,6 +933,10 @@ export function AttendanceSuiteModule({
     original_machine_name?: string;
   } | null>(null);
   const [renameNewName, setRenameNewName] = useState('');
+
+  // Admin Manual Punch (Missing Punch) modal state
+  const [adminPunchOpen, setAdminPunchOpen] = useState(false);
+  const [adminPunchTarget, setAdminPunchTarget] = useState<AdminPunchTarget | null>(null);
   const [renameRemarks, setRenameRemarks] = useState('');
   const [renameSaving, setRenameSaving] = useState(false);
 
@@ -2703,16 +2712,29 @@ export function AttendanceSuiteModule({
                             </button>
                           ))}
                         </div>
-                        {onNavigate && (
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => onNavigate('biometric')}
-                            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0B4EA2] hover:underline"
+                            onClick={() => {
+                              setAdminPunchTarget({ attendance_date: repDate });
+                              setAdminPunchOpen(true);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-[#0B4EA2] text-white hover:bg-[#083B7D] transition-colors"
                           >
-                            <Link2 className="w-3.5 h-3.5" />
-                            Open Worker Mapping &amp; Audit
+                            <Clock className="w-3.5 h-3.5" />
+                            Admin Manual Punch
                           </button>
-                        )}
+                          {onNavigate && (
+                            <button
+                              type="button"
+                              onClick={() => onNavigate('biometric')}
+                              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0B4EA2] hover:underline"
+                            >
+                              <Link2 className="w-3.5 h-3.5" />
+                              Open Worker Mapping &amp; Audit
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
@@ -3001,6 +3023,11 @@ export function AttendanceSuiteModule({
                                             Missing Punch
                                           </span>
                                         )}
+                                        {Boolean(r.has_admin_manual_punch) && (
+                                          <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-blue-100 text-[#0B4EA2] rounded">
+                                            Admin Punch
+                                          </span>
+                                        )}
                                         {Boolean(r.is_unmatched_worker) && (
                                           <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-orange-100 text-orange-900 rounded">
                                             Unmatched
@@ -3022,7 +3049,40 @@ export function AttendanceSuiteModule({
                                           {reasons[0]}
                                         </div>
                                       )}
-                                      <div className="flex items-center gap-2 pt-0.5">
+                                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setAdminPunchTarget({
+                                              worker_id: r.worker_id ? Number(r.worker_id) : null,
+                                              device_emp_code: String(r.device_emp_code || ''),
+                                              worker_name: String(r.worker_name || r.device_emp_code || ''),
+                                              staff_code: String(r.staff_code || ''),
+                                              attendance_date: String(r.date || repDate),
+                                              first_in: String(r.first_in || ''),
+                                              last_out: String(r.last_out || ''),
+                                              total_punches: Number(r.total_punches || 0),
+                                              contract_id: r.contract_id ? Number(r.contract_id) : null,
+                                              work_order_number: String(r.work_order_number || ''),
+                                              existing_approval_status: String(r.approval_status || ''),
+                                              manual_punches: (r.admin_manual_punches as ManualPunchBadgeItem[] | undefined) || [],
+                                            });
+                                            setAdminPunchOpen(true);
+                                          }}
+                                          className={`inline-flex items-center gap-1 text-[11px] font-semibold hover:underline ${
+                                            r.is_missing_punch
+                                              ? 'px-2 py-0.5 rounded bg-amber-600 text-white hover:bg-amber-700 hover:no-underline'
+                                              : 'text-[#0B4EA2]'
+                                          }`}
+                                          title="Admin manually punch missing In/Out time"
+                                        >
+                                          <Clock className="w-3 h-3" />
+                                          {r.is_missing_punch
+                                            ? 'Add Missing Punch'
+                                            : r.has_admin_manual_punch
+                                              ? 'Edit / Undo Punch'
+                                              : 'Admin Punch'}
+                                        </button>
                                         {Boolean(r.worker_id) ? (
                                           <button
                                             type="button"
@@ -3689,6 +3749,16 @@ export function AttendanceSuiteModule({
           </form>
         )}
       </Modal>
+
+      <AdminManualPunchModal
+        open={adminPunchOpen}
+        target={adminPunchTarget}
+        onClose={() => setAdminPunchOpen(false)}
+        onSaved={(msg) => {
+          setSuccess(msg);
+          void loadActiveReport('report-daily', repDailyView);
+        }}
+      />
     </div>
   );
 }

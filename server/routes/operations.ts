@@ -3718,13 +3718,20 @@ operationsRouter.post('/staff/correction-request', requireAuth, requireRole('sta
 
 operationsRouter.get('/worker-corrections', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
   const params: unknown[] = [];
-  const scopeClause = buildWorkOrderScopeSql(req.user!, 'w.contract_id', params);
+  let scopeClause = buildWorkOrderScopeSql(req.user!, 'w.contract_id', params);
+  if (req.query.contract_id && Number(req.query.contract_id) > 0) {
+    scopeClause += ' AND w.contract_id = ?';
+    params.push(Number(req.query.contract_id));
+  }
   const requests = db
     .prepare(
-      `SELECT wcr.*, w.name as worker_name, w.staff_code, w.mobile, l.name as location_name, ru.full_name as resolved_by_name
+      `SELECT wcr.*, w.name as worker_name, w.staff_code, w.mobile, w.contract_id,
+              COALESCE(c.work_order_number, '') as work_order_number,
+              l.name as location_name, ru.full_name as resolved_by_name
        FROM worker_correction_requests wcr
        JOIN workers w ON w.id = wcr.worker_id
        JOIN locations l ON l.id = wcr.location_id
+       LEFT JOIN contracts c ON c.id = w.contract_id
        LEFT JOIN users ru ON ru.id = wcr.resolved_by
        WHERE ${scopeClause}
        ORDER BY CASE WHEN wcr.status = 'Pending' THEN 0 ELSE 1 END, wcr.id DESC

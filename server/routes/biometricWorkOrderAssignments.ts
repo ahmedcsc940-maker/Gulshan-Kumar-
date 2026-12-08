@@ -1,8 +1,12 @@
 import { Router } from 'express';
 import { checkpointDatabase, db } from '../db.ts';
-import { logActivity, requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
+import { generateNextStaffCode, logActivity, requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { persistNowToCloudSql } from '../cloudSqlPersistence.ts';
-import { calculateDailyAttendanceFromRawPunches, getDeviceConfigRow } from './biometricAttendance.ts';
+import {
+  calculateDailyAttendanceFromRawPunches,
+  getDeviceConfigRow,
+  postCalculatedToAttendanceRegister,
+} from './biometricAttendance.ts';
 
 export const biometricWorkOrderAssignmentsRouter = Router();
 
@@ -100,6 +104,17 @@ export interface UnifiedImportedAttendanceRow {
   default_contract_id: number | null;
   default_work_order_number: string;
   is_unmatched: boolean;
+  missing_punch: boolean;
+  manual_punch_count: number;
+  manual_punches: Array<{
+    id: number;
+    punch_date: string;
+    punch_time: string;
+    punch_direction: 'IN' | 'OUT';
+    reason: string;
+    created_by_name: string;
+    created_at: string;
+  }>;
   has_duplicate_flag: boolean;
   duplicate_flag_reason: string;
 }
@@ -292,6 +307,9 @@ function buildUnifiedImportedRecords(fromDate: string, toDate: string): UnifiedI
       default_contract_id: calc.contract_id ?? att?.worker_default_contract_id ?? null,
       default_work_order_number: calc.work_order_number || att?.worker_default_wo || '',
       is_unmatched: !calc.worker_id,
+      missing_punch: calc.missing_punch,
+      manual_punch_count: calc.manual_punch_count || 0,
+      manual_punches: calc.manual_punches || [],
       has_duplicate_flag: dupReasons.length > 0,
       duplicate_flag_reason: dupReasons.join(' · '),
     });
@@ -343,6 +361,9 @@ function buildUnifiedImportedRecords(fromDate: string, toDate: string): UnifiedI
       default_contract_id: att.worker_default_contract_id ?? att.contract_id ?? null,
       default_work_order_number: att.worker_default_wo || att.work_order_number || '',
       is_unmatched: false,
+      missing_punch: Number(att.total_punches || 0) < 2 || !att.first_in || !att.last_out,
+      manual_punch_count: 0,
+      manual_punches: [],
       has_duplicate_flag: false,
       duplicate_flag_reason: '',
     });
@@ -446,6 +467,7 @@ biometricWorkOrderAssignmentsRouter.get(
       assigned_count: allRows.filter((r) => r.is_assigned).length,
       unassigned_count: allRows.filter((r) => !r.is_assigned).length,
       unmatched_count: allRows.filter((r) => r.is_unmatched).length,
+      missing_punch_count: allRows.filter((r) => r.missing_punch).length,
       duplicate_flagged_count: allRows.filter((r) => r.has_duplicate_flag).length,
     };
 
@@ -455,6 +477,7 @@ biometricWorkOrderAssignmentsRouter.get(
       if (filterContractId && r.assigned_contract_id !== filterContractId) return false;
       if (filterLocationId && r.assigned_location_id !== filterLocationId) return false;
       if (flagFilter === 'unmatched' && !r.is_unmatched) return false;
+      if (flagFilter === 'missing_punch' && !r.missing_punch) return false;
       if (flagFilter === 'duplicates' && !r.has_duplicate_flag) return false;
       if (search) {
         const hay = `${r.worker_name} ${r.staff_code} ${r.device_emp_code} ${r.device_emp_name} ${r.assigned_work_order_number} ${r.assigned_location_name}`.toLowerCase();
@@ -1384,6 +1407,8 @@ biometricWorkOrderAssignmentsRouter.patch(
     const body = (req.body || {}) as Record<string, unknown>;
     const nextName = String(body.name || '').trim().replace(/\s+/g, ' ').slice(0, 120);
     const remarks = String(body.remarks || '').trim().slice(0, 240);
+    const hasContractUpdate = body.contract_id !== undefined && body.contract_id !== null && String(body.contract_id).trim() !== '';
+    const nextContractId = hasContractUpdate ? Number(body.contract_id) : null;
 
     if (!nextName || nextName.length < 2) {
       res.status(400).json({ error: 'Worker name must be at least 2 characters.' });
@@ -1391,12 +1416,43 @@ biometricWorkOrderAssignmentsRouter.patch(
     }
 
     const existing = db
-      .prepare(`SELECT id, name, staff_code FROM workers WHERE id = ? AND is_deleted = 0`)
-      .get(workerId) as { id: number; name: string; staff_code: string } | undefined;
+      .prepare(
+        `SELECT w.id, w.name, w.staff_code, w.contract_id, w.location_id,
+                COALESCE(c.work_order_number, '') as work_order_number
+         FROM workers w
+         LEFT JOIN contracts c ON c.id = w.contract_id
+         WHERE w.id = ? AND w.is_deleted = 0`
+      )
+      .get(workerId) as
+      | {
+          id: number;
+          name: string;
+          staff_code: string;
+          contract_id: number | null;
+          location_id: number;
+          work_order_number: string;
+        }
+      | undefined;
 
     if (!existing) {
       res.status(404).json({ error: 'Worker not found.' });
       return;
+    }
+
+    let resolvedContract: { id: number; location_id: number; work_order_number: string } | null = null;
+    if (nextContractId) {
+      if (!Number.isInteger(nextContractId) || nextContractId <= 0) {
+        res.status(400).json({ error: 'Invalid Work Order ID.' });
+        return;
+      }
+      const cRow = db
+        .prepare(`SELECT id, location_id, work_order_number FROM contracts WHERE id = ? AND is_deleted = 0`)
+        .get(nextContractId) as { id: number; location_id: number; work_order_number: string } | undefined;
+      if (!cRow) {
+        res.status(404).json({ error: 'Selected Work Order not found.' });
+        return;
+      }
+      resolvedContract = cRow;
     }
 
     const mapping = db
@@ -1418,7 +1474,8 @@ biometricWorkOrderAssignmentsRouter.patch(
       .get(workerId) as { device_emp_code: string; original_machine_name: string } | undefined;
 
     const oldName = String(existing.name || '').trim();
-    if (oldName === nextName) {
+    const contractChanged = Boolean(resolvedContract && resolvedContract.id !== existing.contract_id);
+    if (oldName === nextName && !contractChanged) {
       res.json({
         ok: true,
         unchanged: true,
@@ -1427,6 +1484,8 @@ biometricWorkOrderAssignmentsRouter.patch(
           name: existing.name,
           old_name: oldName,
           staff_code: existing.staff_code || '',
+          contract_id: existing.contract_id,
+          work_order_number: existing.work_order_number || '',
           device_emp_code: mapping?.device_emp_code || '',
           original_machine_name: mapping?.original_machine_name || '',
         },
@@ -1436,14 +1495,21 @@ biometricWorkOrderAssignmentsRouter.patch(
 
     const nowIso = new Date().toISOString();
     const actorName = req.user!.full_name || req.user!.email;
+    const finalContractId = resolvedContract ? resolvedContract.id : existing.contract_id;
+    const finalLocationId = resolvedContract ? resolvedContract.location_id : existing.location_id;
+    const finalWoNumber = resolvedContract ? resolvedContract.work_order_number : existing.work_order_number;
 
     db.transaction(() => {
-      // Strictly update ONLY workers.name — preserve id, staff_code, login account, attendance, bank, wages, and raw machine names
-      db.prepare(`UPDATE workers SET name = ?, updated_by = ?, updated_at = datetime('now') WHERE id = ?`).run(
-        nextName,
-        req.user!.id,
-        workerId
-      );
+      // Strictly update workers.name (and optional Work Order/Location) — preserve id, staff_code, login account, attendance, bank, wages, and raw machine names
+      db.prepare(
+        `UPDATE workers
+         SET name = ?, contract_id = ?, location_id = ?, updated_by = ?, updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(nextName, finalContractId, finalLocationId, req.user!.id, workerId);
+
+      const woChangeNote = contractChanged
+        ? ` | Work Order changed: ${existing.work_order_number || 'Unassigned'} -> ${finalWoNumber}`
+        : '';
 
       db.prepare(
         `INSERT INTO worker_identity_audit (
@@ -1460,7 +1526,7 @@ biometricWorkOrderAssignmentsRouter.patch(
         nextName,
         workerId,
         workerId,
-        remarks || 'Admin renamed GK CMS worker profile',
+        `${remarks || 'Admin updated GK CMS worker profile'}${woChangeNote}`.slice(0, 300),
         req.user!.id,
         actorName,
         nowIso
@@ -1475,7 +1541,9 @@ biometricWorkOrderAssignmentsRouter.patch(
       'RENAME_WORKER',
       'Manpower',
       workerId,
-      `Renamed worker #${workerId} (${existing.staff_code || 'no-code'}) from "${oldName}" to "${nextName}" (raw machine name preserved: "${mapping?.original_machine_name || '—'}")`
+      `Updated worker #${workerId} (${existing.staff_code || 'no-code'}): "${oldName}" -> "${nextName}"${
+        contractChanged ? `, WO -> ${finalWoNumber}` : ''
+      } (raw machine name preserved: "${mapping?.original_machine_name || '—'}")`
     );
 
     res.json({
@@ -1486,6 +1554,9 @@ biometricWorkOrderAssignmentsRouter.patch(
         name: nextName,
         old_name: oldName,
         staff_code: existing.staff_code || '',
+        contract_id: finalContractId,
+        location_id: finalLocationId,
+        work_order_number: finalWoNumber || '',
         device_emp_code: mapping?.device_emp_code || '',
         original_machine_name: mapping?.original_machine_name || '',
       },
@@ -1543,4 +1614,528 @@ biometricWorkOrderAssignmentsRouter.get(
     res.json({ logs });
   }
 );
+
+// ============================================================================
+// 9. GET /api/biometric/machine-workers — All Team Office Punching Machine Workers
+//    Shows original machine name, mapped GK CMS Manpower worker, Work Order, punch stats
+// ============================================================================
+biometricWorkOrderAssignmentsRouter.get(
+  '/biometric/machine-workers',
+  requireAuth,
+  requireRole('admin'),
+  (req: AuthedRequest, res) => {
+    const statusFilter = String(req.query.status || 'all').toLowerCase();
+    const filterContractId = req.query.contract_id ? Number(req.query.contract_id) : null;
+    const search = String(req.query.search || '').trim().toLowerCase();
+
+    const rawAgg = db
+      .prepare(
+        `SELECT TRIM(device_emp_code) as device_emp_code,
+                MAX(CASE WHEN TRIM(COALESCE(device_emp_name, '')) != '' THEN TRIM(device_emp_name) ELSE '' END) as raw_emp_name,
+                COUNT(*) as total_punches,
+                MIN(punch_date) as first_punch_date,
+                MAX(punch_date) as last_punch_date
+         FROM biometric_raw_punches
+         WHERE TRIM(COALESCE(device_emp_code, '')) != ''
+         GROUP BY LOWER(TRIM(device_emp_code))`
+      )
+      .all() as Array<{
+      device_emp_code: string;
+      raw_emp_name: string;
+      total_punches: number;
+      first_punch_date: string;
+      last_punch_date: string;
+    }>;
+
+    const mappings = db
+      .prepare(
+        `SELECT m.id as mapping_id, m.device_emp_code, m.device_emp_name, m.worker_id,
+                w.staff_code, w.name as worker_name, w.mobile, w.designation, w.work_type,
+                w.daily_wage, w.location_id, w.contract_id, w.is_active as worker_is_active,
+                COALESCE(l.name, '') as location_name,
+                COALESCE(c.work_order_number, '') as work_order_number,
+                COALESCE(c.client_name, '') as client_name
+         FROM biometric_employee_mappings m
+         LEFT JOIN workers w ON w.id = m.worker_id AND w.is_deleted = 0
+         LEFT JOIN locations l ON l.id = w.location_id
+         LEFT JOIN contracts c ON c.id = w.contract_id
+         WHERE m.is_active = 1`
+      )
+      .all() as Array<{
+      mapping_id: number;
+      device_emp_code: string;
+      device_emp_name: string;
+      worker_id: number | null;
+      staff_code: string | null;
+      worker_name: string | null;
+      mobile: string | null;
+      designation: string | null;
+      work_type: string | null;
+      daily_wage: number | null;
+      location_id: number | null;
+      contract_id: number | null;
+      worker_is_active: number | null;
+      location_name: string;
+      work_order_number: string;
+      client_name: string;
+    }>;
+
+    const byKey = new Map<
+      string,
+      {
+        device_emp_code: string;
+        original_machine_name: string;
+        total_punches: number;
+        first_punch_date: string;
+        last_punch_date: string;
+        mapped_worker_id: number | null;
+        staff_code: string;
+        worker_name: string;
+        mobile: string;
+        designation: string;
+        work_type: string;
+        daily_wage: number;
+        location_id: number | null;
+        location_name: string;
+        contract_id: number | null;
+        work_order_number: string;
+        client_name: string;
+        is_saved_in_manpower: boolean;
+      }
+    >();
+
+    for (const r of rawAgg) {
+      const k = r.device_emp_code.trim().toLowerCase();
+      byKey.set(k, {
+        device_emp_code: r.device_emp_code.trim(),
+        original_machine_name: r.raw_emp_name || '',
+        total_punches: Number(r.total_punches || 0),
+        first_punch_date: r.first_punch_date || '',
+        last_punch_date: r.last_punch_date || '',
+        mapped_worker_id: null,
+        staff_code: '',
+        worker_name: '',
+        mobile: '',
+        designation: '',
+        work_type: 'General',
+        daily_wage: 0,
+        location_id: null,
+        location_name: '',
+        contract_id: null,
+        work_order_number: '',
+        client_name: '',
+        is_saved_in_manpower: false,
+      });
+    }
+
+    for (const m of mappings) {
+      const k = String(m.device_emp_code || '').trim().toLowerCase();
+      if (!k) continue;
+      const existing = byKey.get(k);
+      const validWorkerId = m.worker_id && m.worker_name ? m.worker_id : null;
+      if (existing) {
+        if (!existing.original_machine_name && m.device_emp_name) {
+          existing.original_machine_name = m.device_emp_name;
+        }
+        if (validWorkerId) {
+          existing.mapped_worker_id = validWorkerId;
+          existing.staff_code = m.staff_code || '';
+          existing.worker_name = m.worker_name || '';
+          existing.mobile = m.mobile || '';
+          existing.designation = m.designation || '';
+          existing.work_type = m.work_type || 'General';
+          existing.daily_wage = Number(m.daily_wage || 0);
+          existing.location_id = m.location_id;
+          existing.location_name = m.location_name || '';
+          existing.contract_id = m.contract_id;
+          existing.work_order_number = m.work_order_number || '';
+          existing.client_name = m.client_name || '';
+          existing.is_saved_in_manpower = true;
+        }
+      } else {
+        byKey.set(k, {
+          device_emp_code: String(m.device_emp_code).trim(),
+          original_machine_name: m.device_emp_name || '',
+          total_punches: 0,
+          first_punch_date: '',
+          last_punch_date: '',
+          mapped_worker_id: validWorkerId,
+          staff_code: m.staff_code || '',
+          worker_name: m.worker_name || '',
+          mobile: m.mobile || '',
+          designation: m.designation || '',
+          work_type: m.work_type || 'General',
+          daily_wage: Number(m.daily_wage || 0),
+          location_id: m.location_id,
+          location_name: m.location_name || '',
+          contract_id: m.contract_id,
+          work_order_number: m.work_order_number || '',
+          client_name: m.client_name || '',
+          is_saved_in_manpower: Boolean(validWorkerId),
+        });
+      }
+    }
+
+    let workers = Array.from(byKey.values());
+    const summary = {
+      total_machine_workers: workers.length,
+      saved_in_manpower: workers.filter((w) => w.is_saved_in_manpower).length,
+      not_saved_unmatched: workers.filter((w) => !w.is_saved_in_manpower).length,
+    };
+
+    if (statusFilter === 'unmatched' || statusFilter === 'unsaved') {
+      workers = workers.filter((w) => !w.is_saved_in_manpower);
+    } else if (statusFilter === 'saved' || statusFilter === 'mapped') {
+      workers = workers.filter((w) => w.is_saved_in_manpower);
+    }
+
+    if (filterContractId && Number.isInteger(filterContractId) && filterContractId > 0) {
+      workers = workers.filter((w) => !w.is_saved_in_manpower || w.contract_id === filterContractId);
+    }
+
+    if (search) {
+      workers = workers.filter(
+        (w) =>
+          w.device_emp_code.toLowerCase().includes(search) ||
+          w.original_machine_name.toLowerCase().includes(search) ||
+          w.worker_name.toLowerCase().includes(search) ||
+          w.staff_code.toLowerCase().includes(search) ||
+          w.work_order_number.toLowerCase().includes(search)
+      );
+    }
+
+    workers.sort((a, b) => {
+      if (a.is_saved_in_manpower !== b.is_saved_in_manpower) {
+        return a.is_saved_in_manpower ? 1 : -1;
+      }
+      return (b.last_punch_date || '').localeCompare(a.last_punch_date || '') || a.device_emp_code.localeCompare(b.device_emp_code);
+    });
+
+    const contracts = db
+      .prepare(
+        `SELECT c.id, c.location_id, c.work_order_number, c.client_name, c.status, l.name as location_name
+         FROM contracts c
+         JOIN locations l ON l.id = c.location_id
+         WHERE c.is_deleted = 0
+         ORDER BY CASE WHEN c.status = 'Active' THEN 0 ELSE 1 END, c.work_order_number ASC`
+      )
+      .all();
+
+    res.json({ summary, workers, contracts });
+  }
+);
+
+// Helper: save one punching machine worker into GK CMS Manpower table (Work Order-wise)
+function saveSingleMachineWorkerToManpower(input: {
+  device_emp_code: string;
+  name: string;
+  original_machine_name?: string;
+  contract_id: number;
+  designation?: string;
+  work_type?: string;
+  daily_wage?: number;
+  mobile?: string;
+  joining_date?: string;
+  remarks?: string;
+  actorId: number;
+  actorName: string;
+}):
+  | {
+      ok: true;
+      worker_id: number;
+      staff_code: string;
+      name: string;
+      original_machine_name: string;
+      contract_id: number;
+      location_id: number;
+      work_order_number: string;
+    }
+  | { ok: false; status: number; error: string } {
+  const empCode = String(input.device_emp_code || '').trim().slice(0, 64);
+  const cleanName = String(input.name || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+  const contractId = Number(input.contract_id);
+
+  if (!empCode) {
+    return { ok: false, status: 400, error: 'Punching machine Employee ID (device_emp_code) is required.' };
+  }
+  if (!cleanName || cleanName.length < 2) {
+    return { ok: false, status: 400, error: 'Worker name must be at least 2 characters.' };
+  }
+  if (!Number.isInteger(contractId) || contractId <= 0) {
+    return { ok: false, status: 400, error: 'Please select a valid Work Order.' };
+  }
+
+  const contract = db
+    .prepare(`SELECT id, location_id, work_order_number FROM contracts WHERE id = ? AND is_deleted = 0`)
+    .get(contractId) as { id: number; location_id: number; work_order_number: string } | undefined;
+  if (!contract) {
+    return { ok: false, status: 404, error: 'Selected Work Order not found.' };
+  }
+
+  const existingMapping = db
+    .prepare(
+      `SELECT m.worker_id, w.name as worker_name, w.staff_code
+       FROM biometric_employee_mappings m
+       JOIN workers w ON w.id = m.worker_id AND w.is_deleted = 0
+       WHERE LOWER(TRIM(m.device_emp_code)) = LOWER(TRIM(?)) AND m.is_active = 1
+       LIMIT 1`
+    )
+    .get(empCode) as { worker_id: number; worker_name: string; staff_code: string } | undefined;
+
+  if (existingMapping) {
+    return {
+      ok: false,
+      status: 409,
+      error: `Machine ID ${empCode} is already saved in Manpower as "${existingMapping.worker_name}" (${existingMapping.staff_code || `ID #${existingMapping.worker_id}`}). Use Rename / Edit WO instead.`,
+    };
+  }
+
+  const rawPunchRow = db
+    .prepare(
+      `SELECT
+         (SELECT rp.device_emp_name FROM biometric_raw_punches rp
+          WHERE LOWER(TRIM(rp.device_emp_code)) = LOWER(TRIM(?))
+            AND TRIM(COALESCE(rp.device_emp_name, '')) != ''
+          ORDER BY rp.id DESC LIMIT 1) as raw_name,
+         (SELECT MIN(rp2.punch_date) FROM biometric_raw_punches rp2
+          WHERE LOWER(TRIM(rp2.device_emp_code)) = LOWER(TRIM(?))) as first_date`
+    )
+    .get(empCode, empCode) as { raw_name: string | null; first_date: string | null } | undefined;
+
+  const originalMachineName =
+    String(rawPunchRow?.raw_name || input.original_machine_name || cleanName).trim().slice(0, 120);
+  const joiningDate =
+    input.joining_date && isValidIsoDate(input.joining_date)
+      ? input.joining_date
+      : rawPunchRow?.first_date && isValidIsoDate(rawPunchRow.first_date)
+      ? rawPunchRow.first_date
+      : new Date().toISOString().slice(0, 10);
+
+  const staffCode = generateNextStaffCode();
+  const designation = String(input.designation || 'Worker').trim().slice(0, 80);
+  const workType = String(input.work_type || 'General').trim().slice(0, 60);
+  const dailyWage = Math.max(0, Number(input.daily_wage) || 0);
+  const mobile = String(input.mobile || '').trim().slice(0, 20);
+  const nowIso = new Date().toISOString();
+
+  const newWorkerId = db.transaction(() => {
+    const insertRes = db
+      .prepare(
+        `INSERT INTO workers
+         (staff_code, name, designation, skill_category, mobile, daily_wage, location_id, contract_id, work_type, joining_date, is_active, created_by, updated_by)
+         VALUES (?, ?, ?, 'Unskilled', ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+      )
+      .run(
+        staffCode,
+        cleanName,
+        designation,
+        mobile,
+        dailyWage,
+        contract.location_id,
+        contract.id,
+        workType,
+        joiningDate,
+        input.actorId,
+        input.actorId
+      );
+
+    const workerId = Number(insertRes.lastInsertRowid);
+
+    db.prepare(
+      `INSERT INTO biometric_employee_mappings
+       (device_emp_code, device_emp_name, worker_id, is_active, notes, created_by, updated_by, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?, ?, datetime('now'))
+       ON CONFLICT(device_emp_code) DO UPDATE SET
+         device_emp_name = CASE WHEN TRIM(COALESCE(biometric_employee_mappings.device_emp_name, '')) != '' THEN biometric_employee_mappings.device_emp_name ELSE excluded.device_emp_name END,
+         worker_id = excluded.worker_id,
+         is_active = 1,
+         notes = excluded.notes,
+         updated_by = excluded.updated_by,
+         updated_at = datetime('now')`
+    ).run(
+      empCode,
+      originalMachineName,
+      workerId,
+      `Saved to Manpower under WO ${contract.work_order_number}`,
+      input.actorId,
+      input.actorId
+    );
+
+    // Link existing raw punches and manual assignments for this machine code to the newly created worker
+    db.prepare(
+      `UPDATE biometric_raw_punches SET worker_id = ? WHERE LOWER(TRIM(device_emp_code)) = LOWER(TRIM(?))`
+    ).run(workerId, empCode);
+
+    db.prepare(
+      `UPDATE biometric_attendance_assignments SET worker_id = ? WHERE LOWER(TRIM(device_emp_code)) = LOWER(TRIM(?)) AND worker_id IS NULL`
+    ).run(workerId, empCode);
+
+    db.prepare(
+      `INSERT INTO worker_identity_audit (
+         event_type, worker_id, staff_code, device_emp_code, original_machine_name,
+         old_worker_name, new_worker_name, old_worker_id, new_worker_id,
+         remarks, changed_by, changed_by_name, changed_at
+       ) VALUES ('MAP_MACHINE_WORKER', ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`
+    ).run(
+      workerId,
+      staffCode,
+      empCode,
+      originalMachineName,
+      originalMachineName,
+      cleanName,
+      workerId,
+      `${input.remarks || 'Saved Team Office punching machine worker to Manpower list'} (WO: ${contract.work_order_number})`.slice(0, 300),
+      input.actorId,
+      input.actorName,
+      nowIso
+    );
+
+    return workerId;
+  })();
+
+  // Sync recent raw punches for this newly saved worker into the Attendance Register under this Work Order
+  try {
+    const cfg = getDeviceConfigRow();
+    const toDate = new Date().toISOString().slice(0, 10);
+    const d90 = new Date(Date.now() - 90 * 86400 * 1000).toISOString().slice(0, 10);
+    const calc = calculateDailyAttendanceFromRawPunches(d90, toDate, cfg).filter(
+      (r) => r.device_emp_code.trim().toLowerCase() === empCode.toLowerCase()
+    );
+    if (calc.length > 0) {
+      postCalculatedToAttendanceRegister(calc, cfg, input.actorId);
+    }
+  } catch {
+    // Do not fail worker creation if attendance sync encounters an edge case
+  }
+
+  return {
+    ok: true,
+    worker_id: newWorkerId,
+    staff_code: staffCode,
+    name: cleanName,
+    original_machine_name: originalMachineName,
+    contract_id: contract.id,
+    location_id: contract.location_id,
+    work_order_number: contract.work_order_number,
+  };
+}
+
+// ============================================================================
+// 10. POST /api/biometric/save-to-manpower — Save Single Machine Worker to Manpower (WO-wise + Rename)
+// ============================================================================
+biometricWorkOrderAssignmentsRouter.post(
+  '/biometric/save-to-manpower',
+  requireAuth,
+  requireRole('admin'),
+  async (req: AuthedRequest, res) => {
+    const b = (req.body || {}) as Record<string, unknown>;
+    const actorName = req.user!.full_name || req.user!.email;
+
+    const result = saveSingleMachineWorkerToManpower({
+      device_emp_code: String(b.device_emp_code || ''),
+      name: String(b.name || ''),
+      original_machine_name: b.original_machine_name ? String(b.original_machine_name) : undefined,
+      contract_id: Number(b.contract_id),
+      designation: b.designation ? String(b.designation) : undefined,
+      work_type: b.work_type ? String(b.work_type) : undefined,
+      daily_wage: b.daily_wage !== undefined ? Number(b.daily_wage) : 0,
+      mobile: b.mobile ? String(b.mobile) : '',
+      joining_date: b.joining_date ? String(b.joining_date) : undefined,
+      remarks: b.remarks ? String(b.remarks) : undefined,
+      actorId: req.user!.id,
+      actorName,
+    });
+
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    checkpointDatabase();
+    void persistNowToCloudSql({ snapshotType: 'live', actorEmail: req.user!.email }).catch(() => {});
+
+    logActivity(
+      req.user,
+      'SAVE_MACHINE_WORKER_TO_MANPOWER',
+      'Manpower',
+      result.worker_id,
+      `Saved machine worker ${b.device_emp_code} ("${result.original_machine_name}") to Manpower as "${result.name}" (${result.staff_code}) under WO ${result.work_order_number}`
+    );
+
+    res.status(201).json({ ok: true, worker: result });
+  }
+);
+
+// ============================================================================
+// 11. POST /api/biometric/save-to-manpower/bulk — Bulk Save Machine Workers under a Work Order
+// ============================================================================
+biometricWorkOrderAssignmentsRouter.post(
+  '/biometric/save-to-manpower/bulk',
+  requireAuth,
+  requireRole('admin'),
+  async (req: AuthedRequest, res) => {
+    const b = (req.body || {}) as Record<string, unknown>;
+    const contractId = Number(b.contract_id);
+    const items = Array.isArray(b.workers) ? (b.workers as Array<Record<string, unknown>>) : [];
+    const defaultDesignation = b.designation ? String(b.designation) : 'Worker';
+    const defaultWorkType = b.work_type ? String(b.work_type) : 'General';
+    const defaultDailyWage = b.daily_wage !== undefined ? Number(b.daily_wage) : 0;
+
+    if (!Number.isInteger(contractId) || contractId <= 0) {
+      res.status(400).json({ error: 'Please select a valid Work Order.' });
+      return;
+    }
+    if (items.length === 0) {
+      res.status(400).json({ error: 'Select at least one punching machine worker to save.' });
+      return;
+    }
+
+    const actorName = req.user!.full_name || req.user!.email;
+    const saved: Array<Record<string, unknown>> = [];
+    const skipped: Array<{ device_emp_code: string; reason: string }> = [];
+
+    for (const item of items) {
+      const empCode = String(item.device_emp_code || '').trim();
+      const name = String(item.name || item.original_machine_name || empCode).trim();
+      const r = saveSingleMachineWorkerToManpower({
+        device_emp_code: empCode,
+        name,
+        original_machine_name: item.original_machine_name ? String(item.original_machine_name) : undefined,
+        contract_id: contractId,
+        designation: item.designation ? String(item.designation) : defaultDesignation,
+        work_type: item.work_type ? String(item.work_type) : defaultWorkType,
+        daily_wage: item.daily_wage !== undefined ? Number(item.daily_wage) : defaultDailyWage,
+        mobile: item.mobile ? String(item.mobile) : '',
+        actorId: req.user!.id,
+        actorName,
+      });
+      if (r.ok) {
+        saved.push(r);
+      } else {
+        skipped.push({ device_emp_code: empCode, reason: r.error });
+      }
+    }
+
+    if (saved.length > 0) {
+      checkpointDatabase();
+      void persistNowToCloudSql({ snapshotType: 'live', actorEmail: req.user!.email }).catch(() => {});
+      logActivity(
+        req.user,
+        'BULK_SAVE_MACHINE_WORKERS_TO_MANPOWER',
+        'Manpower',
+        contractId,
+        `Bulk saved ${saved.length} punching machine worker(s) to Manpower under WO #${contractId}`
+      );
+    }
+
+    res.json({
+      ok: true,
+      saved_count: saved.length,
+      skipped_count: skipped.length,
+      saved_workers: saved,
+      skipped,
+    });
+  }
+);
+
 

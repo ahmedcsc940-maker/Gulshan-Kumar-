@@ -311,13 +311,27 @@ export function runAutoAttendanceForDateRange(params: {
   );
 
   const bioPunchesStmt = db.prepare(
-    `SELECT rp.punch_timestamp, rp.punch_date, rp.punch_time, rp.punch_direction, rp.device_emp_code
-     FROM biometric_raw_punches rp
-     LEFT JOIN biometric_employee_mappings m
-       ON LOWER(TRIM(m.device_emp_code)) = LOWER(TRIM(rp.device_emp_code)) AND m.is_active = 1
-     WHERE COALESCE(m.worker_id, rp.worker_id) = ?
-       AND rp.punch_date >= ? AND rp.punch_date <= ?
-     ORDER BY rp.punch_timestamp ASC`
+    `SELECT punch_timestamp, punch_date, punch_time, punch_direction, device_emp_code
+     FROM (
+       SELECT rp.punch_timestamp, rp.punch_date, rp.punch_time, rp.punch_direction, rp.device_emp_code
+       FROM biometric_raw_punches rp
+       LEFT JOIN biometric_employee_mappings m
+         ON LOWER(TRIM(m.device_emp_code)) = LOWER(TRIM(rp.device_emp_code)) AND m.is_active = 1
+       WHERE COALESCE(m.worker_id, rp.worker_id) = ?
+         AND rp.punch_date >= ? AND rp.punch_date <= ?
+       UNION ALL
+       SELECT mp.punch_timestamp, mp.punch_date, mp.punch_time, mp.punch_direction,
+              COALESCE(NULLIF(TRIM(mp.device_emp_code), ''), 'W-' || mp.worker_id) as device_emp_code
+       FROM biometric_manual_punches mp
+       LEFT JOIN biometric_employee_mappings m2
+         ON LOWER(TRIM(m2.device_emp_code)) = LOWER(TRIM(mp.device_emp_code))
+         AND TRIM(COALESCE(mp.device_emp_code, '')) != ''
+         AND m2.is_active = 1
+       WHERE mp.is_active = 1
+         AND COALESCE(m2.worker_id, mp.worker_id) = ?
+         AND mp.punch_date >= ? AND mp.punch_date <= ?
+     )
+     ORDER BY punch_timestamp ASC`
   );
 
   const selfiePunchesStmt = db.prepare(
@@ -362,7 +376,7 @@ export function runAutoAttendanceForDateRange(params: {
       const combined: Array<{ ts: string; date: string; time: string; ms: number; src: 'Biometric' | 'Selfie'; ref: string }> = [];
 
       if (rules.biometric_enabled) {
-        const bRows = bioPunchesStmt.all(w.id, fromDate, queryToDate) as Array<{
+        const bRows = bioPunchesStmt.all(w.id, fromDate, queryToDate, w.id, fromDate, queryToDate) as Array<{
           punch_timestamp: string;
           punch_date: string;
           punch_time: string;
@@ -910,9 +924,16 @@ attendanceSuiteRouter.delete('/attendance-suite/policies/:id', requireAuth, requ
 // 3. MASTER -> EMPLOYEE MASTER & EMPLOYEE CONFIGURATION (Admin-only)
 // ============================================================================
 
-attendanceSuiteRouter.get('/attendance-suite/employee-configs', requireAuth, requireRole('admin'), (_req: AuthedRequest, res) => {
+attendanceSuiteRouter.get('/attendance-suite/employee-configs', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
   const defaultShift = getDefaultShift();
   const defaultPolicy = getDefaultPolicy();
+  const contractId = req.query.contract_id ? Number(req.query.contract_id) : null;
+  const extraParams: unknown[] = [];
+  let extraWhere = '';
+  if (contractId && Number.isInteger(contractId) && contractId > 0) {
+    extraWhere += ' AND w.contract_id = ?';
+    extraParams.push(contractId);
+  }
 
   const employees = db
     .prepare(
@@ -944,10 +965,10 @@ attendanceSuiteRouter.get('/attendance-suite/employee-configs', requireAuth, req
        LEFT JOIN employee_attendance_configs ec ON ec.worker_id = w.id
        LEFT JOIN attendance_shifts s ON s.id = ec.shift_id
        LEFT JOIN attendance_policies p ON p.id = ec.policy_id
-       WHERE w.is_deleted = 0
+       WHERE w.is_deleted = 0${extraWhere}
        ORDER BY w.is_active DESC, w.name ASC`
     )
-    .all(defaultShift?.shift_name || 'General Shift', defaultPolicy?.policy_name || 'Standard Site Policy');
+    .all(defaultShift?.shift_name || 'General Shift', defaultPolicy?.policy_name || 'Standard Site Policy', ...extraParams);
 
   const shifts = db.prepare(`SELECT * FROM attendance_shifts WHERE is_active = 1 ORDER BY is_default DESC, shift_code ASC`).all();
   const policies = db.prepare(`SELECT * FROM attendance_policies WHERE is_active = 1 ORDER BY is_default DESC, policy_code ASC`).all();
@@ -1113,6 +1134,7 @@ attendanceSuiteRouter.get('/attendance-suite/selfie-punches', requireAuth, (req:
   const date = typeof req.query.date === 'string' && isValidIsoDate(req.query.date) ? req.query.date : '';
   const fromDate = typeof req.query.from_date === 'string' && isValidIsoDate(req.query.from_date) ? req.query.from_date : '';
   const toDate = typeof req.query.to_date === 'string' && isValidIsoDate(req.query.to_date) ? req.query.to_date : '';
+  const contractId = req.query.contract_id ? Number(req.query.contract_id) : null;
 
   const params: unknown[] = [];
   let where = '1=1';
@@ -1126,6 +1148,11 @@ attendanceSuiteRouter.get('/attendance-suite/selfie-punches', requireAuth, (req:
     params.push(user.worker_id);
   } else if (user.role === 'manager') {
     where += ' AND ' + buildWorkOrderScopeSql(user, 'w.contract_id', params);
+  }
+
+  if (contractId && Number.isInteger(contractId) && contractId > 0 && user.role !== 'staff') {
+    where += ' AND w.contract_id = ?';
+    params.push(contractId);
   }
 
   if (date) {
@@ -1166,6 +1193,10 @@ attendanceSuiteRouter.get('/attendance-suite/selfie-punches', requireAuth, (req:
     wParams.push(user.worker_id || -1);
   } else if (user.role === 'manager') {
     wWhere += ' AND ' + buildWorkOrderScopeSql(user, 'w.contract_id', wParams);
+  }
+  if (contractId && Number.isInteger(contractId) && contractId > 0 && user.role !== 'staff') {
+    wWhere += ' AND w.contract_id = ?';
+    wParams.push(contractId);
   }
 
   const eligibleWorkers = db
@@ -1439,6 +1470,14 @@ interface DailyReportRow {
   is_duplicate_record: boolean;
   discrepancy_reasons: string[];
   has_synced_app_record: boolean;
+  has_admin_manual_punch?: boolean;
+  admin_manual_punches?: Array<{
+    id: number;
+    punch_time: string;
+    punch_direction: string;
+    reason: string;
+    created_by_name: string;
+  }>;
 }
 
 attendanceSuiteRouter.get('/attendance-suite/reports/daily', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
@@ -1530,16 +1569,32 @@ attendanceSuiteRouter.get('/attendance-suite/reports/daily', requireAuth, requir
     )
     .all(defaultShift?.shift_name || 'General Shift', date) as Array<Record<string, unknown>>;
 
-  // 2. Load ALL Team Office machine raw punches for this date (including unmapped workers!)
+  // 2. Load ALL Team Office machine raw punches + Admin manual punches for this date
   const rawPunches = db
     .prepare(
-      `SELECT id, device_emp_code, device_emp_name, worker_id, punch_date, punch_time, punch_timestamp,
-              punch_direction, device_serial, source_type
-       FROM biometric_raw_punches
-       WHERE punch_date = ?
-       ORDER BY LOWER(TRIM(device_emp_code)) ASC, punch_timestamp ASC, id ASC`
+      `SELECT * FROM (
+         SELECT id, device_emp_code, device_emp_name, worker_id, punch_date, punch_time, punch_timestamp,
+                punch_direction, device_serial, source_type,
+                0 as is_manual_punch, NULL as manual_punch_id, '' as manual_reason, '' as manual_created_by_name
+         FROM biometric_raw_punches
+         WHERE punch_date = ?
+         UNION ALL
+         SELECT (100000000 + mp.id) as id,
+                COALESCE(
+                  NULLIF(TRIM(mp.device_emp_code), ''),
+                  (SELECT m2.device_emp_code FROM biometric_employee_mappings m2 WHERE m2.worker_id = mp.worker_id AND m2.is_active = 1 ORDER BY m2.id DESC LIMIT 1),
+                  CASE WHEN mp.worker_id IS NOT NULL THEN 'W-' || mp.worker_id ELSE '' END
+                ) as device_emp_code,
+                COALESCE(NULLIF(TRIM(mp.worker_name), ''), '') as device_emp_name,
+                mp.worker_id, mp.punch_date, mp.punch_time, mp.punch_timestamp,
+                mp.punch_direction, 'ADMIN-MANUAL' as device_serial, 'admin_manual_punch' as source_type,
+                1 as is_manual_punch, mp.id as manual_punch_id, mp.reason as manual_reason, mp.created_by_name as manual_created_by_name
+         FROM biometric_manual_punches mp
+         WHERE mp.is_active = 1 AND mp.punch_date = ?
+       ) AS combined_punches
+       ORDER BY device_emp_code COLLATE NOCASE ASC, punch_timestamp ASC, id ASC`
     )
-    .all(date) as Array<{
+    .all(date, date) as Array<{
     id: number;
     device_emp_code: string;
     device_emp_name: string;
@@ -1550,6 +1605,10 @@ attendanceSuiteRouter.get('/attendance-suite/reports/daily', requireAuth, requir
     punch_direction: string;
     device_serial: string;
     source_type: string;
+    is_manual_punch: number;
+    manual_punch_id: number | null;
+    manual_reason: string;
+    manual_created_by_name: string;
   }>;
 
   // Load active mappings + date-wise assignments for fast lookup
@@ -1718,17 +1777,41 @@ attendanceSuiteRouter.get('/attendance-suite/reports/daily', requireAuth, requir
         ? 'Worker Default'
         : 'Unassigned';
 
+    const manualPunchItems = sorted
+      .filter((p) => p.is_manual_punch === 1 && p.manual_punch_id)
+      .map((p) => ({
+        id: Number(p.manual_punch_id),
+        punch_time: String(p.punch_time || '').slice(0, 5),
+        punch_direction: String(p.punch_direction || 'OUT'),
+        reason: p.manual_reason || '',
+        created_by_name: p.manual_created_by_name || 'Admin',
+      }));
+    const hasManualPunch = manualPunchItems.length > 0;
+    const rawMachineOnly = sorted.filter((p) => p.is_manual_punch !== 1);
+    const resolvedOriginalMachineName =
+      [...rawMachineOnly].reverse().find((p) => String(p.device_emp_name || '').trim())?.device_emp_name?.trim() ||
+      originalMachineName;
+
+    const effWorkerId = workerId ?? sorted.find((p) => p.worker_id)?.worker_id ?? null;
+    const effUnmatched = !effWorkerId;
+
     const machineRow: DailyReportRow = {
       row_key: `machine:${empKey}:${date}`,
       date,
       record_origin: 'machine',
       source_code: 'machine',
-      source_label: hasSyncedApp ? 'Team Office Machine (Synced)' : 'Team Office Machine',
-      worker_id: workerId,
+      source_label: hasManualPunch
+        ? rawMachineOnly.length > 0
+          ? 'Team Office + Admin Punch'
+          : 'Admin Manual Punch'
+        : hasSyncedApp
+          ? 'Team Office Machine (Synced)'
+          : 'Team Office Machine',
+      worker_id: effWorkerId,
       staff_code: mapped?.staff_code || '',
       device_emp_code: empCode,
-      worker_name: mapped?.worker_name || originalMachineName || empCode,
-      original_machine_name: originalMachineName,
+      worker_name: mapped?.worker_name || resolvedOriginalMachineName || empCode,
+      original_machine_name: resolvedOriginalMachineName,
       work_type: mapped?.work_type || 'Biometric',
       location_id: effLocationId,
       location_name: effLocationName,
@@ -1744,18 +1827,26 @@ attendanceSuiteRouter.get('/attendance-suite/reports/daily', requireAuth, requir
       late_minutes: lateMinutes,
       working_hours: workingHours,
       overtime_hours: overtimeHours,
-      attendance_source: 'Team Office Machine',
-      remarks: assign?.remarks || (isMissingPunch ? 'Missing Out/In punch' : ''),
+      attendance_source: hasManualPunch ? 'Team Office + Admin Punch' : 'Team Office Machine',
+      remarks:
+        assign?.remarks ||
+        (hasManualPunch
+          ? `Admin punch (${manualPunchItems.map((m) => `${m.punch_direction} ${m.punch_time}`).join(', ')})`
+          : isMissingPunch
+            ? 'Missing Out/In punch'
+            : ''),
       is_missing_punch: isMissingPunch,
-      is_unmatched_worker: isUnmatched,
+      is_unmatched_worker: effUnmatched,
       is_conflicting_attendance: isConflicting,
       is_duplicate_record: duplicatePunchCount > 0 || (hasSeparateApp && !isConflicting),
       discrepancy_reasons: reasons,
       has_synced_app_record: hasSyncedApp,
+      has_admin_manual_punch: hasManualPunch,
+      admin_manual_punches: manualPunchItems,
     };
 
     machineRows.push(machineRow);
-    if (workerId) machineRowByWorkerId.set(workerId, machineRow);
+    if (effWorkerId) machineRowByWorkerId.set(effWorkerId, machineRow);
   }
 
   // Build Current App Rows
@@ -2035,6 +2126,13 @@ attendanceSuiteRouter.get('/attendance-suite/reports/location', requireAuth, req
   const today = new Date().toISOString().slice(0, 10);
   const fromDate = typeof req.query.from_date === 'string' && isValidIsoDate(req.query.from_date) ? req.query.from_date : `${today.slice(0, 7)}-01`;
   const toDate = typeof req.query.to_date === 'string' && isValidIsoDate(req.query.to_date) ? req.query.to_date : today;
+  const contractId = req.query.contract_id ? Number(req.query.contract_id) : null;
+  const params: unknown[] = [fromDate, toDate];
+  let extraWhere = '1=1';
+  if (contractId && Number.isInteger(contractId) && contractId > 0) {
+    extraWhere += ' AND c.id = ?';
+    params.push(contractId);
+  }
 
   const rows = db
     .prepare(
@@ -2053,10 +2151,11 @@ attendanceSuiteRouter.get('/attendance-suite/reports/location', requireAuth, req
        LEFT JOIN workers w ON w.location_id = l.id AND w.is_active = 1
        LEFT JOIN contracts c ON c.id = w.contract_id
        LEFT JOIN attendance a ON a.worker_id = w.id AND a.attendance_date >= ? AND a.attendance_date <= ?
+       WHERE ${extraWhere}
        GROUP BY l.id, COALESCE(c.id, 0)
        ORDER BY l.name ASC, work_order_number ASC`
     )
-    .all(fromDate, toDate);
+    .all(...params);
 
   res.json({ from_date: fromDate, to_date: toDate, rows });
 });
@@ -2066,6 +2165,7 @@ attendanceSuiteRouter.get('/attendance-suite/reports/leave', requireAuth, requir
   const fromDate = typeof req.query.from_date === 'string' && isValidIsoDate(req.query.from_date) ? req.query.from_date : '';
   const toDate = typeof req.query.to_date === 'string' && isValidIsoDate(req.query.to_date) ? req.query.to_date : '';
   const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+  const contractId = req.query.contract_id ? Number(req.query.contract_id) : null;
 
   const params: unknown[] = [];
   let where = 'lr.is_deleted = 0';
@@ -2080,6 +2180,10 @@ attendanceSuiteRouter.get('/attendance-suite/reports/leave', requireAuth, requir
   if (['Pending', 'Approved', 'Rejected', 'Cancelled'].includes(status)) {
     where += ' AND lr.status = ?';
     params.push(status);
+  }
+  if (contractId && Number.isInteger(contractId) && contractId > 0) {
+    where += ' AND w.contract_id = ?';
+    params.push(contractId);
   }
 
   const rows = db
@@ -2185,12 +2289,17 @@ attendanceSuiteRouter.get('/attendance-suite/reports/salary', requireAuth, requi
 attendanceSuiteRouter.get('/attendance-suite/reports/yearly', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
   const year = typeof req.query.year === 'string' && /^\d{4}$/.test(req.query.year) ? req.query.year : new Date().toISOString().slice(0, 4);
   const locationId = req.query.location_id ? Number(req.query.location_id) : null;
+  const contractId = req.query.contract_id ? Number(req.query.contract_id) : null;
 
   const params: unknown[] = [year];
   let where = 'substr(a.attendance_date, 1, 4) = ?';
   if (locationId) {
     where += ' AND a.location_id = ?';
     params.push(locationId);
+  }
+  if (contractId && Number.isInteger(contractId) && contractId > 0) {
+    where += ' AND COALESCE(a.contract_id, w.contract_id) = ?';
+    params.push(contractId);
   }
 
   const monthlyTotals = db
@@ -2205,6 +2314,7 @@ attendanceSuiteRouter.get('/attendance-suite/reports/yearly', requireAuth, requi
               ROUND(SUM(COALESCE(a.overtime_hours, 0)), 2) as total_overtime_hours,
               ROUND(SUM(CASE WHEN a.status = 'Present' THEN a.wage_snapshot WHEN a.status = 'Half-Day' THEN a.wage_snapshot * 0.5 ELSE 0 END), 2) as earned_wages
        FROM attendance a
+       JOIN workers w ON w.id = a.worker_id
        WHERE ${where}
        GROUP BY substr(a.attendance_date, 1, 7)
        ORDER BY month ASC`
@@ -2216,6 +2326,10 @@ attendanceSuiteRouter.get('/attendance-suite/reports/yearly', requireAuth, requi
   if (locationId) {
     workerWhere += ' AND w.location_id = ?';
     workerYearParams.push(locationId);
+  }
+  if (contractId && Number.isInteger(contractId) && contractId > 0) {
+    workerWhere += ' AND w.contract_id = ?';
+    workerYearParams.push(contractId);
   }
 
   const workerTotals = db

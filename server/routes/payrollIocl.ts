@@ -1967,6 +1967,12 @@ payrollIoclRouter.get('/iocl-forms/preview', requireAuth, requireRole('admin', '
 
 payrollIoclRouter.get('/iocl-forms/history', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
   const scope = workOrderScopeSql(req, 's.contract_id');
+  const params: unknown[] = [...scope.params];
+  let extra = '';
+  if (req.query.contract_id && Number(req.query.contract_id) > 0) {
+    extra += ' AND s.contract_id = ?';
+    params.push(Number(req.query.contract_id));
+  }
   const submissions = db
     .prepare(
       `SELECT s.*, l.name as location_name, c.work_order_number,
@@ -1978,10 +1984,10 @@ payrollIoclRouter.get('/iocl-forms/history', requireAuth, requireRole('admin', '
        LEFT JOIN users cu ON cu.id = s.created_by
        LEFT JOIN users fu ON fu.id = s.confirmed_by
        LEFT JOIN files f ON f.id = s.template_file_id AND f.is_deleted = 0
-       WHERE COALESCE(s.is_deleted, 0) = 0 AND ${scope.clause}
+       WHERE COALESCE(s.is_deleted, 0) = 0 AND ${scope.clause}${extra}
        ORDER BY s.created_at DESC LIMIT 80`
     )
-    .all(...scope.params);
+    .all(...params);
 
   const templates = db
     .prepare(

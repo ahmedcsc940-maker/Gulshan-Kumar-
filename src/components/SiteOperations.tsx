@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Pencil, Plus, Trash2 } from 'lucide-react';
 import { apiFetch, computeClearFields, type AuthUser } from '../lib/api';
+import { useActiveWorkOrder } from '../lib/workOrderContext';
 import { MaterialStockOverview } from './MaterialStockOverview';
 import { exportStructuredReport, formatINR, formatINRPlain, TODAY_ISO } from '../lib/exportUtils';
 import {
@@ -51,6 +52,7 @@ interface PaintingRow {
 }
 
 export function PaintingModule({ isAdmin = false }: { isAdmin?: boolean }) {
+  const { activeContract, activeContractId } = useActiveWorkOrder();
   const [records, setRecords] = useState<PaintingRow[]>([]);
   const [locations, setLocations] = useState<LocOpt[]>([]);
   const [contracts, setContracts] = useState<ConOpt[]>([]);
@@ -260,11 +262,17 @@ export function PaintingModule({ isAdmin = false }: { isAdmin?: boolean }) {
               type="button"
               onClick={() => {
                 setEditing(null);
-                const defaultLoc = locations[0] ? String(locations[0].id) : '';
-                const defaultCon = contracts.find((c) => !defaultLoc || c.location_id === Number(defaultLoc));
+                const defaultLoc = activeContract
+                  ? String(activeContract.location_id)
+                  : locations[0]
+                  ? String(locations[0].id)
+                  : '';
+                const defaultCon = activeContractId
+                  ? contracts.find((c) => String(c.id) === activeContractId)
+                  : contracts.find((c) => !defaultLoc || c.location_id === Number(defaultLoc));
                 setForm({
                   location_id: defaultLoc,
-                  contract_id: defaultCon ? String(defaultCon.id) : '',
+                  contract_id: activeContractId || (defaultCon ? String(defaultCon.id) : ''),
                   work_date: TODAY_ISO(),
                   work_description: '',
                   measurement_details: '',
@@ -573,6 +581,7 @@ interface ScaffoldingInv {
 }
 
 export function ScaffoldingModule({ isAdmin = false }: { isAdmin?: boolean }) {
+  const { activeContract, activeContractId } = useActiveWorkOrder();
   const [records, setRecords] = useState<ScaffoldingRow[]>([]);
   const [inventory, setInventory] = useState<ScaffoldingInv[]>([]);
   const [locations, setLocations] = useState<LocOpt[]>([]);
@@ -711,11 +720,17 @@ export function ScaffoldingModule({ isAdmin = false }: { isAdmin?: boolean }) {
             type="button"
             onClick={() => {
               setEditing(null);
-              const locId = locations[0] ? String(locations[0].id) : '';
-              const con = contracts.find((c) => !locId || c.location_id === Number(locId));
+              const locId = activeContract
+                ? String(activeContract.location_id)
+                : locations[0]
+                ? String(locations[0].id)
+                : '';
+              const con = activeContractId
+                ? contracts.find((c) => String(c.id) === activeContractId)
+                : contracts.find((c) => !locId || c.location_id === Number(locId));
               setForm({
                 location_id: locId,
-                contract_id: con ? String(con.id) : '',
+                contract_id: activeContractId || (con ? String(con.id) : ''),
                 record_date: TODAY_ISO(),
                 record_type: 'Issue',
                 material_name: '',
@@ -1087,6 +1102,7 @@ interface MaterialFinancials {
 }
 
 export function MaterialsModule({ isAdmin = false, user }: { isAdmin?: boolean; user?: AuthUser }) {
+  const { activeContract, activeContractId } = useActiveWorkOrder();
   const [records, setRecords] = useState<MaterialRow[]>([]);
   const [stock, setStock] = useState<StockRow[]>([]);
   const [financials, setFinancials] = useState<MaterialFinancials>({
@@ -1281,14 +1297,15 @@ export function MaterialsModule({ isAdmin = false, user }: { isAdmin?: boolean; 
             onClick={() => {
               setEditing(null);
               setForm({
-                location_id:
-                  !isAdmin && contracts[0]
+                location_id: activeContract
+                  ? String(activeContract.location_id)
+                  : !isAdmin && contracts[0]
                     ? String(contracts[0].location_id)
                     : locations[0]
                       ? String(locations[0].id)
                       : '',
                 destination_location_id: locations[1] ? String(locations[1].id) : '',
-                contract_id: !isAdmin && contracts[0] ? String(contracts[0].id) : '',
+                contract_id: activeContractId || (!isAdmin && contracts[0] ? String(contracts[0].id) : ''),
                 entry_type: 'Inward',
                 description: '',
                 quantity: '',

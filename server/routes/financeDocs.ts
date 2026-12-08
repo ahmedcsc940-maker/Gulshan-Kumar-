@@ -1497,6 +1497,7 @@ financeDocsRouter.post('/bank-statements/commit', requireAuth, requireRole('admi
 financeDocsRouter.get('/bank-statements', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
   const isAdmin = req.user!.role === 'admin';
   const woIds = isAdmin ? [] : getUserWorkOrderIds(req.user!.id);
+  const filterContractId = req.query.contract_id ? Number(req.query.contract_id) : null;
 
   let uploadWhere = 'bu.is_deleted = 0';
   const uploadParams: unknown[] = [];
@@ -1508,11 +1509,22 @@ financeDocsRouter.get('/bank-statements', requireAuth, requireRole('admin', 'man
       res.json({ uploads: [], transactions: [] });
       return;
     }
+    if (filterContractId && !woIds.includes(filterContractId)) {
+      res.json({ uploads: [], transactions: [] });
+      return;
+    }
     const ph = woIds.map(() => '?').join(',');
     uploadWhere += ` AND (bu.uploaded_by = ? OR EXISTS (SELECT 1 FROM bank_transactions bt2 WHERE bt2.upload_id = bu.id AND bt2.contract_id IN (${ph})))`;
     uploadParams.push(req.user!.id, ...woIds);
     txWhere += ` AND bt.contract_id IN (${ph})`;
     txParams.push(...woIds);
+  }
+
+  if (filterContractId && Number.isInteger(filterContractId) && filterContractId > 0) {
+    txWhere += ' AND bt.contract_id = ?';
+    txParams.push(filterContractId);
+    uploadWhere += ' AND EXISTS (SELECT 1 FROM bank_transactions bt3 WHERE bt3.upload_id = bu.id AND bt3.contract_id = ?)';
+    uploadParams.push(filterContractId);
   }
 
   const uploads = db
@@ -1861,6 +1873,16 @@ const VALID_RA_STATUSES = [
 
 financeDocsRouter.get('/ra-bills', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
   const scope = workOrderScopeSql(req, 'rb.contract_id');
+  const params: unknown[] = [...scope.params];
+  let extra = '';
+  if (req.query.contract_id && Number(req.query.contract_id) > 0) {
+    extra += ' AND rb.contract_id = ?';
+    params.push(Number(req.query.contract_id));
+  }
+  if (req.query.location_id && Number(req.query.location_id) > 0) {
+    extra += ' AND rb.location_id = ?';
+    params.push(Number(req.query.location_id));
+  }
   const bills = db
     .prepare(
       `SELECT rb.*, c.work_order_number, c.client_name, l.name as location_name,
@@ -1873,10 +1895,10 @@ financeDocsRouter.get('/ra-bills', requireAuth, requireRole('admin', 'manager'),
        LEFT JOIN files f ON f.id = rb.file_id
        LEFT JOIN users u ON u.id = rb.created_by
        LEFT JOIN users au ON au.id = rb.approved_by
-       WHERE rb.is_deleted = 0 AND ${scope.clause}
+       WHERE rb.is_deleted = 0 AND ${scope.clause}${extra}
        ORDER BY rb.submission_date DESC, rb.id DESC`
     )
-    .all(...scope.params) as Array<{
+    .all(...params) as Array<{
     id: number;
     bill_amount: number;
     approved_amount: number;
@@ -2671,19 +2693,30 @@ financeDocsRouter.get('/worker-documents', requireAuth, (req: AuthedRequest, res
 
   const scope = workOrderScopeSql(req, 'w.contract_id');
   const params: unknown[] = [...scope.params];
+  const workerParams: unknown[] = [...scope.params];
   let extra = '';
+  let workerExtra = '';
   if (req.query.worker_id) {
     extra += ' AND wd.worker_id = ?';
     params.push(Number(req.query.worker_id));
   }
+  if (req.query.contract_id && Number(req.query.contract_id) > 0) {
+    const cid = Number(req.query.contract_id);
+    extra += ' AND w.contract_id = ?';
+    params.push(cid);
+    workerExtra += ' AND w.contract_id = ?';
+    workerParams.push(cid);
+  }
 
   const documents = db
     .prepare(
-      `SELECT wd.*, w.name as worker_name, w.staff_code, w.mobile as worker_mobile, l.name as location_name,
+      `SELECT wd.*, w.name as worker_name, w.staff_code, w.mobile as worker_mobile, w.contract_id,
+              COALESCE(c.work_order_number, '') as work_order_number, l.name as location_name,
               f.original_name, f.size_bytes, f.mime_type, u.full_name as uploaded_by_name
        FROM worker_documents wd
        JOIN workers w ON w.id = wd.worker_id
        JOIN locations l ON l.id = w.location_id
+       LEFT JOIN contracts c ON c.id = w.contract_id
        JOIN files f ON f.id = wd.file_id
        LEFT JOIN users u ON u.id = wd.uploaded_by
        WHERE ${scope.clause} AND wd.is_deleted = 0 AND f.is_deleted = 0${extra}
@@ -2693,13 +2726,14 @@ financeDocsRouter.get('/worker-documents', requireAuth, (req: AuthedRequest, res
 
   const workers = db
     .prepare(
-      `SELECT w.id, w.name, w.staff_code, w.mobile, l.name as location_name
+      `SELECT w.id, w.name, w.staff_code, w.mobile, w.contract_id, COALESCE(c.work_order_number, '') as work_order_number, l.name as location_name
        FROM workers w
        JOIN locations l ON l.id = w.location_id
-       WHERE ${scope.clause} AND w.is_active = 1
+       LEFT JOIN contracts c ON c.id = w.contract_id
+       WHERE ${scope.clause} AND w.is_active = 1 AND w.is_deleted = 0${workerExtra}
        ORDER BY w.name ASC`
     )
-    .all(...scope.params) as Array<{ id: number; name: string; staff_code: string; mobile: string; location_name: string }>;
+    .all(...workerParams) as Array<{ id: number; name: string; staff_code: string; mobile: string; location_name: string }>;
 
   const today = new Date().toISOString().slice(0, 10);
   const in30Days = new Date(Date.now() + 30 * 86400 * 1000).toISOString().slice(0, 10);
@@ -2986,27 +3020,44 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
   }
 
   const isAdmin = user.role === 'admin';
-  const woIds = isAdmin ? null : getUserWorkOrderIds(user.id);
+  const assignedWoIds = isAdmin ? null : getUserWorkOrderIds(user.id);
+  const rawFilterContractId = req.query.contract_id ? Number(req.query.contract_id) : null;
+  const filterContractId =
+    rawFilterContractId && Number.isInteger(rawFilterContractId) && rawFilterContractId > 0 ? rawFilterContractId : null;
+
+  let effectiveWoIds: number[] | null = assignedWoIds;
+  if (filterContractId) {
+    if (isAdmin) {
+      effectiveWoIds = [filterContractId];
+    } else if (assignedWoIds && assignedWoIds.includes(filterContractId)) {
+      effectiveWoIds = [filterContractId];
+    } else {
+      effectiveWoIds = [];
+    }
+  }
+
   const woIn = (col: string) => {
-    if (isAdmin) return { clause: '1=1', params: [] as unknown[] };
-    if (!woIds || woIds.length === 0) return { clause: '1=0', params: [] as unknown[] };
-    return { clause: `${col} IN (${woIds.map(() => '?').join(',')})`, params: [...woIds] };
+    if (effectiveWoIds === null) return { clause: '1=1', params: [] as unknown[] };
+    if (effectiveWoIds.length === 0) return { clause: '1=0', params: [] as unknown[] };
+    if (effectiveWoIds.length === 1) return { clause: `${col} = ?`, params: [effectiveWoIds[0]] as unknown[] };
+    return { clause: `${col} IN (${effectiveWoIds.map(() => '?').join(',')})`, params: [...effectiveWoIds] };
   };
 
   const conS = woIn('id');
   const conJoinS = woIn('c.id');
-  const totalLocations = isAdmin
-    ? (db.prepare(`SELECT COUNT(*) as c FROM locations WHERE is_deleted = 0`).get() as { c: number }).c
-    : (
-        db
-          .prepare(
-            `SELECT COUNT(DISTINCT c.location_id) as c
-             FROM contracts c
-             JOIN locations l ON l.id = c.location_id
-             WHERE c.is_deleted = 0 AND l.is_deleted = 0 AND ${conJoinS.clause}`
-          )
-          .get(...conJoinS.params) as { c: number }
-      ).c;
+  const totalLocations =
+    effectiveWoIds === null
+      ? (db.prepare(`SELECT COUNT(*) as c FROM locations WHERE is_deleted = 0`).get() as { c: number }).c
+      : (
+          db
+            .prepare(
+              `SELECT COUNT(DISTINCT c.location_id) as c
+               FROM contracts c
+               JOIN locations l ON l.id = c.location_id
+               WHERE c.is_deleted = 0 AND l.is_deleted = 0 AND ${conJoinS.clause}`
+            )
+            .get(...conJoinS.params) as { c: number }
+        ).c;
 
   const totalContracts = (db.prepare(`SELECT COUNT(*) as c FROM contracts WHERE is_deleted = 0 AND ${conS.clause}`).get(...conS.params) as { c: number }).c;
   const activeContracts = (db.prepare(`SELECT COUNT(*) as c FROM contracts WHERE is_deleted = 0 AND ${conS.clause} AND status = 'Active'`).get(...conS.params) as { c: number }).c;
@@ -3065,11 +3116,14 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
       .get(...expS.params) as { s: number }
   ).s;
 
-  // Company-wide Income & RA Bills are strictly Admin-only
+  // Company-wide Income & RA Bills are strictly Admin-only (scoped by contract_id when filtered)
   let totalIncomeReceived = 0;
   let totalRaBilled = 0;
   let totalRaOutstanding = 0;
   let pendingBankReviewCount = 0;
+  const raS = woIn('contract_id');
+  const raAliasS = woIn('rb.contract_id');
+  const btS = woIn('contract_id');
 
   if (isAdmin) {
     const raAgg = db
@@ -3080,9 +3134,9 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
           COALESCE(SUM(CASE WHEN (CASE WHEN approved_amount > 0 THEN approved_amount ELSE bill_amount END) - received_amount > 0
                             THEN (CASE WHEN approved_amount > 0 THEN approved_amount ELSE bill_amount END) - received_amount ELSE 0 END), 0) as outstanding
          FROM ra_bills
-         WHERE is_deleted = 0 AND status != 'Reversed'`
+         WHERE is_deleted = 0 AND status != 'Reversed' AND ${raS.clause}`
       )
-      .get() as { billed: number; received: number; outstanding: number };
+      .get(...raS.params) as { billed: number; received: number; outstanding: number };
 
     totalRaBilled = raAgg.billed;
     totalIncomeReceived = raAgg.received;
@@ -3090,8 +3144,8 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
 
     pendingBankReviewCount = (
       db
-        .prepare(`SELECT COUNT(*) as c FROM bank_transactions WHERE status IN ('Pending Approval', 'Review Required')`)
-        .get() as { c: number }
+        .prepare(`SELECT COUNT(*) as c FROM bank_transactions WHERE status IN ('Pending Approval', 'Review Required') AND ${btS.clause}`)
+        .get(...btS.params) as { c: number }
     ).c;
   }
 
@@ -3111,11 +3165,11 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
         .prepare(
           `SELECT substr(submission_date, 1, 7) as month, COALESCE(SUM(received_amount), 0) as income
            FROM ra_bills
-           WHERE is_deleted = 0 AND status != 'Reversed'
+           WHERE is_deleted = 0 AND status != 'Reversed' AND ${raS.clause}
            GROUP BY substr(submission_date, 1, 7)
            ORDER BY month ASC`
         )
-        .all() as Array<{ month: string; income: number }>)
+        .all(...raS.params) as Array<{ month: string; income: number }>)
     : [];
 
   const monthMap = new Map<string, { month: string; income: number; expenses: number }>();
@@ -3129,16 +3183,17 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
   }
   const monthlySeries = Array.from(monthMap.values()).sort((a, b) => a.month.localeCompare(b.month)).slice(-6);
 
-  // Location-wise breakdown (strictly limited to assigned Work Orders for non-admins!)
+  // Location-wise breakdown (strictly limited to assigned/selected Work Orders)
   const locConS = woIn('c.id');
   const locWS = woIn('w.contract_id');
   const locExpS = woIn('e.contract_id');
   const locLpS = woIn('COALESCE(lp.contract_id, w2.contract_id)');
   const locPrS = woIn('pr.contract_id');
-  const locWhereClause = isAdmin
-    ? '1=1'
-    : `EXISTS (SELECT 1 FROM contracts c0 WHERE c0.location_id = l.id AND c0.is_deleted = 0 AND ${woIn('c0.id').clause})`;
-  const locWhereParams = isAdmin ? [] : woIn('c0.id').params;
+  const locWhereClause =
+    effectiveWoIds === null
+      ? '1=1'
+      : `EXISTS (SELECT 1 FROM contracts c0 WHERE c0.location_id = l.id AND c0.is_deleted = 0 AND ${woIn('c0.id').clause})`;
+  const locWhereParams = effectiveWoIds === null ? [] : woIn('c0.id').params;
 
   const locationReport = db
     .prepare(
@@ -3150,14 +3205,46 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
               (SELECT COALESCE(SUM(lp.amount), 0) FROM labour_payments lp JOIN workers w2 ON w2.id = lp.worker_id WHERE lp.location_id = l.id AND lp.payment_type IN ('Wage', 'Advance') AND ${locLpS.clause}) as labour_paid,
               ${
                 isAdmin
-                  ? `(SELECT COALESCE(SUM(rb.received_amount), 0) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed') as ra_received`
+                  ? `(SELECT COALESCE(SUM(rb.received_amount), 0) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed' AND ${raAliasS.clause}) as ra_received`
                   : `0 as ra_received`
               }
        FROM locations l
        WHERE l.is_deleted = 0 AND ${locWhereClause}
        ORDER BY l.name ASC`
     )
-    .all(...locConS.params, ...locWS.params, ...locExpS.params, ...locExpS.params, ...locLpS.params, ...locWhereParams);
+    .all(
+      ...locConS.params,
+      ...locWS.params,
+      ...locExpS.params,
+      ...locExpS.params,
+      ...locLpS.params,
+      ...(isAdmin ? raAliasS.params : []),
+      ...locWhereParams
+    );
+
+  // Work Order-wise breakdown (primary operational view across every contract)
+  const workOrderReport = db
+    .prepare(
+      `SELECT c.id, c.work_order_number, c.client_name, c.status, c.start_date, c.end_date, c.contract_value,
+              c.location_id, l.name as location_name, l.work_type,
+              (SELECT COUNT(*) FROM workers w WHERE w.contract_id = c.id AND w.is_active = 1 AND w.is_deleted = 0) as workers,
+              (SELECT COUNT(*) FROM attendance a JOIN workers w2 ON w2.id = a.worker_id WHERE COALESCE(a.contract_id, w2.contract_id) = c.id AND a.attendance_date = ? AND a.status = 'Present') as today_present,
+              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.contract_id = c.id AND e.is_deleted = 0 AND e.status = 'Approved') as approved_expenses,
+              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.contract_id = c.id AND e.is_deleted = 0 AND e.category IN ('Ration', 'Room Rent') AND e.status != 'Rejected') as ration_rent,
+              (SELECT COALESCE(SUM(lp.amount), 0) FROM labour_payments lp JOIN workers w3 ON w3.id = lp.worker_id WHERE COALESCE(lp.contract_id, w3.contract_id) = c.id AND lp.payment_type IN ('Wage', 'Advance')) as labour_paid,
+              (SELECT COALESCE(SUM(pr.total_net_payable), 0) FROM payroll_runs pr WHERE pr.contract_id = c.id AND pr.status IN ('Approved', 'Paid')) as payroll_paid,
+              ${
+                isAdmin
+                  ? `(SELECT COALESCE(SUM(rb.bill_amount), 0) FROM ra_bills rb WHERE rb.contract_id = c.id AND rb.is_deleted = 0 AND rb.status != 'Reversed') as ra_billed,
+                     (SELECT COALESCE(SUM(rb.received_amount), 0) FROM ra_bills rb WHERE rb.contract_id = c.id AND rb.is_deleted = 0 AND rb.status != 'Reversed') as ra_received`
+                  : `0 as ra_billed, 0 as ra_received`
+              }
+       FROM contracts c
+       JOIN locations l ON l.id = c.location_id
+       WHERE c.is_deleted = 0 AND ${conJoinS.clause}
+       ORDER BY CASE WHEN c.status = 'Active' THEN 0 ELSE 1 END, c.id DESC`
+    )
+    .all(today, ...conJoinS.params);
 
   // Expense breakdown by category
   const categoryBreakdown = db
@@ -3230,9 +3317,9 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
     ? (db
         .prepare(
           `SELECT COALESCE(SUM(bill_amount), 0) as billed, COALESCE(SUM(received_amount), 0) as received
-           FROM ra_bills WHERE is_deleted = 0 AND status != 'Reversed' AND submission_date >= ? AND submission_date <= ?`
+           FROM ra_bills WHERE is_deleted = 0 AND status != 'Reversed' AND ${raS.clause} AND submission_date >= ? AND submission_date <= ?`
         )
-        .get(fyStartDate, fyEndDate) as { billed: number; received: number })
+        .get(...raS.params, fyStartDate, fyEndDate) as { billed: number; received: number })
     : { billed: 0, received: 0 };
 
   const siteMonthlyYtdReport = db
@@ -3245,8 +3332,8 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
               (SELECT COALESCE(SUM(pr.total_pf_employee + pr.total_pf_employer + pr.total_esi_employee + pr.total_esi_employer), 0) FROM payroll_runs pr WHERE pr.location_id = l.id AND pr.status IN ('Approved', 'Paid') AND pr.payroll_month >= ? AND pr.payroll_month <= ? AND ${locPrS.clause}) as ytd_statutory,
               ${
                 isAdmin
-                  ? `(SELECT COALESCE(SUM(rb.bill_amount), 0) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed' AND rb.submission_date >= ? AND rb.submission_date <= ?) as ytd_ra_billed,
-                     (SELECT COALESCE(SUM(rb.received_amount), 0) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed' AND rb.submission_date >= ? AND rb.submission_date <= ?) as ytd_ra_received`
+                  ? `(SELECT COALESCE(SUM(rb.bill_amount), 0) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed' AND rb.submission_date >= ? AND rb.submission_date <= ? AND ${raAliasS.clause}) as ytd_ra_billed,
+                     (SELECT COALESCE(SUM(rb.received_amount), 0) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed' AND rb.submission_date >= ? AND rb.submission_date <= ? AND ${raAliasS.clause}) as ytd_ra_received`
                   : `0 as ytd_ra_billed, 0 as ytd_ra_received`
               }
        FROM locations l
@@ -3267,7 +3354,7 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
       fyStartMonth,
       fyEndMonth,
       ...locPrS.params,
-      ...(isAdmin ? [fyStartDate, fyEndDate, fyStartDate, fyEndDate] : []),
+      ...(isAdmin ? [fyStartDate, fyEndDate, ...raAliasS.params, fyStartDate, fyEndDate, ...raAliasS.params] : []),
       ...locWhereParams
     );
 
@@ -3302,6 +3389,7 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
 
   res.json({
     role: user.role,
+    contractId: filterContractId,
     currentMonth,
     selectedMonth,
     financialYear: `FY ${fyStartYear}-${String(fyStartYear + 1).slice(-2)}`,
@@ -3341,6 +3429,7 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
       ytd_ra_received: Math.round(ytdRa.received * 100) / 100,
     },
     monthlySeries,
+    workOrderReport,
     locationReport,
     siteMonthlyYtdReport,
     categoryBreakdown,

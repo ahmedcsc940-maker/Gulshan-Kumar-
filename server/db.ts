@@ -461,6 +461,7 @@ export const EXTENDED_LOCAL_RESTORE_TABLES = [
   'biometric_device_configs',
   'biometric_employee_mappings',
   'biometric_raw_punches',
+  'biometric_manual_punches',
   'biometric_sync_logs',
   'biometric_attendance_assignments',
   'biometric_assignment_audit',
@@ -3572,6 +3573,34 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_bio_raw_date_emp ON biometric_raw_punches(punch_date, device_emp_code);
     CREATE INDEX IF NOT EXISTS idx_bio_raw_worker_date ON biometric_raw_punches(worker_id, punch_date);
     CREATE INDEX IF NOT EXISTS idx_bio_raw_ts ON biometric_raw_punches(punch_timestamp);
+
+    CREATE TABLE IF NOT EXISTS biometric_manual_punches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      device_emp_code TEXT NOT NULL DEFAULT '',
+      worker_id INTEGER,
+      worker_name TEXT NOT NULL DEFAULT '',
+      punch_timestamp TEXT NOT NULL,
+      punch_date TEXT NOT NULL,
+      punch_time TEXT NOT NULL,
+      punch_direction TEXT NOT NULL DEFAULT 'OUT' CHECK (punch_direction IN ('IN', 'OUT')),
+      location_id INTEGER,
+      contract_id INTEGER,
+      reason TEXT NOT NULL DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_by INTEGER,
+      created_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      deleted_by INTEGER,
+      deleted_at TEXT,
+      FOREIGN KEY (worker_id) REFERENCES workers(id) ON DELETE SET NULL,
+      FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE SET NULL,
+      FOREIGN KEY (contract_id) REFERENCES contracts(id) ON DELETE SET NULL,
+      FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,
+      FOREIGN KEY (deleted_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_bio_manual_date_emp ON biometric_manual_punches(punch_date, device_emp_code);
+    CREATE INDEX IF NOT EXISTS idx_bio_manual_worker_date ON biometric_manual_punches(worker_id, punch_date);
+    CREATE INDEX IF NOT EXISTS idx_bio_manual_active ON biometric_manual_punches(is_active, punch_date);
 
     CREATE TABLE IF NOT EXISTS biometric_sync_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -63,6 +63,8 @@ import {
 import { AuthScreen } from './components/AuthScreen';
 import { DashboardReports } from './components/DashboardReports';
 import { ContractsModule, LocationsModule, UsersModule } from './components/UsersLocationsContracts';
+import { ActiveWorkOrderStrip, HeaderWorkOrderSelector } from './components/GlobalWorkOrderBar';
+import { WorkOrderProvider, useActiveWorkOrder } from './lib/workOrderContext';
 import { MaterialsModule, PaintingModule, ScaffoldingModule } from './components/SiteOperations';
 import { AttendanceModule, LabourPaymentsModule, ManpowerModule } from './components/ManpowerAttendancePayments';
 import { BankStatementsModule, ExpensesModule, RaBillsModule } from './components/ExpensesBankRaBills';
@@ -174,6 +176,11 @@ const HR_ALLOWED_MODULE_IDS = new Set([
   'pdf-tools',
   'email-center',
 ]);
+
+function WorkOrderScopedView({ children }: { children: React.ReactNode }) {
+  const { activeContractId } = useActiveWorkOrder();
+  return <div key={activeContractId || 'all'}>{children}</div>;
+}
 
 export default function App() {
   const [booting, setBooting] = useState(true);
@@ -448,7 +455,7 @@ export default function App() {
       case 'locations':
         return <LocationsModule user={user!} />;
       case 'contracts':
-        return <ContractsModule user={user!} />;
+        return <ContractsModule user={user!} onNavigate={navigateTo} />;
       case 'painting':
         return <PaintingModule isAdmin={user!.role === 'admin'} />;
       case 'scaffolding':
@@ -539,6 +546,7 @@ export default function App() {
   const roleTitle = getRoleLabel(user.role, user.sub_role);
 
   return (
+    <WorkOrderProvider user={user}>
     <div className="min-h-screen bg-[#F8FAFC] flex">
       {/* Mobile Sidebar Backdrop */}
       {mobileMenuOpen && (
@@ -703,7 +711,8 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+            <HeaderWorkOrderSelector user={user} />
             {/* Clean Auto-Save Status Indicator (Saving, Saved, Offline, Sync Pending, Save Failed) */}
             <div className="flex items-center gap-2 text-xs">
               {!cloudStatus.isOnline || cloudStatus.saveState === 'offline' ? (
@@ -878,7 +887,8 @@ export default function App() {
                 )}
               </div>
             )}
-          {renderActiveView()}
+          <ActiveWorkOrderStrip user={user} onNavigate={navigateTo} />
+          <WorkOrderScopedView>{renderActiveView()}</WorkOrderScopedView>
         </main>
 
         <footer className="border-t border-slate-200 bg-white px-4 sm:px-6 py-3 pb-20 lg:pb-3 shrink-0">
@@ -949,5 +959,6 @@ export default function App() {
         />
       )}
     </div>
+    </WorkOrderProvider>
   );
 }

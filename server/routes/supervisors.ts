@@ -495,6 +495,19 @@ supervisorsRouter.get('/supervisor/dashboard', requireAuth, requireRole('admin',
 
   const isAdmin = user.role === 'admin';
   const assignedWoIds = isAdmin ? [] : getUserWorkOrderIds(user.id);
+  const rawFilterContractId = req.query.contract_id ? Number(req.query.contract_id) : null;
+  const filterContractId =
+    rawFilterContractId && Number.isInteger(rawFilterContractId) && rawFilterContractId > 0 ? rawFilterContractId : null;
+
+  const effectiveWoIds = filterContractId
+    ? isAdmin
+      ? [filterContractId]
+      : assignedWoIds.includes(filterContractId)
+      ? [filterContractId]
+      : []
+    : isAdmin
+    ? null
+    : assignedWoIds;
 
   const profile =
     user.supervisor_id
@@ -506,7 +519,7 @@ supervisorsRouter.get('/supervisor/dashboard', requireAuth, requireRole('admin',
           .get(user.supervisor_id) as Record<string, unknown> | undefined) || null
       : null;
 
-  if (!isAdmin && assignedWoIds.length === 0) {
+  if (effectiveWoIds !== null && effectiveWoIds.length === 0) {
     res.json({
       profile,
       permissions,
@@ -526,21 +539,22 @@ supervisorsRouter.get('/supervisor/dashboard', requireAuth, requireRole('admin',
     return;
   }
 
-  const woPh = assignedWoIds.map(() => '?').join(',');
-  const woClause = (col: string) => (isAdmin ? '1=1' : `${col} IN (${woPh})`);
-  const woParams = isAdmin ? [] : assignedWoIds;
+  const woPh = effectiveWoIds ? effectiveWoIds.map(() => '?').join(',') : '';
+  const woClause = (col: string) => (effectiveWoIds === null ? '1=1' : `${col} IN (${woPh})`);
+  const woParams = effectiveWoIds === null ? [] : effectiveWoIds;
 
-  const assignedLocations = isAdmin
-    ? db.prepare(`SELECT id, name, work_type, is_active FROM locations WHERE COALESCE(is_deleted, 0) = 0 ORDER BY name ASC`).all()
-    : db
-        .prepare(
-          `SELECT DISTINCT l.id, l.name, l.work_type, l.is_active
-           FROM locations l
-           JOIN contracts c ON c.location_id = l.id
-           WHERE COALESCE(l.is_deleted, 0) = 0 AND COALESCE(c.is_deleted, 0) = 0 AND c.id IN (${woPh})
-           ORDER BY l.name ASC`
-        )
-        .all(...assignedWoIds);
+  const assignedLocations =
+    effectiveWoIds === null
+      ? db.prepare(`SELECT id, name, work_type, is_active FROM locations WHERE COALESCE(is_deleted, 0) = 0 ORDER BY name ASC`).all()
+      : db
+          .prepare(
+            `SELECT DISTINCT l.id, l.name, l.work_type, l.is_active
+             FROM locations l
+             JOIN contracts c ON c.location_id = l.id
+             WHERE COALESCE(l.is_deleted, 0) = 0 AND COALESCE(c.is_deleted, 0) = 0 AND c.id IN (${woPh})
+             ORDER BY l.name ASC`
+          )
+          .all(...effectiveWoIds);
 
   const today = new Date().toISOString().slice(0, 10);
 

@@ -18,8 +18,16 @@ import {
   Info,
   Calendar,
   Pencil,
+  UserPlus,
 } from 'lucide-react';
 import { apiFetch, getAuthToken } from '../lib/api';
+import { PunchingMachineWorkersPanel } from './PunchingMachineWorkersPanel';
+import {
+  AdminManualPunchModal,
+  MissingPunchesQueuePanel,
+  type AdminPunchTarget,
+  type ManualPunchBadgeItem,
+} from './AdminManualPunchModal';
 import {
   SectionHeader,
   StatCell,
@@ -165,6 +173,8 @@ interface CalculatedRow {
   is_overnight: boolean;
   note: string;
   existing_approval_status: string;
+  manual_punch_count?: number;
+  manual_punches?: ManualPunchBadgeItem[];
 }
 
 interface RawPunchRow {
@@ -183,6 +193,10 @@ interface RawPunchRow {
   punch_date: string;
   punch_time: string;
   punch_direction: string;
+  is_manual_punch?: number;
+  manual_punch_id?: number | null;
+  manual_reason?: string;
+  manual_created_by_name?: string;
 }
 
 const todayIso = () => new Date().toISOString().slice(0, 10);
@@ -210,8 +224,10 @@ export function BiometricAttendanceModule({
 }: {
   onNavigate?: (moduleId: string) => void;
 }) {
-  const [tab, setTab] = useState<'connection' | 'rules' | 'mapping' | 'records' | 'import-logs'>('connection');
+  const [tab, setTab] = useState<'connection' | 'rules' | 'mapping' | 'machine-manpower' | 'missing-punches' | 'records' | 'import-logs'>('connection');
   const [recordSubTab, setRecordSubTab] = useState<'calculated' | 'raw'>('calculated');
+  const [adminPunchOpen, setAdminPunchOpen] = useState(false);
+  const [adminPunchTarget, setAdminPunchTarget] = useState<AdminPunchTarget | null>(null);
 
   const [config, setConfig] = useState<BiometricConfig | null>(null);
   const [stats, setStats] = useState<BiometricStats>({
@@ -765,6 +781,16 @@ export function BiometricAttendanceModule({
             label: `Employee Mapping${unmappedCodes.length > 0 ? ` (${unmappedCodes.length} Unmapped)` : ''}`,
             icon: <Link2 className="w-4 h-4" />,
           },
+          {
+            id: 'machine-manpower',
+            label: 'Save to Manpower (WO-Wise)',
+            icon: <UserPlus className="w-4 h-4" />,
+          },
+          {
+            id: 'missing-punches',
+            label: 'Missing Punches (Admin Punch)',
+            icon: <Clock className="w-4 h-4" />,
+          },
           { id: 'records', label: 'Calculated & Raw Punches', icon: <Fingerprint className="w-4 h-4" /> },
           { id: 'import-logs', label: 'Excel/CSV Fallback & Logs', icon: <FileSpreadsheet className="w-4 h-4" /> },
         ].map((t) => (
@@ -783,6 +809,24 @@ export function BiometricAttendanceModule({
           </button>
         ))}
       </div>
+
+      {tab === 'machine-manpower' && (
+        <PunchingMachineWorkersPanel
+          onChanged={() => {
+            void loadOverview();
+            void loadMappings();
+          }}
+        />
+      )}
+
+      {tab === 'missing-punches' && (
+        <MissingPunchesQueuePanel
+          onChanged={() => {
+            void loadOverview();
+            void loadRecords();
+          }}
+        />
+      )}
 
       {loading && !config ? (
         <div className="p-10 text-center text-sm text-slate-500">Loading biometric device integration settings...</div>
@@ -1674,15 +1718,28 @@ export function BiometricAttendanceModule({
                 </button>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={handleRecalculateAndPost}
-              disabled={postingCalc || calculatedRows.length === 0}
-              className={primaryBtnCls}
-            >
-              <Send className="w-4 h-4" />
-              {postingCalc ? 'Posting...' : `Post to Attendance Register (${postApprovalStatus})`}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminPunchTarget(null);
+                  setAdminPunchOpen(true);
+                }}
+                className={secondaryBtnCls}
+              >
+                <Clock className="w-4 h-4 text-[#0B4EA2]" />
+                Admin Manual Punch
+              </button>
+              <button
+                type="button"
+                onClick={handleRecalculateAndPost}
+                disabled={postingCalc || calculatedRows.length === 0}
+                className={primaryBtnCls}
+              >
+                <Send className="w-4 h-4" />
+                {postingCalc ? 'Posting...' : `Post to Attendance Register (${postApprovalStatus})`}
+              </button>
+            </div>
           </div>
 
           {recordSubTab === 'calculated' ? (
@@ -1749,13 +1806,44 @@ export function BiometricAttendanceModule({
                             <span className="text-slate-400">Not posted</span>
                           )}
                         </td>
-                        <td className="py-3 px-4 text-xs text-slate-600 max-w-[220px]">
-                          {r.missing_punch && (
-                            <span className="inline-block mr-1 text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
-                              Missing Punch
-                            </span>
-                          )}
-                          {r.note || '—'}
+                        <td className="py-3 px-4 text-xs text-slate-600 max-w-[260px] space-y-1">
+                          <div className="flex flex-wrap items-center gap-1">
+                            {r.missing_punch && (
+                              <span className="inline-block text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
+                                Missing Punch
+                              </span>
+                            )}
+                            {(r.manual_punch_count || 0) > 0 && (
+                              <span className="inline-block text-[11px] font-medium text-[#0B4EA2] bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded">
+                                Admin Punch ({r.manual_punch_count})
+                              </span>
+                            )}
+                          </div>
+                          <div>{r.note || '—'}</div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAdminPunchTarget({
+                                worker_id: r.worker_id,
+                                device_emp_code: r.device_emp_code,
+                                worker_name: r.worker_name || r.device_emp_name || r.device_emp_code,
+                                staff_code: r.staff_code,
+                                attendance_date: r.attendance_date,
+                                first_in: r.first_in,
+                                last_out: r.last_out,
+                                total_punches: r.total_punches,
+                                existing_approval_status: r.existing_approval_status,
+                                manual_punches: r.manual_punches,
+                              });
+                              setAdminPunchOpen(true);
+                            }}
+                            className={`inline-flex items-center gap-1 text-[11px] font-semibold hover:underline ${
+                              r.missing_punch ? 'text-amber-800' : 'text-[#0B4EA2]'
+                            }`}
+                          >
+                            <Clock className="w-3 h-3" />
+                            {r.missing_punch ? 'Add Missing Punch' : 'Admin Punch / Undo'}
+                          </button>
                         </td>
                       </tr>
                     ))}
@@ -1779,12 +1867,12 @@ export function BiometricAttendanceModule({
                       <th className="py-3 px-4">Direction</th>
                       <th className="py-3 px-4">Source</th>
                       <th className="py-3 px-4">Device Serial</th>
-                      <th className="py-3 px-4">Source Tx ID</th>
+                      <th className="py-3 px-4">Source Tx / Reason</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {rawPunches.map((rp) => (
-                      <tr key={rp.id} className="hover:bg-slate-50/70">
+                      <tr key={rp.id} className={`hover:bg-slate-50/70 ${rp.is_manual_punch ? 'bg-blue-50/30' : ''}`}>
                         <td className="py-2.5 px-4 font-mono text-xs text-slate-900">{rp.punch_timestamp}</td>
                         <td className="py-2.5 px-4 font-mono text-xs font-semibold text-slate-800">{rp.device_emp_code}</td>
                         <td className="py-2.5 px-4 text-xs">
@@ -1798,10 +1886,22 @@ export function BiometricAttendanceModule({
                         </td>
                         <td className="py-2.5 px-4 font-mono text-xs text-slate-600">{rp.punch_direction || '—'}</td>
                         <td className="py-2.5 px-4 text-xs text-slate-600">
-                          {rp.source_type === 'cloud_api' ? 'eTimeOffice Cloud API' : 'Excel / CSV Import'}
+                          {rp.source_type === 'admin_manual_punch' ? (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 text-[#0B4EA2] border border-blue-200 font-medium">
+                              Admin Manual Punch
+                            </span>
+                          ) : rp.source_type === 'cloud_api' ? (
+                            'eTimeOffice Cloud API'
+                          ) : (
+                            'Excel / CSV Import'
+                          )}
                         </td>
                         <td className="py-2.5 px-4 font-mono text-xs text-slate-500">{rp.device_serial || '—'}</td>
-                        <td className="py-2.5 px-4 font-mono text-[11px] text-slate-400">{rp.source_tx_id || 'Dedup Key'}</td>
+                        <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500">
+                          {rp.is_manual_punch
+                            ? `${rp.manual_created_by_name || 'Admin'}${rp.manual_reason ? ` · ${rp.manual_reason}` : ''}`
+                            : rp.source_tx_id || 'Dedup Key'}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -1963,6 +2063,17 @@ export function BiometricAttendanceModule({
           </div>
         </div>
       )}
+
+      <AdminManualPunchModal
+        open={adminPunchOpen}
+        target={adminPunchTarget}
+        onClose={() => setAdminPunchOpen(false)}
+        onSaved={(msg) => {
+          setSuccess(msg);
+          void loadOverview();
+          void loadRecords();
+        }}
+      />
     </div>
   );
 }

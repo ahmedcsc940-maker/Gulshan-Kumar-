@@ -27,6 +27,7 @@ import {
   hasGranularPermission,
   type AuthUser,
 } from '../lib/api';
+import { useActiveWorkOrder } from '../lib/workOrderContext';
 import { DailyCreditsPanel, DailyFinanceSummaryPanel } from './DailyCreditsAndSummary';
 import { CashbookPdfImportModal } from './CashbookPdfImportModal';
 import { useFormDraft } from '../lib/useFormDraft';
@@ -149,6 +150,7 @@ export function ExpensesModule({
   user: AuthUser;
   onlyRationRent?: boolean;
 }) {
+  const { activeContract, activeContractId } = useActiveWorkOrder();
   const isAdmin = user.role === 'admin';
   const canViewExpenses = isAdmin || hasGranularPermission(user, 'expenses_view') || hasGranularPermission(user, 'expenses_add');
   const canAddExpenses = isAdmin || hasGranularPermission(user, 'expenses_add');
@@ -370,8 +372,12 @@ export function ExpensesModule({
     setNewCategoryName('');
     setPendingSubmitKey(`exp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`);
     setForm({
-      location_id: locations[0] ? String(locations[0].id) : '',
-      contract_id: '',
+      location_id: activeContract
+        ? String(activeContract.location_id)
+        : locations[0]
+        ? String(locations[0].id)
+        : '',
+      contract_id: activeContractId || '',
       expense_date: TODAY_ISO(),
       category: onlyRationRent ? 'Ration' : 'Site Expenses',
       vendor_name: '',
@@ -3022,6 +3028,7 @@ interface RaBillRow {
 }
 
 export function RaBillsModule({ user }: { user: AuthUser }) {
+  const { activeContractId } = useActiveWorkOrder();
   const isAdmin = user.role === 'admin';
   const [bills, setBills] = useState<RaBillRow[]>([]);
   const [contracts, setContracts] = useState<ConOpt[]>([]);
@@ -3078,7 +3085,7 @@ export function RaBillsModule({ user }: { user: AuthUser }) {
     setEditing(null);
     setAttachment(null);
     setForm({
-      contract_id: contracts[0] ? String(contracts[0].id) : '',
+      contract_id: activeContractId || (contracts[0] ? String(contracts[0].id) : ''),
       bill_number: '',
       bill_period: CURRENT_MONTH_ISO(),
       submission_date: TODAY_ISO(),

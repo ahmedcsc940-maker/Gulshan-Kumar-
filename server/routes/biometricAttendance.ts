@@ -76,6 +76,16 @@ export interface NormalizedPunchInput {
   raw_payload_json: string;
 }
 
+export interface ManualPunchSummary {
+  id: number;
+  punch_date: string;
+  punch_time: string;
+  punch_direction: 'IN' | 'OUT';
+  reason: string;
+  created_by_name: string;
+  created_at: string;
+}
+
 export interface CalculatedDailyAttendance {
   attendance_date: string;
   device_emp_code: string;
@@ -102,6 +112,8 @@ export interface CalculatedDailyAttendance {
   biometric_enabled: boolean;
   note: string;
   existing_approval_status: string;
+  manual_punch_count: number;
+  manual_punches: ManualPunchSummary[];
 }
 
 export function getDeviceConfigRow(): BiometricDeviceConfigRow {
@@ -766,6 +778,56 @@ export function calculateDailyAttendanceFromRawPunches(
       punch_direction: string;
     }>;
 
+  // Also load Admin Manual Punches (kept separately from immutable biometric_raw_punches)
+  const manualRows = db
+    .prepare(
+      `SELECT mp.id,
+              COALESCE(
+                NULLIF(TRIM(mp.device_emp_code), ''),
+                (SELECT m2.device_emp_code FROM biometric_employee_mappings m2 WHERE m2.worker_id = mp.worker_id AND m2.is_active = 1 ORDER BY m2.id DESC LIMIT 1),
+                CASE WHEN mp.worker_id IS NOT NULL THEN 'W-' || mp.worker_id ELSE '' END
+              ) as device_emp_code,
+              COALESCE(NULLIF(TRIM(mp.worker_name), ''), w.name, '') as device_emp_name,
+              COALESCE(m.worker_id, mp.worker_id) as resolved_worker_id,
+              w.name as worker_name, w.staff_code,
+              COALESCE(mp.location_id, w.location_id) as location_id,
+              l.name as location_name,
+              COALESCE(mp.contract_id, w.contract_id) as contract_id,
+              COALESCE(c.work_order_number, '') as work_order_number,
+              mp.punch_timestamp, mp.punch_date, mp.punch_time, mp.punch_direction,
+              mp.reason, mp.created_by_name, mp.created_at
+       FROM biometric_manual_punches mp
+       LEFT JOIN biometric_employee_mappings m
+         ON LOWER(TRIM(m.device_emp_code)) = LOWER(TRIM(mp.device_emp_code))
+         AND TRIM(COALESCE(mp.device_emp_code, '')) != ''
+         AND m.is_active = 1
+       LEFT JOIN workers w ON w.id = COALESCE(m.worker_id, mp.worker_id) AND w.is_deleted = 0
+       LEFT JOIN locations l ON l.id = COALESCE(mp.location_id, w.location_id)
+       LEFT JOIN contracts c ON c.id = COALESCE(mp.contract_id, w.contract_id)
+       WHERE mp.is_active = 1
+         AND mp.punch_date >= ? AND mp.punch_date <= ?
+       ORDER BY mp.punch_timestamp ASC, mp.id ASC`
+    )
+    .all(fromDateIso, queryToDate) as Array<{
+      id: number;
+      device_emp_code: string;
+      device_emp_name: string;
+      resolved_worker_id: number | null;
+      worker_name: string | null;
+      staff_code: string | null;
+      location_id: number | null;
+      location_name: string | null;
+      contract_id: number | null;
+      work_order_number: string | null;
+      punch_timestamp: string;
+      punch_date: string;
+      punch_time: string;
+      punch_direction: 'IN' | 'OUT';
+      reason: string;
+      created_by_name: string;
+      created_at: string;
+    }>;
+
   // Cache per-worker effective Shift Master + Policy Master rules
   const workerRulesCache = new Map<number, ReturnType<typeof resolveEffectiveWorkerRules>>();
   const getRulesForRow = (workerId: number | null) => {
@@ -817,6 +879,7 @@ export function calculateDailyAttendanceFromRawPunches(
       contractId: number | null;
       workOrderNumber: string;
       punches: Array<{ ts: string; date: string; time: string; ms: number; dir: string }>;
+      manualPunches: ManualPunchSummary[];
     }
   >();
 
@@ -851,11 +914,61 @@ export function calculateDailyAttendanceFromRawPunches(
         contractId: r.contract_id ? Number(r.contract_id) : null,
         workOrderNumber: r.work_order_number || '',
         punches: [],
+        manualPunches: [],
       };
       grouped.set(key, entry);
     }
     if (!entry.empName && r.device_emp_name) entry.empName = r.device_emp_name;
     entry.punches.push({ ts: r.punch_timestamp, date: r.punch_date, time: r.punch_time, ms, dir: r.punch_direction });
+  }
+
+  for (const mp of manualRows) {
+    if (!mp.device_emp_code) continue;
+    const resolvedWid = mp.resolved_worker_id ? Number(mp.resolved_worker_id) : null;
+    const rules = getRulesForRow(resolvedWid);
+    const shiftEndMin = parseTimeToMinutes(rules.end_time);
+    const overnightMorningCutoffMin = Math.min(14 * 60, shiftEndMin + 240);
+
+    const timeMin = parseTimeToMinutes(mp.punch_time);
+    let shiftDate = mp.punch_date;
+    if (rules.is_overnight && mp.punch_direction === 'OUT' && timeMin < overnightMorningCutoffMin) {
+      shiftDate = addDaysIso(mp.punch_date, -1);
+    }
+    if (shiftDate < fromDateIso || shiftDate > toDateIso) continue;
+
+    const ms = Date.parse(mp.punch_timestamp.replace(' ', 'T') + 'Z');
+    if (Number.isNaN(ms)) continue;
+
+    const key = `${mp.device_emp_code.toUpperCase()}|${shiftDate}`;
+    let entry = grouped.get(key);
+    if (!entry) {
+      entry = {
+        shiftDate,
+        empCode: mp.device_emp_code,
+        empName: mp.device_emp_name || '',
+        workerId: resolvedWid,
+        workerName: mp.worker_name || '',
+        staffCode: mp.staff_code || '',
+        locationId: mp.location_id ? Number(mp.location_id) : null,
+        locationName: mp.location_name || '',
+        contractId: mp.contract_id ? Number(mp.contract_id) : null,
+        workOrderNumber: mp.work_order_number || '',
+        punches: [],
+        manualPunches: [],
+      };
+      grouped.set(key, entry);
+    }
+    if (!entry.empName && mp.device_emp_name) entry.empName = mp.device_emp_name;
+    entry.punches.push({ ts: mp.punch_timestamp, date: mp.punch_date, time: mp.punch_time, ms, dir: mp.punch_direction });
+    entry.manualPunches.push({
+      id: mp.id,
+      punch_date: mp.punch_date,
+      punch_time: mp.punch_time.slice(0, 5),
+      punch_direction: mp.punch_direction,
+      reason: mp.reason || '',
+      created_by_name: mp.created_by_name || 'Admin',
+      created_at: mp.created_at || '',
+    });
   }
 
   // Load existing attendance approval status for mapped workers in date range
@@ -945,6 +1058,9 @@ export function calculateDailyAttendanceFromRawPunches(
     if (rules.is_overnight && spanNextDay) {
       notes.push('Overnight shift');
     }
+    if (g.manualPunches.length > 0) {
+      notes.push(`Admin punch (${g.manualPunches.map((mp) => `${mp.punch_direction} ${mp.punch_time}`).join(', ')})`);
+    }
 
     const existingApproval = g.workerId ? existingAttMap.get(`${g.workerId}|${g.shiftDate}`) || '' : '';
 
@@ -974,6 +1090,8 @@ export function calculateDailyAttendanceFromRawPunches(
       biometric_enabled: rules.biometric_enabled,
       note: notes.join(' · '),
       existing_approval_status: existingApproval,
+      manual_punch_count: g.manualPunches.length,
+      manual_punches: g.manualPunches,
     });
   }
 
@@ -2361,12 +2479,16 @@ biometricAttendanceRouter.get('/biometric/raw-punches', requireAuth, requireRole
     clauses.push('m.id IS NULL');
   }
 
-  const rows = db
+  const rawList = db
     .prepare(
       `SELECT rp.*,
               COALESCE(m.worker_id, rp.worker_id) as resolved_worker_id,
               w.name as worker_name, w.staff_code, l.name as location_name,
-              COALESCE(c.work_order_number, '') as work_order_number
+              COALESCE(c.work_order_number, '') as work_order_number,
+              0 as is_manual_punch,
+              NULL as manual_punch_id,
+              '' as manual_reason,
+              '' as manual_created_by_name
        FROM biometric_raw_punches rp
        LEFT JOIN biometric_employee_mappings m
          ON LOWER(TRIM(m.device_emp_code)) = LOWER(TRIM(rp.device_emp_code)) AND m.is_active = 1
@@ -2377,9 +2499,62 @@ biometricAttendanceRouter.get('/biometric/raw-punches', requireAuth, requireRole
        ORDER BY rp.punch_timestamp DESC
        LIMIT 500`
     )
-    .all(...params);
+    .all(...params) as Array<Record<string, unknown>>;
 
-  res.json({ raw_punches: rows });
+  const manualClauses: string[] = ['mp.is_active = 1'];
+  const manualParams: unknown[] = [];
+  if (fromDate) {
+    manualClauses.push('mp.punch_date >= ?');
+    manualParams.push(fromDate);
+  }
+  if (toDate) {
+    manualClauses.push('mp.punch_date <= ?');
+    manualParams.push(toDate);
+  }
+  if (empCode) {
+    manualClauses.push('LOWER(mp.device_emp_code) LIKE ?');
+    manualParams.push(`%${empCode.toLowerCase()}%`);
+  }
+  if (onlyUnmapped) {
+    manualClauses.push('COALESCE(m.worker_id, mp.worker_id) IS NULL');
+  }
+
+  const manualList = db
+    .prepare(
+      `SELECT (100000000 + mp.id) as id,
+              'ADMIN-' || mp.id as source_tx_id,
+              'admin_manual_punch' as source_type,
+              'ADMIN-MANUAL' as device_serial,
+              COALESCE(NULLIF(TRIM(mp.device_emp_code), ''), CASE WHEN mp.worker_id IS NOT NULL THEN 'W-' || mp.worker_id ELSE '' END) as device_emp_code,
+              COALESCE(NULLIF(TRIM(mp.worker_name), ''), w.name, '') as device_emp_name,
+              COALESCE(m.worker_id, mp.worker_id) as resolved_worker_id,
+              w.name as worker_name, w.staff_code,
+              l.name as location_name,
+              COALESCE(c.work_order_number, '') as work_order_number,
+              mp.punch_timestamp, mp.punch_date, mp.punch_time, mp.punch_direction,
+              1 as is_manual_punch,
+              mp.id as manual_punch_id,
+              mp.reason as manual_reason,
+              mp.created_by_name as manual_created_by_name
+       FROM biometric_manual_punches mp
+       LEFT JOIN biometric_employee_mappings m
+         ON LOWER(TRIM(m.device_emp_code)) = LOWER(TRIM(mp.device_emp_code))
+         AND TRIM(COALESCE(mp.device_emp_code, '')) != ''
+         AND m.is_active = 1
+       LEFT JOIN workers w ON w.id = COALESCE(m.worker_id, mp.worker_id) AND w.is_deleted = 0
+       LEFT JOIN locations l ON l.id = COALESCE(mp.location_id, w.location_id)
+       LEFT JOIN contracts c ON c.id = COALESCE(mp.contract_id, w.contract_id)
+       WHERE ${manualClauses.join(' AND ')}
+       ORDER BY mp.punch_timestamp DESC
+       LIMIT 200`
+    )
+    .all(...manualParams) as Array<Record<string, unknown>>;
+
+  const merged = [...rawList, ...manualList]
+    .sort((a, b) => String(b.punch_timestamp || '').localeCompare(String(a.punch_timestamp || '')))
+    .slice(0, 500);
+
+  res.json({ raw_punches: merged });
 });
 
 biometricAttendanceRouter.get('/biometric/calculated', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
@@ -2514,3 +2689,547 @@ export function startBiometricAutoSyncScheduler(): void {
     autoSyncTimer.unref();
   }
 }
+
+// ============================================================================
+// ADMIN MANUAL PUNCH / MISSING PUNCH REGULARIZATION (ADMIN ONLY)
+// ============================================================================
+
+function normalizePunchTimeHHMMSS(raw: unknown): string | null {
+  const s = String(raw || '').trim();
+  const m = /^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/.exec(s);
+  if (!m) return null;
+  return `${m[1]}:${m[2]}:${m[3] || '00'}`;
+}
+
+// 1. GET /api/biometric/manual-punches — List active Admin manual punches
+biometricAttendanceRouter.get(
+  '/biometric/manual-punches',
+  requireAuth,
+  requireRole('admin'),
+  (req: AuthedRequest, res) => {
+    const date = typeof req.query.date === 'string' && isValidIsoDate(req.query.date) ? req.query.date.trim() : '';
+    const fromDate =
+      typeof req.query.from_date === 'string' && isValidIsoDate(req.query.from_date) ? req.query.from_date.trim() : '';
+    const toDate =
+      typeof req.query.to_date === 'string' && isValidIsoDate(req.query.to_date) ? req.query.to_date.trim() : '';
+    const workerId = req.query.worker_id ? Number(req.query.worker_id) : null;
+    const empCode = String(req.query.device_emp_code || '').trim();
+    const contractId = req.query.contract_id ? Number(req.query.contract_id) : null;
+
+    const where: string[] = ['mp.is_active = 1'];
+    const params: unknown[] = [];
+
+    if (date) {
+      where.push('mp.punch_date = ?');
+      params.push(date);
+    } else {
+      if (fromDate) {
+        where.push('mp.punch_date >= ?');
+        params.push(fromDate);
+      }
+      if (toDate) {
+        where.push('mp.punch_date <= ?');
+        params.push(toDate);
+      }
+    }
+    if (workerId && Number.isInteger(workerId) && workerId > 0) {
+      where.push('mp.worker_id = ?');
+      params.push(workerId);
+    }
+    if (empCode) {
+      where.push('LOWER(TRIM(mp.device_emp_code)) = LOWER(TRIM(?))');
+      params.push(empCode);
+    }
+    if (contractId && Number.isInteger(contractId) && contractId > 0) {
+      where.push('COALESCE(mp.contract_id, w.contract_id) = ?');
+      params.push(contractId);
+    }
+
+    const punches = db
+      .prepare(
+        `SELECT mp.id, mp.device_emp_code, mp.worker_id,
+                COALESCE(w.name, NULLIF(TRIM(mp.worker_name), ''), mp.device_emp_code) as worker_name,
+                COALESCE(w.staff_code, '') as staff_code,
+                mp.punch_timestamp, mp.punch_date, mp.punch_time, mp.punch_direction,
+                COALESCE(mp.location_id, w.location_id) as location_id,
+                COALESCE(l.name, '') as location_name,
+                COALESCE(mp.contract_id, w.contract_id) as contract_id,
+                COALESCE(c.work_order_number, '') as work_order_number,
+                mp.reason, mp.created_by_name, mp.created_at
+         FROM biometric_manual_punches mp
+         LEFT JOIN workers w ON w.id = mp.worker_id AND w.is_deleted = 0
+         LEFT JOIN locations l ON l.id = COALESCE(mp.location_id, w.location_id)
+         LEFT JOIN contracts c ON c.id = COALESCE(mp.contract_id, w.contract_id)
+         WHERE ${where.join(' AND ')}
+         ORDER BY mp.punch_date DESC, mp.punch_time DESC, mp.id DESC
+         LIMIT 300`
+      )
+      .all(...params);
+
+    res.json({ manual_punches: punches });
+  }
+);
+
+// 2. GET /api/biometric/missing-punches — Queue of all missing punches + workers/contracts for quick Admin Punch
+biometricAttendanceRouter.get(
+  '/biometric/missing-punches',
+  requireAuth,
+  requireRole('admin'),
+  (req: AuthedRequest, res) => {
+    const today = new Date().toISOString().slice(0, 10);
+    const singleDate = typeof req.query.date === 'string' && isValidIsoDate(req.query.date) ? req.query.date.trim() : '';
+    const fromDate = singleDate
+      ? singleDate
+      : typeof req.query.from_date === 'string' && isValidIsoDate(req.query.from_date)
+      ? req.query.from_date.trim()
+      : addDaysIso(today, -14);
+    const toDate = singleDate
+      ? singleDate
+      : typeof req.query.to_date === 'string' && isValidIsoDate(req.query.to_date)
+      ? req.query.to_date.trim()
+      : today;
+    const contractId = req.query.contract_id ? Number(req.query.contract_id) : null;
+    const search = String(req.query.search || '').trim().toLowerCase();
+
+    const cfg = getDeviceConfigRow();
+    let calcRows = calculateDailyAttendanceFromRawPunches(fromDate, toDate, cfg);
+    const missingRowsAll = calcRows.filter((r) => r.missing_punch);
+    const regularizedRowsAll = calcRows.filter((r) => r.manual_punch_count > 0);
+
+    let missingRows = missingRowsAll;
+    let regularizedRows = regularizedRowsAll;
+
+    if (contractId && Number.isInteger(contractId) && contractId > 0) {
+      missingRows = missingRows.filter((r) => !r.contract_id || r.contract_id === contractId);
+      regularizedRows = regularizedRows.filter((r) => !r.contract_id || r.contract_id === contractId);
+    }
+    if (search) {
+      const match = (r: CalculatedDailyAttendance) =>
+        r.device_emp_code.toLowerCase().includes(search) ||
+        r.worker_name.toLowerCase().includes(search) ||
+        r.device_emp_name.toLowerCase().includes(search) ||
+        r.staff_code.toLowerCase().includes(search) ||
+        r.work_order_number.toLowerCase().includes(search);
+      missingRows = missingRows.filter(match);
+      regularizedRows = regularizedRows.filter(match);
+    }
+
+    const workers = db
+      .prepare(
+        `SELECT w.id, w.staff_code, w.name, w.location_id, w.contract_id,
+                COALESCE(l.name, '') as location_name,
+                COALESCE(c.work_order_number, '') as work_order_number,
+                COALESCE(
+                  (SELECT m.device_emp_code FROM biometric_employee_mappings m
+                   WHERE m.worker_id = w.id AND m.is_active = 1
+                   ORDER BY m.id DESC LIMIT 1),
+                  ''
+                ) as device_emp_code
+         FROM workers w
+         LEFT JOIN locations l ON l.id = w.location_id
+         LEFT JOIN contracts c ON c.id = w.contract_id
+         WHERE w.is_active = 1 AND w.is_deleted = 0
+         ORDER BY w.name ASC`
+      )
+      .all();
+
+    const contracts = db
+      .prepare(
+        `SELECT c.id, c.location_id, c.work_order_number, c.client_name, l.name as location_name
+         FROM contracts c
+         JOIN locations l ON l.id = c.location_id
+         WHERE c.is_deleted = 0
+         ORDER BY CASE WHEN c.status = 'Active' THEN 0 ELSE 1 END, c.work_order_number ASC`
+      )
+      .all();
+
+    res.json({
+      from_date: fromDate,
+      to_date: toDate,
+      summary: {
+        missing_count: missingRows.length,
+        regularized_count: regularizedRows.length,
+      },
+      missing_punches: missingRows,
+      regularized_days: regularizedRows,
+      workers,
+      contracts,
+    });
+  }
+);
+
+// 3. POST /api/biometric/manual-punch — Admin enters Missing Punch (IN, OUT, or both)
+biometricAttendanceRouter.post(
+  '/biometric/manual-punch',
+  requireAuth,
+  requireRole('admin'),
+  async (req: AuthedRequest, res) => {
+    const b = (req.body || {}) as Record<string, unknown>;
+
+    const punchDate = typeof b.punch_date === 'string' && isValidIsoDate(b.punch_date) ? b.punch_date.trim() : '';
+    if (!punchDate) {
+      res.status(400).json({ error: 'Valid Punch Date (YYYY-MM-DD) is required.' });
+      return;
+    }
+
+    const rawWorkerId = b.worker_id !== undefined && b.worker_id !== null && String(b.worker_id).trim() !== ''
+      ? Number(b.worker_id)
+      : null;
+    if (rawWorkerId !== null && (!Number.isInteger(rawWorkerId) || rawWorkerId <= 0)) {
+      res.status(400).json({ error: 'Invalid worker ID.' });
+      return;
+    }
+
+    let empCode = String(b.device_emp_code || '').trim().slice(0, 64);
+    let resolvedWorker:
+      | {
+          id: number;
+          name: string;
+          staff_code: string;
+          location_id: number | null;
+          contract_id: number | null;
+          daily_wage: number;
+          work_order_number: string;
+        }
+      | undefined;
+
+    if (rawWorkerId) {
+      resolvedWorker = db
+        .prepare(
+          `SELECT w.id, w.name, COALESCE(w.staff_code, '') as staff_code,
+                  w.location_id, w.contract_id, w.daily_wage,
+                  COALESCE(c.work_order_number, '') as work_order_number
+           FROM workers w
+           LEFT JOIN contracts c ON c.id = w.contract_id
+           WHERE w.id = ? AND w.is_deleted = 0`
+        )
+        .get(rawWorkerId) as typeof resolvedWorker;
+      if (!resolvedWorker) {
+        res.status(404).json({ error: 'Selected worker not found.' });
+        return;
+      }
+      if (!empCode) {
+        const mapRow = db
+          .prepare(
+            `SELECT device_emp_code FROM biometric_employee_mappings
+             WHERE worker_id = ? AND is_active = 1
+             ORDER BY id DESC LIMIT 1`
+          )
+          .get(resolvedWorker.id) as { device_emp_code: string } | undefined;
+        empCode = mapRow?.device_emp_code || `W-${resolvedWorker.id}`;
+      }
+    } else if (empCode) {
+      const mapRow = db
+        .prepare(
+          `SELECT w.id, w.name, COALESCE(w.staff_code, '') as staff_code,
+                  w.location_id, w.contract_id, w.daily_wage,
+                  COALESCE(c.work_order_number, '') as work_order_number
+           FROM biometric_employee_mappings m
+           JOIN workers w ON w.id = m.worker_id AND w.is_deleted = 0
+           LEFT JOIN contracts c ON c.id = w.contract_id
+           WHERE LOWER(TRIM(m.device_emp_code)) = LOWER(TRIM(?)) AND m.is_active = 1
+           ORDER BY m.id DESC LIMIT 1`
+        )
+        .get(empCode) as typeof resolvedWorker;
+      resolvedWorker = mapRow;
+    } else {
+      res.status(400).json({ error: 'Select a worker or provide a punching machine Employee ID.' });
+      return;
+    }
+
+    // Collect punches to insert: supports single (punch_time + punch_direction) OR in_time &/or out_time
+    const punchesToInsert: Array<{ date: string; time: string; timestamp: string; direction: 'IN' | 'OUT' }> = [];
+    const inTimeNorm = b.in_time ? normalizePunchTimeHHMMSS(b.in_time) : null;
+    const outTimeNorm = b.out_time ? normalizePunchTimeHHMMSS(b.out_time) : null;
+    const singleTimeNorm = b.punch_time ? normalizePunchTimeHHMMSS(b.punch_time) : null;
+
+    if (b.in_time && !inTimeNorm) {
+      res.status(400).json({ error: 'Invalid Punch-In time format. Use HH:MM (24-hour).' });
+      return;
+    }
+    if (b.out_time && !outTimeNorm) {
+      res.status(400).json({ error: 'Invalid Punch-Out time format. Use HH:MM (24-hour).' });
+      return;
+    }
+    if (b.punch_time && !singleTimeNorm) {
+      res.status(400).json({ error: 'Invalid Punch time format. Use HH:MM (24-hour).' });
+      return;
+    }
+
+    if (inTimeNorm) {
+      punchesToInsert.push({
+        date: punchDate,
+        time: inTimeNorm,
+        timestamp: `${punchDate} ${inTimeNorm}`,
+        direction: 'IN',
+      });
+    }
+    if (outTimeNorm) {
+      const outDate = b.out_next_day === true ? addDaysIso(punchDate, 1) : punchDate;
+      punchesToInsert.push({
+        date: outDate,
+        time: outTimeNorm,
+        timestamp: `${outDate} ${outTimeNorm}`,
+        direction: 'OUT',
+      });
+    }
+    if (punchesToInsert.length === 0 && singleTimeNorm) {
+      const dirRaw = String(b.punch_direction || 'OUT').trim().toUpperCase();
+      const dir: 'IN' | 'OUT' = dirRaw === 'IN' ? 'IN' : 'OUT';
+      const effDate = dir === 'OUT' && b.out_next_day === true ? addDaysIso(punchDate, 1) : punchDate;
+      punchesToInsert.push({
+        date: effDate,
+        time: singleTimeNorm,
+        timestamp: `${effDate} ${singleTimeNorm}`,
+        direction: dir,
+      });
+    }
+
+    if (punchesToInsert.length === 0) {
+      res.status(400).json({ error: 'Please enter at least one valid Punch-In or Punch-Out time.' });
+      return;
+    }
+
+    // Optional Work Order / Location override
+    let targetContractId: number | null = resolvedWorker?.contract_id ?? null;
+    let targetLocationId: number | null = resolvedWorker?.location_id ?? null;
+    let targetWoNumber = resolvedWorker?.work_order_number || '';
+
+    if (b.contract_id !== undefined && b.contract_id !== null && String(b.contract_id).trim() !== '') {
+      const cid = Number(b.contract_id);
+      if (!Number.isInteger(cid) || cid <= 0) {
+        res.status(400).json({ error: 'Invalid Work Order ID.' });
+        return;
+      }
+      const cRow = db
+        .prepare(`SELECT id, location_id, work_order_number FROM contracts WHERE id = ? AND is_deleted = 0`)
+        .get(cid) as { id: number; location_id: number; work_order_number: string } | undefined;
+      if (!cRow) {
+        res.status(404).json({ error: 'Selected Work Order not found.' });
+        return;
+      }
+      targetContractId = cRow.id;
+      targetLocationId = cRow.location_id;
+      targetWoNumber = cRow.work_order_number;
+    } else if (b.location_id !== undefined && b.location_id !== null && String(b.location_id).trim() !== '') {
+      const lid = Number(b.location_id);
+      if (!Number.isInteger(lid) || lid <= 0) {
+        res.status(400).json({ error: 'Invalid Location ID.' });
+        return;
+      }
+      const lRow = db.prepare(`SELECT id FROM locations WHERE id = ? AND is_deleted = 0`).get(lid) as
+        | { id: number }
+        | undefined;
+      if (!lRow) {
+        res.status(404).json({ error: 'Selected Location not found.' });
+        return;
+      }
+      targetLocationId = lRow.id;
+    }
+
+    const reason = String(b.reason || 'Admin missing punch entry').trim().slice(0, 300);
+    const actorId = req.user!.id;
+    const actorName = req.user!.full_name || req.user!.email;
+    const workerDisplayName = resolvedWorker?.name || String(b.worker_name || empCode).trim().slice(0, 120);
+    const syncToAttendance = b.sync_to_attendance !== false;
+    const overrideApproved = b.override_approved === true;
+
+    const insertedPunches: Array<{ id: number; punch_date: string; punch_time: string; punch_direction: 'IN' | 'OUT' }> = [];
+
+    const insertStmt = db.prepare(
+      `INSERT INTO biometric_manual_punches (
+         device_emp_code, worker_id, worker_name,
+         punch_timestamp, punch_date, punch_time, punch_direction,
+         location_id, contract_id, reason, is_active, created_by, created_by_name
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+    );
+
+    db.transaction(() => {
+      for (const p of punchesToInsert) {
+        const info = insertStmt.run(
+          empCode,
+          resolvedWorker?.id ?? null,
+          workerDisplayName,
+          p.timestamp,
+          p.date,
+          p.time,
+          p.direction,
+          targetLocationId,
+          targetContractId,
+          reason,
+          actorId,
+          actorName
+        );
+        insertedPunches.push({
+          id: Number(info.lastInsertRowid),
+          punch_date: p.date,
+          punch_time: p.time.slice(0, 5),
+          punch_direction: p.direction,
+        });
+      }
+
+      // If Admin explicitly selected a Work Order, record date-wise assignment so WO reports reflect it immediately
+      if (targetContractId && targetLocationId && b.contract_id) {
+        const nowIso = new Date().toISOString();
+        db.prepare(
+          `INSERT INTO biometric_attendance_assignments (
+             device_emp_code, worker_id, attendance_date, attendance_month,
+             location_id, contract_id, work_order_number,
+             assignment_mode, remarks, assigned_by, assigned_by_name, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'individual', ?, ?, ?, ?, ?)
+           ON CONFLICT(device_emp_code, attendance_date) DO UPDATE SET
+             worker_id = COALESCE(excluded.worker_id, biometric_attendance_assignments.worker_id),
+             location_id = excluded.location_id,
+             contract_id = excluded.contract_id,
+             work_order_number = excluded.work_order_number,
+             remarks = excluded.remarks,
+             assigned_by = excluded.assigned_by,
+             assigned_by_name = excluded.assigned_by_name,
+             updated_at = excluded.updated_at`
+        ).run(
+          empCode,
+          resolvedWorker?.id ?? null,
+          punchDate,
+          punchDate.slice(0, 7),
+          targetLocationId,
+          targetContractId,
+          targetWoNumber,
+          `Admin manual punch: ${reason}`.slice(0, 300),
+          actorId,
+          actorName,
+          nowIso,
+          nowIso
+        );
+      }
+    })();
+
+    // Recalculate that worker's day immediately
+    const cfg = getDeviceConfigRow();
+    const recalcRows = calculateDailyAttendanceFromRawPunches(punchDate, punchDate, cfg).filter(
+      (r) =>
+        r.device_emp_code.trim().toLowerCase() === empCode.toLowerCase() ||
+        (resolvedWorker && r.worker_id === resolvedWorker.id)
+    );
+    const recalcDay = recalcRows[0] || null;
+
+    let attendanceUpdated = false;
+    if (syncToAttendance && recalcDay && recalcDay.worker_id) {
+      const postStats = postCalculatedToAttendanceRegister([recalcDay], cfg, actorId);
+      attendanceUpdated = postStats.posted > 0;
+
+      // If row was already approved and Admin explicitly asked to override approved attendance
+      if (!attendanceUpdated && overrideApproved && postStats.skippedApproved > 0) {
+        const nowIso = new Date().toISOString();
+        const upd = db
+          .prepare(
+            `UPDATE attendance
+             SET status = ?, working_hours = ?, overtime_hours = ?,
+                 first_in = ?, last_out = ?, total_punches = ?, late_minutes = ?,
+                 remarks = ?, updated_by = ?, updated_at = ?
+             WHERE worker_id = ? AND attendance_date = ?`
+          )
+          .run(
+            recalcDay.status,
+            recalcDay.working_hours,
+            recalcDay.overtime_hours,
+            recalcDay.first_in,
+            recalcDay.last_out,
+            recalcDay.total_punches,
+            recalcDay.late_minutes,
+            `${recalcDay.note || 'Admin missing punch regularized'} · Reason: ${reason}`.slice(0, 400),
+            actorId,
+            nowIso,
+            recalcDay.worker_id,
+            punchDate
+          );
+        attendanceUpdated = upd.changes > 0;
+      }
+    }
+
+    checkpointDatabase();
+    void persistNowToCloudSql({ snapshotType: 'live', actorEmail: req.user!.email }).catch(() => {});
+
+    logActivity(
+      req.user,
+      'ADMIN_MANUAL_PUNCH',
+      'Attendance',
+      resolvedWorker?.id ?? undefined,
+      `Admin added manual punch for ${workerDisplayName} (${empCode}) on ${punchDate}: ${insertedPunches
+        .map((p) => `${p.punch_direction} ${p.punch_time}`)
+        .join(', ')} · Reason: ${reason}`
+    );
+
+    res.status(201).json({
+      ok: true,
+      inserted_punches: insertedPunches,
+      recalculated_day: recalcDay,
+      attendance_updated: attendanceUpdated,
+    });
+  }
+);
+
+// 4. DELETE /api/biometric/manual-punch/:id — Admin soft-deletes (undoes) a manual punch with audit trail
+biometricAttendanceRouter.delete(
+  '/biometric/manual-punch/:id',
+  requireAuth,
+  requireRole('admin'),
+  async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid manual punch ID.' });
+      return;
+    }
+
+    const existing = db
+      .prepare(`SELECT * FROM biometric_manual_punches WHERE id = ? AND is_active = 1`)
+      .get(id) as
+      | {
+          id: number;
+          device_emp_code: string;
+          worker_id: number | null;
+          worker_name: string;
+          punch_date: string;
+          punch_time: string;
+          punch_direction: string;
+        }
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Admin manual punch record not found or already removed.' });
+      return;
+    }
+
+    db.prepare(
+      `UPDATE biometric_manual_punches
+       SET is_active = 0, deleted_by = ?, deleted_at = datetime('now')
+       WHERE id = ?`
+    ).run(req.user!.id, id);
+
+    // Re-sync that worker/date if unapproved attendance exists
+    const cfg = getDeviceConfigRow();
+    const recalc = calculateDailyAttendanceFromRawPunches(existing.punch_date, existing.punch_date, cfg).filter(
+      (r) =>
+        r.device_emp_code.trim().toLowerCase() === existing.device_emp_code.trim().toLowerCase() ||
+        (existing.worker_id && r.worker_id === existing.worker_id)
+    );
+    if (recalc.length > 0 && recalc[0].worker_id) {
+      postCalculatedToAttendanceRegister(recalc, cfg, req.user!.id);
+    }
+
+    checkpointDatabase();
+    void persistNowToCloudSql({ snapshotType: 'live', actorEmail: req.user!.email }).catch(() => {});
+
+    logActivity(
+      req.user,
+      'DELETE_ADMIN_MANUAL_PUNCH',
+      'Attendance',
+      existing.worker_id ?? undefined,
+      `Admin removed manual punch #${id} (${existing.punch_direction} ${existing.punch_time.slice(0, 5)}) for ${
+        existing.worker_name || existing.device_emp_code
+      } on ${existing.punch_date}`
+    );
+
+    res.json({ ok: true, id });
+  }
+);
+

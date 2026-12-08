@@ -20,6 +20,7 @@ import {
   hasGranularPermission,
   type AuthUser,
 } from '../lib/api';
+import { useActiveWorkOrder } from '../lib/workOrderContext';
 import { exportStructuredReport, formatINR, formatINRPlain, TODAY_ISO } from '../lib/exportUtils';
 import { EmptyState, InlineAlert, Modal, ReportExportMenu, StatusText } from './ui';
 
@@ -101,8 +102,9 @@ export function DailyCreditsPanel({
   const [filterMonth, setFilterMonth] = useState(new Date().toISOString().slice(0, 7));
   const [filterFrom, setFilterFrom] = useState('');
   const [filterTo, setFilterTo] = useState('');
+  const { activeContract, activeContractId } = useActiveWorkOrder();
   const [filterLoc, setFilterLoc] = useState('');
-  const [filterContract, setFilterContract] = useState('');
+  const [filterContract, setFilterContract] = useState(activeContractId || '');
   const [filterCategory, setFilterCategory] = useState('');
   const [filterPayMode, setFilterPayMode] = useState('');
   const [filterStatus, setFilterStatus] = useState('');
@@ -200,8 +202,12 @@ export function DailyCreditsPanel({
     setReceiptFile(null);
     setForm({
       credit_date: TODAY_ISO(),
-      location_id: locations[0] ? String(locations[0].id) : '',
-      contract_id: '',
+      location_id: activeContract
+        ? String(activeContract.location_id)
+        : locations[0]
+        ? String(locations[0].id)
+        : '',
+      contract_id: activeContractId || '',
       received_from: '',
       category: meta.credit_categories[0] || 'Client Payment',
       description: '',
