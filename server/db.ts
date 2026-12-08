@@ -4107,7 +4107,34 @@ export function initDatabase(): void {
     );
     CREATE INDEX IF NOT EXISTS idx_lpg_logs_cyl ON lpg_cylinder_logs(cylinder_id, action_date DESC);
     CREATE INDEX IF NOT EXISTS idx_lpg_logs_loc_date ON lpg_cylinder_logs(location_id, action_date DESC);
+
+    CREATE TABLE IF NOT EXISTS admin_login_otp_challenges (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      challenge_hash TEXT NOT NULL UNIQUE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      mobile TEXT NOT NULL,
+      purpose TEXT NOT NULL DEFAULT 'admin_login_2fa',
+      otp_hash TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      consumed INTEGER NOT NULL DEFAULT 0,
+      last_sent_at TEXT NOT NULL DEFAULT (datetime('now')),
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_admin_otp_user_purpose ON admin_login_otp_challenges(user_id, purpose, consumed);
+    CREATE INDEX IF NOT EXISTS idx_admin_otp_expires ON admin_login_otp_challenges(expires_at);
   `);
+
+  // Backward-compatible columns on users for Admin Mobile OTP Secure Authentication
+  const userCols = new Set(
+    (db.prepare(`PRAGMA table_info(users)`).all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!userCols.has('admin_otp_enabled')) {
+    db.exec(`ALTER TABLE users ADD COLUMN admin_otp_enabled INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!userCols.has('mobile_verified')) {
+    db.exec(`ALTER TABLE users ADD COLUMN mobile_verified INTEGER NOT NULL DEFAULT 0`);
+  }
 
   db.pragma(`user_version = ${SCHEMA_VERSION}`);
 

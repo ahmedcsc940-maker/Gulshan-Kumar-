@@ -40,6 +40,7 @@ import { biometricWorkOrderAssignmentsRouter } from './server/routes/biometricWo
 import { attendanceSuiteRouter } from './server/routes/attendanceSuite.ts';
 import { gatePassFormsRouter } from './server/routes/gatePassForms.ts';
 import { accommodationKitchenRouter } from './server/routes/accommodationKitchen.ts';
+import { aiPdfEditorRouter } from './server/routes/aiPdfEditor.ts';
 import { idempotencyMiddleware } from './server/idempotency.ts';
 
 function registerGracefulDbShutdown() {
@@ -99,7 +100,9 @@ async function startServer() {
       req.path.startsWith('/auth/login') ||
       req.path.startsWith('/auth/logout') ||
       req.path.startsWith('/auth/otp') ||
-      req.path.startsWith('/pdf-tools/');
+      req.path.startsWith('/auth/admin/') ||
+      req.path.startsWith('/pdf-tools/') ||
+      req.path.startsWith('/pdf-ai/');
     const isBackupSelfRoute = req.path.startsWith('/admin/backups/');
     const isWorkStateRoute = req.path.startsWith('/work/state');
 
@@ -124,6 +127,7 @@ async function startServer() {
 
   app.use('/api', idempotencyMiddleware);
   app.use('/api', pdfToolsRouter);
+  app.use('/api', aiPdfEditorRouter);
   app.use('/api', authUsersRouter);
   app.use('/api', operationsRouter);
   app.use('/api', financeDocsRouter);

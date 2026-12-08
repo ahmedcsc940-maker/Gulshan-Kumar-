@@ -182,6 +182,8 @@ export interface AuthUser {
   use_custom_permissions?: number;
   assigned_location_ids?: number[];
   assigned_work_order_ids?: number[];
+  admin_otp_enabled?: number;
+  mobile_verified?: number;
 }
 
 export function getDefaultGranularPermissionsForRole(
@@ -556,6 +558,10 @@ export function hashOtp(mobile: string, code: string): string {
   return crypto.createHmac('sha256', SESSION_PEPPER).update(`${mobile}:${code}`).digest('hex');
 }
 
+export function hashOpaqueToken(rawToken: string): string {
+  return crypto.createHmac('sha256', SESSION_PEPPER).update(`opaque:${rawToken}`).digest('hex');
+}
+
 function hashSessionToken(rawToken: string): string {
   return crypto.createHmac('sha256', SESSION_PEPPER).update(rawToken).digest('hex');
 }
@@ -614,6 +620,8 @@ export function buildEnrichedAuthUser(session: {
   worker_id: number | null;
   staff_code?: string;
   can_view_full_bank_details?: number;
+  admin_otp_enabled?: number;
+  mobile_verified?: number;
 }): AuthUser {
   const supCtx = resolveSupervisorContext(session.id, session.role, session.sub_role || '');
   const { granular, useCustom } = resolveGranularPermissions(
@@ -643,6 +651,8 @@ export function buildEnrichedAuthUser(session: {
     use_custom_permissions: useCustom,
     assigned_location_ids: assignedLocs,
     assigned_work_order_ids: assignedWos,
+    admin_otp_enabled: session.admin_otp_enabled !== undefined ? Number(session.admin_otp_enabled) : 1,
+    mobile_verified: session.mobile_verified !== undefined ? Number(session.mobile_verified) : 0,
   };
 }
 
@@ -657,7 +667,10 @@ export function resolveUserFromAuthHeader(req: AuthedRequest): AuthUser | null {
   const tokenHash = hashSessionToken(rawToken);
   const session = db
     .prepare(
-      `SELECT s.token_hash, s.expires_at, u.id, u.full_name, u.email, u.mobile, u.role, u.sub_role, u.is_active, u.worker_id, u.staff_code, COALESCE(u.can_view_full_bank_details, 0) as can_view_full_bank_details
+      `SELECT s.token_hash, s.expires_at, u.id, u.full_name, u.email, u.mobile, u.role, u.sub_role, u.is_active, u.worker_id, u.staff_code,
+              COALESCE(u.can_view_full_bank_details, 0) as can_view_full_bank_details,
+              COALESCE(u.admin_otp_enabled, 1) as admin_otp_enabled,
+              COALESCE(u.mobile_verified, 0) as mobile_verified
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ?`
@@ -696,7 +709,10 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
   const tokenHash = hashSessionToken(rawToken);
   const session = db
     .prepare(
-      `SELECT s.token_hash, s.expires_at, u.id, u.full_name, u.email, u.mobile, u.role, u.sub_role, u.is_active, u.worker_id, u.staff_code, COALESCE(u.can_view_full_bank_details, 0) as can_view_full_bank_details
+      `SELECT s.token_hash, s.expires_at, u.id, u.full_name, u.email, u.mobile, u.role, u.sub_role, u.is_active, u.worker_id, u.staff_code,
+              COALESCE(u.can_view_full_bank_details, 0) as can_view_full_bank_details,
+              COALESCE(u.admin_otp_enabled, 1) as admin_otp_enabled,
+              COALESCE(u.mobile_verified, 0) as mobile_verified
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ?`

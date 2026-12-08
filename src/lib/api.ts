@@ -136,6 +136,8 @@ export interface AuthUser {
   use_custom_permissions?: number;
   assigned_location_ids?: number[];
   assigned_work_order_ids?: number[];
+  admin_otp_enabled?: number;
+  mobile_verified?: number;
 }
 
 // Keep auth token strictly in memory (never localStorage/sessionStorage)

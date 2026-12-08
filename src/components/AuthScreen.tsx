@@ -272,6 +272,7 @@ export function AuthScreen({
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
     setError('');
+    setSuccess('');
     setLoading(true);
     try {
       const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/login', {

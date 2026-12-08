@@ -23,12 +23,14 @@ import {
   RotateCcw,
   RotateCw,
   Scissors,
+  Sparkles,
   Stamp,
   Trash2,
   Type,
   Undo2,
   Upload,
 } from 'lucide-react';
+import { AiPdfEditorPanel } from './AiPdfEditorPanel';
 import { formatBytes } from '../lib/exportUtils';
 import {
   applyEditorAnnotations,
@@ -70,6 +72,7 @@ import {
 } from './ui';
 
 type PdfToolId =
+  | 'ai-editor'
   | 'editor'
   | 'pdf-to-jpg'
   | 'jpg-to-pdf'
@@ -87,7 +90,8 @@ const TOOL_CATALOG: Array<{
   shortDesc: string;
   icon: React.ReactNode;
 }> = [
-  { id: 'editor', label: 'PDF Editor', shortDesc: 'Add text, stamps, boxes & signatures', icon: <FilePenLine className="w-4 h-4" /> },
+  { id: 'ai-editor', label: 'AI PDF Editor', shortDesc: 'AI analyze, rewrite, translate & overlays', icon: <Sparkles className="w-4 h-4" /> },
+  { id: 'editor', label: 'Visual PDF Editor', shortDesc: 'Add text, stamps, boxes & signatures', icon: <FilePenLine className="w-4 h-4" /> },
   { id: 'pdf-to-jpg', label: 'PDF to JPG', shortDesc: 'Export pages as high-res JPG / ZIP', icon: <FileImage className="w-4 h-4" /> },
   { id: 'jpg-to-pdf', label: 'JPG to PDF', shortDesc: 'Convert JPG / PNG images into PDF', icon: <ImagePlus className="w-4 h-4" /> },
   { id: 'resize', label: 'PDF Resize', shortDesc: 'Scale pages to A4, Letter, or custom mm', icon: <Maximize2 className="w-4 h-4" /> },
@@ -100,9 +104,14 @@ const TOOL_CATALOG: Array<{
 ];
 
 export function PdfToolsModule() {
-  const [activeTool, setActiveTool] = useState<PdfToolId>('editor');
+  const [activeTool, setActiveTool] = useState<PdfToolId>('ai-editor');
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [aiCanvasTransfer, setAiCanvasTransfer] = useState<{
+    file: File;
+    annotations: EditorAnnotation[];
+    nonce: number;
+  } | null>(null);
 
   function switchTool(tool: PdfToolId) {
     setActiveTool(tool);
@@ -110,11 +119,20 @@ export function PdfToolsModule() {
     setSuccess('');
   }
 
+  function handleApplyAiAnnotationsToCanvas(file: File, annotations: EditorAnnotation[]) {
+    setAiCanvasTransfer({ file, annotations, nonce: Date.now() });
+    setActiveTool('editor');
+    setError('');
+    setSuccess(
+      `Loaded ${annotations.length} AI-generated annotation(s) onto "${file.name}" in the Visual PDF Editor. Review and click Export Edited PDF.`
+    );
+  }
+
   return (
     <div className="space-y-5">
       <SectionHeader
-        title="PDF Tools Workbench"
-        subtitle="Open-source local PDF processing for contractor bills, KYC scans, measurement sheets, and official documents. All processing runs locally in your browser."
+        title="AI PDF Editor & PDF Tools Workbench"
+        subtitle="AI-powered PDF editing, translation, extraction, and visual annotation tools for contractor bills, work orders, KYC scans, and official documents."
       />
 
       {error && <InlineAlert type="error" message={error} onDismiss={() => setError('')} />}
@@ -122,7 +140,7 @@ export function PdfToolsModule() {
 
       {/* Clean segmented tool selector grid */}
       <div className="bg-white border border-slate-200 rounded-lg p-2">
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-1.5">
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-1.5">
           {TOOL_CATALOG.map((tool) => {
             const active = activeTool === tool.id;
             return (
@@ -155,7 +173,20 @@ export function PdfToolsModule() {
 
       {/* Active Tool Panel */}
       <div className="bg-white border border-slate-200 rounded-lg p-5 sm:p-6">
-        {activeTool === 'editor' && <PdfEditorTool onError={setError} onSuccess={setSuccess} />}
+        {activeTool === 'ai-editor' && (
+          <AiPdfEditorPanel
+            onError={setError}
+            onSuccess={setSuccess}
+            onApplyAnnotationsToCanvas={handleApplyAiAnnotationsToCanvas}
+          />
+        )}
+        {activeTool === 'editor' && (
+          <PdfEditorTool
+            onError={setError}
+            onSuccess={setSuccess}
+            initialTransfer={aiCanvasTransfer}
+          />
+        )}
         {activeTool === 'pdf-to-jpg' && <PdfToJpgTool onError={setError} onSuccess={setSuccess} />}
         {activeTool === 'jpg-to-pdf' && <JpgToPdfTool onError={setError} onSuccess={setSuccess} />}
         {activeTool === 'resize' && <PdfResizeTool onError={setError} onSuccess={setSuccess} />}
@@ -181,7 +212,13 @@ type EditorMode = 'text' | 'draw' | 'signature' | 'box' | 'stamp';
 
 const DRAW_SWATCHES = ['#0B4EA2', '#0F172A', '#B91C1C', '#15803D', '#D97706'];
 
-function PdfEditorTool({ onError, onSuccess }: ToolFeedbackProps) {
+function PdfEditorTool({
+  onError,
+  onSuccess,
+  initialTransfer,
+}: ToolFeedbackProps & {
+  initialTransfer?: { file: File; annotations: EditorAnnotation[]; nonce: number } | null;
+}) {
   const [file, setFile] = useState<File | null>(null);
   const [pdfBytes, setPdfBytes] = useState<Uint8Array | null>(null);
   const [info, setInfo] = useState<PdfFileInfo | null>(null);
@@ -226,12 +263,13 @@ function PdfEditorTool({ onError, onSuccess }: ToolFeedbackProps) {
   const [sigWidthPct, setSigWidthPct] = useState('24');
 
   const thumbLoadIdRef = useRef(0);
+  const lastTransferNonceRef = useRef(0);
 
-  async function handleFileSelect(selected: File | null) {
+  async function handleFileSelect(selected: File | null, preloadedAnnotations: EditorAnnotation[] = []) {
     onError('');
-    onSuccess('');
+    if (preloadedAnnotations.length === 0) onSuccess('');
     setFile(selected);
-    setAnnotations([]);
+    setAnnotations(preloadedAnnotations);
     setPagePreview(null);
     setPageThumbnails([]);
     setInfo(null);
@@ -267,6 +305,13 @@ function PdfEditorTool({ onError, onSuccess }: ToolFeedbackProps) {
       setFile(null);
     }
   }
+
+  useEffect(() => {
+    if (initialTransfer && initialTransfer.nonce !== lastTransferNonceRef.current) {
+      lastTransferNonceRef.current = initialTransfer.nonce;
+      void handleFileSelect(initialTransfer.file, initialTransfer.annotations);
+    }
+  }, [initialTransfer]);
 
   useEffect(() => {
     if (!pdfBytes || !info) return;

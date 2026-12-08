@@ -734,7 +734,7 @@ authUsersRouter.post('/auth/setup-admin', (req, res) => {
   }
 });
 
-authUsersRouter.post('/auth/login', loginRateLimit, (req, res) => {
+authUsersRouter.post('/auth/login', loginRateLimit, async (req, res) => {
   const { email, identifier, password, portal } = req.body ?? {};
   const loginKey = String(identifier || email || '').trim();
   const normalizedKey = loginKey.toLowerCase();
@@ -752,7 +752,10 @@ authUsersRouter.post('/auth/login', loginRateLimit, (req, res) => {
 
   const row = db
     .prepare(
-      `SELECT id, full_name, email, mobile, password_hash, role, sub_role, is_active, worker_id, staff_code, COALESCE(can_view_full_bank_details, 0) as can_view_full_bank_details
+      `SELECT id, full_name, email, mobile, password_hash, role, sub_role, is_active, worker_id, staff_code,
+              COALESCE(can_view_full_bank_details, 0) as can_view_full_bank_details,
+              COALESCE(admin_otp_enabled, 1) as admin_otp_enabled,
+              COALESCE(mobile_verified, 0) as mobile_verified
        FROM users
        WHERE email = ? COLLATE NOCASE
           OR (mobile != '' AND REPLACE(mobile, ' ', '') = ?)
@@ -772,6 +775,8 @@ authUsersRouter.post('/auth/login', loginRateLimit, (req, res) => {
         worker_id: number | null;
         staff_code: string;
         can_view_full_bank_details: number;
+        admin_otp_enabled: number;
+        mobile_verified: number;
       }
     | undefined;
 
@@ -881,7 +886,10 @@ authUsersRouter.post('/auth/change-password', requireAuth, (req: AuthedRequest, 
 authUsersRouter.get('/auth/owner-profile', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
   const userRow = db
     .prepare(
-      `SELECT id, full_name, email, mobile, role, sub_role, is_active, worker_id, staff_code, updated_at
+      `SELECT id, full_name, email, mobile, role, sub_role, is_active, worker_id, staff_code,
+              COALESCE(admin_otp_enabled, 1) as admin_otp_enabled,
+              COALESCE(mobile_verified, 0) as mobile_verified,
+              updated_at
        FROM users WHERE id = ?`
     )
     .get(req.user!.id) as Record<string, unknown> | undefined;
@@ -911,7 +919,10 @@ authUsersRouter.put('/auth/owner-profile', requireAuth, requireRole('admin'), (r
   } = (req.body ?? {}) as Record<string, unknown>;
 
   const existing = db
-    .prepare(`SELECT id, full_name, email, mobile, role, sub_role, is_active, worker_id, staff_code FROM users WHERE id = ?`)
+    .prepare(
+      `SELECT id, full_name, email, mobile, role, sub_role, is_active, worker_id, staff_code
+       FROM users WHERE id = ?`
+    )
     .get(req.user!.id) as
     | {
         id: number;
@@ -973,9 +984,12 @@ authUsersRouter.put('/auth/owner-profile', requireAuth, requireRole('admin'), (r
       }
     })();
 
-    const updatedUser = db
+    const updatedUserRow = db
       .prepare(
-        `SELECT id, full_name, email, mobile, role, sub_role, is_active, worker_id, staff_code
+        `SELECT id, full_name, email, mobile, role, sub_role, is_active, worker_id, staff_code,
+                COALESCE(can_view_full_bank_details, 0) as can_view_full_bank_details,
+                COALESCE(admin_otp_enabled, 1) as admin_otp_enabled,
+                COALESCE(mobile_verified, 0) as mobile_verified
          FROM users WHERE id = ?`
       )
       .get(existing.id) as {
@@ -988,7 +1002,11 @@ authUsersRouter.put('/auth/owner-profile', requireAuth, requireRole('admin'), (r
       is_active: number;
       worker_id: number | null;
       staff_code: string;
+      can_view_full_bank_details: number;
+      admin_otp_enabled: number;
+      mobile_verified: number;
     };
+    const updatedUser = buildEnrichedAuthUser(updatedUserRow);
 
     logActivity(
       updatedUser,
