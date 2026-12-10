@@ -67,6 +67,7 @@ import { AuthScreen } from './components/AuthScreen';
 import { DashboardReports } from './components/DashboardReports';
 import { ContractsModule, LocationsModule, UsersModule } from './components/UsersLocationsContracts';
 import { ActiveWorkOrderStrip, HeaderWorkOrderSelector } from './components/GlobalWorkOrderBar';
+import { UniversalImportExportBar } from './components/UniversalImportExportBar';
 import { WorkOrderProvider, useActiveWorkOrder } from './lib/workOrderContext';
 import { MaterialsModule, PaintingModule, ScaffoldingModule } from './components/SiteOperations';
 import { AttendanceModule, LabourPaymentsModule, ManpowerModule } from './components/ManpowerAttendancePayments';
@@ -1074,6 +1075,12 @@ export default function App() {
               </div>
             )}
           <ActiveWorkOrderStrip user={user} onNavigate={navigateTo} />
+          <UniversalImportExportBar
+            user={user}
+            moduleId={currentNav.id}
+            moduleLabel={currentNav.label}
+            onImported={() => setDataRefreshVersion((v) => v + 1)}
+          />
           <WorkOrderScopedView>{renderActiveView()}</WorkOrderScopedView>
         </main>
 

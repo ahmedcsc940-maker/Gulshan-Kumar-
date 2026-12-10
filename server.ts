@@ -44,6 +44,7 @@ import { roomPersonsAndInventoryRouter } from './server/routes/roomPersonsAndInv
 import { todayPunchingRouter } from './server/routes/todayPunching.ts';
 import { aiPdfEditorRouter } from './server/routes/aiPdfEditor.ts';
 import { officeDocumentsRouter } from './server/routes/officeDocuments.ts';
+import { universalImportExportRouter } from './server/routes/universalImportExport.ts';
 import { idempotencyMiddleware } from './server/idempotency.ts';
 
 function registerGracefulDbShutdown() {
@@ -209,6 +210,7 @@ async function startServer() {
   app.use('/api', roomPersonsAndInventoryRouter);
   app.use('/api', todayPunchingRouter);
   app.use('/api', officeDocumentsRouter);
+  app.use('/api', universalImportExportRouter);
   app.use('/api', cloudSyncRouter);
 
   app.get('/.well-known/assetlinks.json', async (req, res) => {
