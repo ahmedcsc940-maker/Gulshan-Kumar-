@@ -12,9 +12,10 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Upload,
 } from 'lucide-react';
 import { apiFetch, downloadPrivateFile, type AuthUser } from '../lib/api';
-import { exportStructuredReport, TODAY_ISO, type ExportFormat } from '../lib/exportUtils';
+import { exportStructuredReport, formatINRPlain, TODAY_ISO, type ExportFormat } from '../lib/exportUtils';
 import {
   FileInputWithRemove,
   InlineAlert,
@@ -100,7 +101,17 @@ interface LedgerEntry {
 }
 
 const UNIT_OPTIONS = ['Litre', 'KG', 'Piece', 'Nos', 'Drum', 'Bag', 'Box', 'Set', 'Metre', 'Sqm', 'MT', 'Roll'];
-const CATEGORY_OPTIONS = ['Paints & Primers', 'Thinner & Solvents', 'Abrasives & Grit', 'Scaffolding', 'PPE & Safety', 'Tools & Consumables', 'Hardware', 'General'];
+const CATEGORY_OPTIONS = [
+  'Paints & Primers',
+  'Thinner & Solvents',
+  'Blasting & Abrasives',
+  'Abrasives & Grit',
+  'Scaffolding',
+  'PPE & Safety',
+  'Tools & Consumables',
+  'Hardware',
+  'General',
+];
 
 function formatUnitBreakdown(map: Record<string, number> | undefined): string {
   if (!map) return '0';
@@ -132,12 +143,14 @@ export function MaterialStockOverview({
   user,
   compact = false,
   onNavigateMaterials,
+  onOpenInvoiceImport,
   refreshKey = 0,
   onChanged,
 }: {
   user: AuthUser;
   compact?: boolean;
   onNavigateMaterials?: () => void;
+  onOpenInvoiceImport?: () => void;
   refreshKey?: number;
   onChanged?: () => void;
 }) {
@@ -472,6 +485,16 @@ export function MaterialStockOverview({
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {canManage && onOpenInvoiceImport && (
+            <button
+              type="button"
+              onClick={onOpenInvoiceImport}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-amber-400 hover:bg-amber-500 text-slate-950 transition-colors whitespace-nowrap"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              Upload Invoice
+            </button>
+          )}
           {canManage && (
             <button
               type="button"
@@ -670,6 +693,35 @@ export function MaterialStockOverview({
           </div>
         </div>
       )}
+
+      {/* Quick Trade Filter Bar: Painting, Blasting & Scaffolding */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mr-1">Trade Focus:</span>
+        {[
+          { label: 'All Materials', cat: 'All' },
+          { label: 'Painting (Paints & Primers)', cat: 'Paints & Primers' },
+          { label: 'Thinner & Solvents', cat: 'Thinner & Solvents' },
+          { label: 'Blasting & Abrasives', cat: 'Blasting & Abrasives' },
+          { label: 'Scaffolding', cat: 'Scaffolding' },
+          { label: 'PPE & Safety', cat: 'PPE & Safety' },
+        ].map((chip) => {
+          const active = categoryFilter === chip.cat;
+          return (
+            <button
+              key={chip.cat}
+              type="button"
+              onClick={() => setCategoryFilter(chip.cat)}
+              className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
+                active
+                  ? 'bg-[#0B4EA2] text-white border-[#0B4EA2]'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              {chip.label}
+            </button>
+          );
+        })}
+      </div>
 
       {/* Filters */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
@@ -1189,25 +1241,68 @@ export function MaterialStockOverview({
           <div className="py-8 text-center text-sm text-slate-500">Loading movement history...</div>
         ) : ledgerData ? (
           <div className="space-y-4">
-            <div className="grid grid-cols-3 gap-3 text-xs bg-slate-50 border border-slate-200 rounded-md p-3">
-              <div>
-                <div className="text-slate-500">Opening Stock</div>
-                <div className="font-mono font-bold text-slate-900 mt-0.5">
-                  {ledgerData.opening_stock} {ledgerItem?.unit}
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50 border border-slate-200 rounded-md p-3">
+              <div className="grid grid-cols-3 gap-6 text-xs">
+                <div>
+                  <div className="text-slate-500">Opening Stock</div>
+                  <div className="font-mono font-bold text-slate-900 mt-0.5">
+                    {ledgerData.opening_stock} {ledgerItem?.unit}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Current Balance</div>
+                  <div className="font-mono font-bold text-[#0B4EA2] mt-0.5">
+                    {ledgerData.current_balance} {ledgerItem?.unit}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Current Status</div>
+                  <div className="mt-0.5">
+                    <StockStatusBadge status={ledgerData.stock_status as MaterialStockRow['stock_status']} />
+                  </div>
                 </div>
               </div>
-              <div>
-                <div className="text-slate-500">Current Balance</div>
-                <div className="font-mono font-bold text-[#0B4EA2] mt-0.5">
-                  {ledgerData.current_balance} {ledgerItem?.unit}
-                </div>
-              </div>
-              <div>
-                <div className="text-slate-500">Current Status</div>
-                <div className="mt-0.5">
-                  <StockStatusBadge status={ledgerData.stock_status as MaterialStockRow['stock_status']} />
-                </div>
-              </div>
+              {ledgerItem && ledgerData.ledger.length > 0 && (
+                <ReportExportMenu
+                  label="Export Ledger"
+                  reportLabel={`Stock Ledger — ${ledgerItem.material_name}`}
+                  onExport={async (format: ExportFormat) => {
+                    await exportStructuredReport({
+                      format,
+                      filenameBase: `material-ledger-${ledgerItem.material_code}-${TODAY_ISO()}`,
+                      sheetName: 'Item Ledger',
+                      title: `Stock Movement Ledger — ${ledgerItem.material_name} (${ledgerItem.material_code})`,
+                      subtitle: `Site: ${ledgerItem.location_name} · Opening: ${ledgerData.opening_stock} ${ledgerItem.unit} · Current Balance: ${ledgerData.current_balance} ${ledgerItem.unit}`,
+                      columns: [
+                        'Date',
+                        'Transaction Type',
+                        'Qty Change',
+                        'Running Balance',
+                        'Unit',
+                        'Unit Rate (INR)',
+                        'Amount (INR)',
+                        'Supplier',
+                        'Invoice / Challan No.',
+                        'Remarks',
+                        'Recorded By',
+                      ],
+                      rows: ledgerData.ledger.map((tx) => [
+                        tx.transaction_date,
+                        tx.transaction_type,
+                        tx.signed_quantity,
+                        tx.running_balance,
+                        tx.unit,
+                        formatINRPlain(tx.unit_rate || 0),
+                        formatINRPlain(tx.amount || 0),
+                        tx.supplier_name || '-',
+                        tx.invoice_number || '-',
+                        tx.remarks || '',
+                        tx.created_by_name || 'System',
+                      ]),
+                    });
+                  }}
+                />
+              )}
             </div>
 
             {ledgerData.ledger.length === 0 ? (

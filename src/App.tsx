@@ -99,8 +99,16 @@ import { BiometricAttendanceModule } from './components/BiometricAttendanceModul
 import { WorkOrderAttendanceAssignmentModule } from './components/WorkOrderAttendanceAssignmentModule';
 import { AttendanceSuiteModule, SelfiePunchModule } from './components/AttendanceSuiteModule';
 import { AccommodationKitchenModule } from './components/AccommodationKitchenModule';
+import { OnlineDocumentWorkspaceModule } from './components/OnlineDocumentWorkspaceModule';
 import { COMPANY_BRAND, CompanyBrandLockup, CompanyLogoMark } from './components/CompanyBrand';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallBanner';
+import { PublicCompanyWebsite } from './components/PublicCompanyWebsite';
+import {
+  isLoginRoute,
+  PUBLIC_PAGES,
+  resolvePublicPageFromPathname,
+  type PublicPageId,
+} from './lib/publicSiteConfig';
 
 interface NavItem {
   id: string;
@@ -150,6 +158,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'acc-cylinders', label: 'LPG Cylinders', group: 'Accommodation & Kitchen Management', roles: ['admin', 'manager'], icon: <Flame className="w-4 h-4" /> },
   { id: 'acc-reports', label: 'Reports', group: 'Accommodation & Kitchen Management', roles: ['admin', 'manager'], icon: <BarChart3 className="w-4 h-4" /> },
 
+  { id: 'online-documents', label: 'Online Excel & Word Editor', group: 'Documents & Files', roles: ['admin', 'manager'], icon: <FileSpreadsheet className="w-4 h-4" /> },
   { id: 'document-folders', label: 'Document & Folder Manager', group: 'Documents & Files', roles: ['admin'], icon: <FolderOpen className="w-4 h-4" /> },
   { id: 'iocl-forms', label: 'IOCL Forms & Annexure IV', group: 'Documents & Files', roles: ['admin', 'manager'], icon: <FileSpreadsheet className="w-4 h-4" /> },
   { id: 'hr-documents', label: 'HR Documents', group: 'Documents & Files', roles: ['admin', 'manager'], icon: <FolderCheck className="w-4 h-4" /> },
@@ -181,6 +190,7 @@ const HR_ALLOWED_MODULE_IDS = new Set([
   'labour-payments',
   'payroll',
   'iocl-forms',
+  'online-documents',
   'hr-documents',
   'worker-documents',
   'pdf-tools',
@@ -227,6 +237,30 @@ export default function App() {
   } | null>(null);
   const [dismissedPortalWorkCard, setDismissedPortalWorkCard] = useState(false);
   const [dataRefreshVersion, setDataRefreshVersion] = useState(0);
+  const [pendingOfficeDocId, setPendingOfficeDocId] = useState<number | null>(null);
+  const [currentPathname, setCurrentPathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.pathname || '/' : '/'
+  );
+
+  function navigatePublicPath(targetPath: string) {
+    setSignedOutNotice('');
+    setCurrentPathname(targetPath);
+    try {
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState(null, '', targetPath);
+      }
+    } catch {
+      // Ignore history API restrictions in sandboxed iframes
+    }
+  }
+
+  useEffect(() => {
+    const onPopState = () => {
+      setCurrentPathname(window.location.pathname || '/');
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   async function checkAuthStatus() {
     try {
@@ -254,6 +288,62 @@ export default function App() {
       cleanupOffline();
     };
   }, []);
+
+  // Dynamically enforce search-engine indexing boundaries & per-page public SEO metadata:
+  // Private/authenticated views, /login & /gk-admin-access -> noindex, nofollow, noarchive
+  // Public company website pages (/, /about, /services, /projects, /contact, /privacy-policy, /terms) -> index, follow + canonical URL
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const pathname = currentPathname || window.location.pathname || '/';
+    const lowerPath = pathname.toLowerCase();
+    const isPrivatePath =
+      Boolean(user) ||
+      isLoginRoute(pathname) ||
+      lowerPath.startsWith('/gk-admin-access') ||
+      lowerPath.startsWith('/admin') ||
+      lowerPath.startsWith('/dashboard') ||
+      lowerPath.startsWith('/portal') ||
+      lowerPath.startsWith('/staff') ||
+      lowerPath.startsWith('/worker');
+
+    const upsertMeta = (attr: 'name' | 'property', key: string, content: string) => {
+      let el = document.querySelector(`meta[${attr}="${key}"]`) as HTMLMetaElement | null;
+      if (!el) {
+        el = document.createElement('meta');
+        el.setAttribute(attr, key);
+        document.head.appendChild(el);
+      }
+      el.content = content;
+    };
+
+    upsertMeta('name', 'robots', isPrivatePath ? 'noindex, nofollow, noarchive' : 'index, follow');
+
+    let canonicalLink = document.querySelector('link[rel="canonical"]') as HTMLLinkElement | null;
+    if (isPrivatePath) {
+      canonicalLink?.remove();
+      document.title = user
+        ? `${COMPANY_BRAND.companyName} — ${COMPANY_BRAND.appTitle}`
+        : `Portal Login | ${COMPANY_BRAND.companyName}`;
+    } else {
+      const publicPageId: PublicPageId = resolvePublicPageFromPathname(pathname) || 'home';
+      const meta = PUBLIC_PAGES[publicPageId];
+      const canonicalUrl = `${window.location.origin}${meta.path}`;
+      document.title = meta.title;
+      upsertMeta('name', 'description', meta.description);
+      upsertMeta('property', 'og:title', meta.title);
+      upsertMeta('property', 'og:description', meta.description);
+      upsertMeta('property', 'og:url', canonicalUrl);
+      upsertMeta('name', 'twitter:title', meta.title);
+      upsertMeta('name', 'twitter:description', meta.description);
+
+      if (!canonicalLink) {
+        canonicalLink = document.createElement('link');
+        canonicalLink.rel = 'canonical';
+        document.head.appendChild(canonicalLink);
+      }
+      canonicalLink.href = canonicalUrl;
+    }
+  }, [user, activeModule, currentPathname]);
 
   useEffect(() => {
     if (!user) return;
@@ -353,6 +443,13 @@ export default function App() {
     setPendingAttApprovalCount(0);
     setPendingLeaveCount(0);
     setMobileMenuOpen(false);
+    const nextPath = currentPathname.toLowerCase().startsWith('/gk-admin-access') ? '/gk-admin-access' : '/login';
+    setCurrentPathname(nextPath);
+    try {
+      window.history.replaceState(null, '', nextPath);
+    } catch {
+      // Ignore history API restrictions in sandboxed iframes
+    }
     setSignedOutNotice(
       signedOutName
         ? `${signedOutName}, you have been safely signed out of ${COMPANY_BRAND.companyName} — ${COMPANY_BRAND.appTitle}.`
@@ -373,16 +470,33 @@ export default function App() {
   }
 
   if (!user) {
+    const showAuthPortal =
+      needsAdminSetup ||
+      Boolean(signedOutNotice) ||
+      isLoginRoute(currentPathname);
+
+    if (showAuthPortal) {
+      return (
+        <AuthScreen
+          needsAdminSetup={needsAdminSetup}
+          signedOutNotice={signedOutNotice}
+          onClearSignedOutNotice={() => setSignedOutNotice('')}
+          onBackToWebsite={() => navigatePublicPath('/')}
+          onAuthenticated={(u) => {
+            setSignedOutNotice('');
+            setUser(u);
+          }}
+          onAdminSetupComplete={() => setNeedsAdminSetup(false)}
+        />
+      );
+    }
+
+    const publicPageId: PublicPageId = resolvePublicPageFromPathname(currentPathname) || 'home';
     return (
-      <AuthScreen
-        needsAdminSetup={needsAdminSetup}
-        signedOutNotice={signedOutNotice}
-        onClearSignedOutNotice={() => setSignedOutNotice('')}
-        onAuthenticated={(u) => {
-          setSignedOutNotice('');
-          setUser(u);
-        }}
-        onAdminSetupComplete={() => setNeedsAdminSetup(false)}
+      <PublicCompanyWebsite
+        currentPage={publicPageId}
+        onNavigatePage={(pageId) => navigatePublicPath(PUBLIC_PAGES[pageId].path)}
+        onOpenPortalLogin={() => navigatePublicPath('/login')}
       />
     );
   }
@@ -421,6 +535,14 @@ export default function App() {
       }
       if (item.id === 'bank-statements') return hasGranularPermission(user, 'bank_view');
       if (item.id === 'ra-bills') return hasGranularPermission(user, 'ra_bills_view') || hasGranularPermission(user, 'reports_view') || hasGranularPermission(user, 'bank_view') || hasGranularPermission(user, 'credits_view');
+      if (item.id === 'online-documents') {
+        return (
+          hasGranularPermission(user, 'documents_view') ||
+          hasGranularPermission(user, 'documents_upload') ||
+          hasGranularPermission(user, 'expenses_view') ||
+          hasGranularPermission(user, 'expenses_add')
+        );
+      }
       if (item.id === 'iocl-forms' || item.id === 'hr-documents' || item.id === 'worker-documents' || item.id === 'measurements') {
         return hasGranularPermission(user, 'documents_view') || hasGranularPermission(user, 'documents_upload');
       }
@@ -536,7 +658,16 @@ export default function App() {
       case 'ration-rent':
         return <ExpensesModule user={user!} onlyRationRent />;
       case 'expenses':
-        return <ExpensesModule user={user!} onlyRationRent={false} />;
+        return (
+          <ExpensesModule
+            user={user!}
+            onlyRationRent={false}
+            onOpenOfficeDocument={(docId) => {
+              setPendingOfficeDocId(docId);
+              navigateTo('online-documents');
+            }}
+          />
+        );
       case 'bank-statements':
         return <BankStatementsModule user={user!} />;
       case 'ra-bills':
@@ -551,6 +682,14 @@ export default function App() {
             user={user!}
             initialTab={currentNav.id.replace('acc-', '') as 'rooms' | 'rent' | 'kitchen' | 'cylinders' | 'reports'}
             onTabChange={(tab) => navigateTo(`acc-${tab}`)}
+          />
+        ) : null;
+      case 'online-documents':
+        return user!.role === 'admin' || user!.role === 'manager' ? (
+          <OnlineDocumentWorkspaceModule
+            user={user!}
+            initialDocumentId={pendingOfficeDocId}
+            onClearInitialDocument={() => setPendingOfficeDocId(null)}
           />
         ) : null;
       case 'document-folders':
@@ -648,7 +787,9 @@ export default function App() {
                       >
                         <span className="flex items-center gap-2.5 truncate">
                           {item.icon}
-                          <span className="truncate">{item.label}</span>
+                          <span className="truncate">
+                            {item.id === 'android-app' && user.role === 'admin' ? 'Admin App Installer' : item.label}
+                          </span>
                         </span>
                         {item.id === 'notifications' && alertCount > 0 && (
                           <span

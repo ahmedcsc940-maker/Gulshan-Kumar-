@@ -3017,82 +3017,144 @@ operationsRouter.get('/labour-payments', requireAuth, requireRole('admin', 'mana
   });
 });
 
-operationsRouter.post('/labour-payments', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const {
-    worker_id,
-    payment_date,
-    amount,
-    payment_mode = 'Cash',
-    payment_type = 'Wage',
-    reference_no = '',
-    remarks = '',
-  } = req.body ?? {};
+operationsRouter.post(
+  '/labour-payments',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  requirePermission('payroll_manage'),
+  (req: AuthedRequest, res) => {
+    const {
+      worker_id,
+      payment_date,
+      amount,
+      payment_mode = 'Cash',
+      payment_type = 'Wage',
+      reference_no = '',
+      remarks = '',
+      allow_duplicate = false,
+    } = req.body ?? {};
 
-  if (!worker_id || !payment_date || !amount || Number(amount) <= 0 || !['Wage', 'Advance', 'Recovery', 'Loan', 'Loan Recovery'].includes(payment_type)) {
-    res.status(400).json({ error: 'Worker, date, positive amount, and valid payment type (Wage, Advance, Recovery, Loan, Loan Recovery) are required' });
-    return;
-  }
+    const numAmount = Math.round(Number(amount) * 100) / 100;
+    const cleanDate = String(payment_date || '').trim();
+    const cleanMode = String(payment_mode || 'Cash').trim() || 'Cash';
+    const cleanRef = String(reference_no || '').trim().slice(0, 100);
+    const cleanRemarks = String(remarks || '').trim().slice(0, 400);
 
-  const worker = db
-    .prepare(`SELECT id, name, location_id, contract_id FROM workers WHERE id = ?`)
-    .get(Number(worker_id)) as { id: number; name: string; location_id: number; contract_id: number | null } | undefined;
+    if (
+      !worker_id ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(cleanDate) ||
+      !Number.isFinite(numAmount) ||
+      numAmount <= 0 ||
+      numAmount > 50_000_000 ||
+      !['Wage', 'Advance', 'Recovery', 'Loan', 'Loan Recovery'].includes(payment_type)
+    ) {
+      res.status(400).json({
+        error:
+          'Worker, valid YYYY-MM-DD date, positive amount, and valid payment type (Wage, Advance, Recovery, Loan, Loan Recovery) are required',
+      });
+      return;
+    }
 
-  if (!worker) {
-    res.status(404).json({ error: 'Worker not found' });
-    return;
-  }
-  if (!canAccessWorkerRow(req.user!, worker)) {
-    res.status(403).json({ error: 'Access denied: worker does not belong to your assigned Work Order' });
-    return;
-  }
+    const worker = db
+      .prepare(`SELECT id, name, location_id, contract_id FROM workers WHERE id = ? AND is_deleted = 0`)
+      .get(Number(worker_id)) as { id: number; name: string; location_id: number; contract_id: number | null } | undefined;
 
-  // Link payment record to the worker's active saved bank account (with non-sensitive snapshots for auditability)
-  const activeBank = db
-    .prepare(
-      `SELECT id, bank_name, ifsc_code, account_last4
-       FROM worker_bank_accounts
-       WHERE worker_id = ? AND COALESCE(is_deleted, 0) = 0
-       ORDER BY id DESC LIMIT 1`
-    )
-    .get(worker.id) as { id: number; bank_name: string; ifsc_code: string; account_last4: string } | undefined;
+    if (!worker) {
+      res.status(404).json({ error: 'Worker not found' });
+      return;
+    }
+    if (!canAccessWorkerRow(req.user!, worker)) {
+      res.status(403).json({ error: 'Access denied: worker does not belong to your assigned Work Order' });
+      return;
+    }
 
-  const info = db
-    .prepare(
-      `INSERT INTO labour_payments (
-         worker_id, location_id, contract_id, payment_date, amount, payment_mode, payment_type,
-         reference_no, remarks, bank_account_id, bank_name_snapshot, ifsc_snapshot, account_last4_snapshot, created_by
-       )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      worker.id,
-      worker.location_id,
-      worker.contract_id,
-      String(payment_date),
-      Math.round(Number(amount) * 100) / 100,
-      String(payment_mode).trim() || 'Cash',
-      payment_type,
-      String(reference_no).trim(),
-      String(remarks).trim(),
-      activeBank?.id ?? null,
-      activeBank?.bank_name ?? '',
-      activeBank?.ifsc_code ?? '',
-      activeBank?.account_last4 ?? '',
-      req.user!.id
+    // Link payment record to the worker's active saved bank account (with non-sensitive snapshots for auditability)
+    const activeBank = db
+      .prepare(
+        `SELECT id, bank_name, ifsc_code, account_last4
+         FROM worker_bank_accounts
+         WHERE worker_id = ? AND COALESCE(is_deleted, 0) = 0
+         ORDER BY id DESC LIMIT 1`
+      )
+      .get(worker.id) as { id: number; bank_name: string; ifsc_code: string; account_last4: string } | undefined;
+
+    const result = db.transaction(() => {
+      if (!allow_duplicate) {
+        if (cleanRef) {
+          const dupRef = db
+            .prepare(
+              `SELECT id FROM labour_payments
+               WHERE worker_id = ? AND reference_no = ? AND ABS(amount - ?) < 0.01 AND is_deleted = 0
+               LIMIT 1`
+            )
+            .get(worker.id, cleanRef, numAmount) as { id: number } | undefined;
+          if (dupRef) {
+            return { duplicate: true as const, existingId: dupRef.id };
+          }
+        }
+        const recentDup = db
+          .prepare(
+            `SELECT id FROM labour_payments
+             WHERE worker_id = ? AND payment_date = ? AND ABS(amount - ?) < 0.01
+               AND payment_type = ? AND payment_mode = ? AND reference_no = ?
+               AND is_deleted = 0
+               AND created_at >= datetime('now', '-2 minutes')
+             LIMIT 1`
+          )
+          .get(worker.id, cleanDate, numAmount, payment_type, cleanMode, cleanRef) as { id: number } | undefined;
+        if (recentDup) {
+          return { duplicate: true as const, existingId: recentDup.id };
+        }
+      }
+
+      const info = db
+        .prepare(
+          `INSERT INTO labour_payments (
+             worker_id, location_id, contract_id, payment_date, amount, payment_mode, payment_type,
+             reference_no, remarks, bank_account_id, bank_name_snapshot, ifsc_snapshot, account_last4_snapshot, created_by
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          worker.id,
+          worker.location_id,
+          worker.contract_id,
+          cleanDate,
+          numAmount,
+          cleanMode,
+          payment_type,
+          cleanRef,
+          cleanRemarks,
+          activeBank?.id ?? null,
+          activeBank?.bank_name ?? '',
+          activeBank?.ifsc_code ?? '',
+          activeBank?.account_last4 ?? '',
+          req.user!.id
+        );
+      return { duplicate: false as const, insertedId: info.lastInsertRowid };
+    })();
+
+    if (result.duplicate) {
+      res.status(409).json({
+        error: 'Duplicate payment detected for this worker, date, and amount. Please check existing payments.',
+        existing_id: result.existingId,
+      });
+      return;
+    }
+
+    const bankLogNote = activeBank?.account_last4
+      ? ` (linked bank: ${activeBank.bank_name || 'Bank'} ${maskAccountNumber(activeBank.account_last4)})`
+      : '';
+    logActivity(
+      req.user,
+      'LABOUR_PAYMENT',
+      'Labour Payments',
+      result.insertedId,
+      `${payment_type} INR ${numAmount} recorded for ${worker.name} (${cleanMode})${bankLogNote}`
     );
-
-  const bankLogNote = activeBank?.account_last4
-    ? ` (linked bank: ${activeBank.bank_name || 'Bank'} ${maskAccountNumber(activeBank.account_last4)})`
-    : '';
-  logActivity(
-    req.user,
-    'LABOUR_PAYMENT',
-    'Labour Payments',
-    info.lastInsertRowid,
-    `${payment_type} INR ${amount} recorded for ${worker.name} (${payment_mode})${bankLogNote}`
-  );
-  res.status(201).json({ id: info.lastInsertRowid, bank_account_id: activeBank?.id ?? null });
-});
+    res.status(201).json({ id: result.insertedId, bank_account_id: activeBank?.id ?? null });
+  }
+);
 
 // ================= MATERIAL MANAGEMENT =================
 

@@ -5,31 +5,57 @@ import {
   buildEnrichedAuthUser,
   buildWorkOrderScopeSql,
   canAccessContract,
+  checkLoginThrottle,
+  clearFailedLogins,
   createSession,
   generateNextStaffCode,
+  getClientIp,
   hasAnyAdmin,
+  hashOpaqueToken,
   hashOtp,
   hashPassword,
   logActivity,
   maskAadhaarNumber,
   rateLimitMiddleware,
+  recordFailedLogin,
   requireAuth,
   requireRole,
   resolveSupervisorContext,
+  resolveUserFromAuthHeader,
   revokeAllUserSessions,
   revokeSession,
+  rotateSession,
   verifyPassword,
   type AuthedRequest,
   type UserRole,
 } from '../auth.ts';
+import {
+  buildOtpAuthUri,
+  decryptMfaSecret,
+  encryptMfaSecret,
+  generateRecoveryCodes,
+  generateTotpSecret,
+  validateStrongPassword,
+  verifyAndConsumeRecoveryCode,
+  verifyTotpCode,
+} from '../totp.ts';
 import { memoryUpload, savePrivateFile } from '../fileStorage.ts';
 import { mergeBoolInt, mergeEnum, mergeNullableId, mergeText, parseClearFields } from '../safeUpdate.ts';
 
 export const authUsersRouter = Router();
 
-const loginRateLimit = rateLimitMiddleware('login', 15, 60 * 1000);
+const AUTH_RATE_LIMIT_MAX = Math.max(5, Number(process.env.AUTH_RATE_LIMIT_MAX) || 15);
+const loginRateLimit = rateLimitMiddleware('login', AUTH_RATE_LIMIT_MAX, 60 * 1000);
+const mfaRateLimit = rateLimitMiddleware('mfa_verify', 10, 5 * 60 * 1000);
 const otpRateLimit = rateLimitMiddleware('otp', 8, 5 * 60 * 1000);
 const regRateLimit = rateLimitMiddleware('register', 10, 10 * 60 * 1000);
+
+function maskTail(raw: unknown, keep = 4): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.length <= keep) return '*'.repeat(s.length);
+  return `${'X'.repeat(Math.max(4, s.length - keep))}${s.slice(-keep)}`;
+}
 
 // Public auth status check
 authUsersRouter.get('/auth/status', (_req, res) => {
@@ -71,12 +97,12 @@ authUsersRouter.post('/public/otp/send', otpRateLimit, (req, res) => {
   ).run(mobile, otpHash, expiresAt);
 
   const smsConfigured = Boolean(process.env.SMS_GATEWAY_URL);
+  const allowDevPreview = !smsConfigured && process.env.NODE_ENV !== 'production';
   res.json({
     ok: true,
     expiresInSeconds: 600,
     deliveryMode: smsConfigured ? 'sms' : 'preview',
-    // When no live SMS gateway secret is configured, surface preview OTP clearly so mobile registration can be tested end-to-end
-    ...(smsConfigured ? {} : { previewOtp: code }),
+    ...(allowDevPreview ? { previewOtp: code } : {}),
   });
 });
 
@@ -439,7 +465,14 @@ authUsersRouter.post('/public/staff-registration-status', otpRateLimit, (req, re
     res.status(404).json({ error: 'No registration application found matching those details' });
     return;
   }
-  res.json({ registration: row });
+  const safeRow = {
+    ...(row as Record<string, unknown>),
+    bank_account_number: maskTail((row as Record<string, unknown>).bank_account_number, 4),
+    pan_number: maskTail((row as Record<string, unknown>).pan_number, 4),
+    uan_number: maskTail((row as Record<string, unknown>).uan_number, 4),
+    esic_ip_number: maskTail((row as Record<string, unknown>).esic_ip_number, 4),
+  };
+  res.json({ registration: safeRow });
 });
 
 // Public worker correction resubmission when Admin/Staff sets status to 'Correction Requested'
@@ -461,6 +494,7 @@ authUsersRouter.post('/public/staff-registration-resubmit', regRateLimit, (req, 
   } = req.body ?? {};
 
   const cleanMobile = String(mobile || '').replace(/\s+/g, '').trim();
+  const cleanDob = String(date_of_birth || '').trim();
   const reg = db
     .prepare(`SELECT * FROM staff_registrations WHERE id = ? AND mobile = ?`)
     .get(Number(registration_id), cleanMobile) as
@@ -471,14 +505,21 @@ authUsersRouter.post('/public/staff-registration-resubmit', regRateLimit, (req, 
     res.status(404).json({ error: 'Registration application not found' });
     return;
   }
-  if (reg.date_of_birth && date_of_birth && reg.date_of_birth !== String(date_of_birth).trim()) {
-    res.status(403).json({ error: 'Date of Birth does not match this registration' });
+  if (reg.date_of_birth && (!cleanDob || reg.date_of_birth !== cleanDob)) {
+    res.status(403).json({ error: 'Date of Birth is required and must match this registration' });
     return;
   }
   if (reg.status !== 'Correction Requested') {
     res.status(409).json({ error: 'Corrections can only be resubmitted when status is Correction Requested' });
     return;
   }
+
+  const ignoreMasked = (val: unknown) => {
+    if (val === undefined || val === null) return null;
+    const s = String(val).trim();
+    if (!s || /^X{3,}/i.test(s)) return null;
+    return s;
+  };
 
   db.prepare(
     `UPDATE staff_registrations
@@ -497,12 +538,12 @@ authUsersRouter.post('/public/staff-registration-resubmit', regRateLimit, (req, 
      WHERE id = ?`
   ).run(
     address !== undefined ? String(address).trim() : null,
-    pan_number !== undefined ? String(pan_number).trim().toUpperCase() : null,
-    bank_account_number !== undefined ? String(bank_account_number).trim() : null,
+    ignoreMasked(pan_number)?.toUpperCase() ?? null,
+    ignoreMasked(bank_account_number),
     bank_ifsc !== undefined ? String(bank_ifsc).trim().toUpperCase() : null,
     bank_name !== undefined ? String(bank_name).trim() : null,
-    uan_number !== undefined ? String(uan_number).trim() : null,
-    esic_ip_number !== undefined ? String(esic_ip_number).trim() : null,
+    ignoreMasked(uan_number),
+    ignoreMasked(esic_ip_number),
     gate_pass_number !== undefined ? String(gate_pass_number).trim() : null,
     gate_pass_company !== undefined ? String(gate_pass_company).trim() : null,
     gate_pass_expiry !== undefined ? String(gate_pass_expiry).trim() : null,
@@ -519,7 +560,7 @@ authUsersRouter.post('/public/staff-registration-resubmit', regRateLimit, (req, 
   res.json({ ok: true, status: 'Pending Manager Review' });
 });
 
-// ================= PUBLIC OLD USER ACCOUNT RECOVERY (EMAIL + MOBILE OTP) =================
+// ================= PUBLIC OLD USER ACCOUNT RECOVERY (NON-ADMIN, SMS GATEWAY REQUIRED) =================
 
 authUsersRouter.post('/public/account-recovery/send-otp', otpRateLimit, (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
@@ -527,6 +568,15 @@ authUsersRouter.post('/public/account-recovery/send-otp', otpRateLimit, (req, re
 
   if (!email || !mobile) {
     res.status(400).json({ error: 'Enter both your registered email address and mobile number' });
+    return;
+  }
+
+  const smsConfigured = Boolean(process.env.SMS_GATEWAY_URL);
+  if (!smsConfigured) {
+    res.status(503).json({
+      error:
+        'Self-service SMS recovery is not configured on this server. Please contact your Company Administrator to reset your password.',
+    });
     return;
   }
 
@@ -540,30 +590,26 @@ authUsersRouter.post('/public/account-recovery/send-otp', otpRateLimit, (req, re
     | { id: number; full_name: string; email: string; mobile: string; role: UserRole; is_active: number }
     | undefined;
 
-  if (!userRow) {
-    res.status(404).json({ error: 'No user account found matching that email and mobile number' });
-    return;
+  // Never allow public unauthenticated self-service recovery for Admin accounts, and never enumerate accounts
+  if (userRow && userRow.role !== 'admin') {
+    const code = String(crypto.randomInt(100000, 999999));
+    const otpHash = hashOtp(`${email}|${mobile}`, code);
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+
+    db.prepare(`DELETE FROM otp_verifications WHERE mobile = ? AND purpose = 'account_recovery'`).run(mobile);
+    db.prepare(
+      `INSERT INTO otp_verifications (mobile, purpose, otp_hash, attempts, verified, expires_at)
+       VALUES (?, 'account_recovery', ?, 0, 0, ?)`
+    ).run(mobile, otpHash, expiresAt);
+
+    logActivity(null, 'ACCOUNT_RECOVERY_OTP_REQUESTED', 'Auth', userRow.id, `Recovery OTP generated for non-admin account`);
   }
 
-  const code = String(crypto.randomInt(100000, 999999));
-  const otpHash = hashOtp(`${email}|${mobile}`, code);
-  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-
-  db.prepare(`DELETE FROM otp_verifications WHERE mobile = ? AND purpose = 'account_recovery'`).run(mobile);
-  db.prepare(
-    `INSERT INTO otp_verifications (mobile, purpose, otp_hash, attempts, verified, expires_at)
-     VALUES (?, 'account_recovery', ?, 0, 0, ?)`
-  ).run(mobile, otpHash, expiresAt);
-
-  const smsConfigured = Boolean(process.env.SMS_GATEWAY_URL);
   res.json({
     ok: true,
-    fullName: userRow.full_name,
-    role: userRow.role,
-    isDeactivated: userRow.is_active === 0,
     expiresInSeconds: 600,
-    deliveryMode: smsConfigured ? 'sms' : 'preview',
-    ...(smsConfigured ? {} : { previewOtp: code }),
+    deliveryMode: 'sms',
+    message: 'If a matching non-admin account exists, a 6-digit recovery OTP has been sent to the registered mobile number.',
   });
 });
 
@@ -577,8 +623,9 @@ authUsersRouter.post('/public/account-recovery/reset', otpRateLimit, (req, res) 
     res.status(400).json({ error: 'Registered email, mobile number, and 6-digit OTP are required' });
     return;
   }
-  if (newPassword.length < 8) {
-    res.status(400).json({ error: 'New password must be at least 8 characters long' });
+  const pwdCheck = validateStrongPassword(newPassword, false);
+  if (!pwdCheck.valid) {
+    res.status(400).json({ error: pwdCheck.error });
     return;
   }
 
@@ -602,8 +649,8 @@ authUsersRouter.post('/public/account-recovery/reset', otpRateLimit, (req, res) 
       }
     | undefined;
 
-  if (!userRow) {
-    res.status(404).json({ error: 'Account not found' });
+  if (!userRow || userRow.role === 'admin') {
+    res.status(400).json({ error: 'Invalid or expired recovery request' });
     return;
   }
 
@@ -616,7 +663,7 @@ authUsersRouter.post('/public/account-recovery/reset', otpRateLimit, (req, res) 
     .get(mobile) as { id: number; otp_hash: string; attempts: number; expires_at: string } | undefined;
 
   if (!otpRecord) {
-    res.status(400).json({ error: 'No active recovery OTP found. Please request a new OTP.' });
+    res.status(400).json({ error: 'Invalid or expired recovery OTP. Please request a new OTP.' });
     return;
   }
   if (new Date(otpRecord.expires_at).getTime() <= Date.now()) {
@@ -670,8 +717,8 @@ authUsersRouter.post('/public/account-recovery/reset', otpRateLimit, (req, res) 
     subRole: userRow.sub_role || '',
     message:
       userRow.is_active === 0
-        ? 'Your password has been reset, but your old account is currently deactivated. Ask your Administrator to reactivate it under User Accounts → Recover Old Accounts.'
-        : 'Your old account password has been recovered. You can now sign in with your new password.',
+        ? 'Your password has been reset, but your account is currently deactivated. Ask your Administrator to reactivate it.'
+        : 'Your account password has been updated. You can now sign in with your new password.',
   });
 });
 
@@ -687,8 +734,9 @@ authUsersRouter.post('/auth/setup-admin', (req, res) => {
     res.status(400).json({ error: 'A valid email address is required' });
     return;
   }
-  if (!password || typeof password !== 'string' || password.length < 8) {
-    res.status(400).json({ error: 'Password must be at least 8 characters long' });
+  const pwdCheck = validateStrongPassword(String(password || ''), true);
+  if (!pwdCheck.valid) {
+    res.status(400).json({ error: pwdCheck.error });
     return;
   }
 
@@ -734,21 +782,53 @@ authUsersRouter.post('/auth/setup-admin', (req, res) => {
   }
 });
 
-authUsersRouter.post('/auth/login', loginRateLimit, async (req, res) => {
+authUsersRouter.post('/auth/login', loginRateLimit, async (req: AuthedRequest, res) => {
   const { email, identifier, password, portal } = req.body ?? {};
   const loginKey = String(identifier || email || '').trim();
   const normalizedKey = loginKey.toLowerCase();
   const cleanedMobile = loginKey.replace(/\s+/g, '');
   const upperCode = loginKey.toUpperCase();
+  const clientIp = getClientIp(req);
 
   if (!loginKey || !password || typeof password !== 'string') {
     res.status(400).json({ error: 'Email, mobile number, or Worker ID and password are required' });
     return;
   }
   if (!['admin', 'manager', 'hr', 'staff'].includes(portal)) {
-    res.status(400).json({ error: 'Please select a valid login portal (Admin, Staff, HR, or Worker)' });
+    res.status(400).json({ error: 'Invalid login portal selected' });
     return;
   }
+
+  const throttle = checkLoginThrottle(clientIp, normalizedKey);
+  if (!throttle.allowed) {
+    const mins = Math.ceil((throttle.retryAfterSec || 60) / 60);
+    res.setHeader('Retry-After', String(throttle.retryAfterSec || 60));
+    res.status(429).json({
+      error: `Too many failed login attempts. Please wait ${mins} minute(s) before trying again.`,
+    });
+    return;
+  }
+  if (throttle.delayMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, throttle.delayMs));
+  }
+
+  const failGeneric = (auditDetail: string, targetUserId: number | string = '') => {
+    const outcome = recordFailedLogin(clientIp, normalizedKey);
+    logActivity(
+      null,
+      outcome.locked ? 'AUTH_LOCKOUT_TRIGGERED' : 'LOGIN_FAILED',
+      'Auth',
+      targetUserId,
+      `${auditDetail} (portal=${portal}, ip=${clientIp}, failures=${outcome.failedCount})`
+    );
+    if (outcome.locked) {
+      res.status(429).json({
+        error: `Too many failed login attempts. Access is temporarily locked for ${outcome.lockoutMinutes} minutes.`,
+      });
+      return;
+    }
+    res.status(401).json({ error: 'Invalid login credentials' });
+  };
 
   const row = db
     .prepare(
@@ -781,36 +861,32 @@ authUsersRouter.post('/auth/login', loginRateLimit, async (req, res) => {
     | undefined;
 
   if (!row) {
-    // Give helpful status message if a pending worker registration exists
     if (portal === 'staff') {
       const pendingReg = db
         .prepare(
-          `SELECT status, correction_notes FROM staff_registrations
+          `SELECT status FROM staff_registrations
            WHERE email = ? COLLATE NOCASE OR REPLACE(mobile, ' ', '') = ?
            ORDER BY id DESC LIMIT 1`
         )
-        .get(normalizedKey, cleanedMobile) as { status: string; correction_notes: string } | undefined;
+        .get(normalizedKey, cleanedMobile) as { status: string } | undefined;
       if (pendingReg && pendingReg.status !== 'Approved') {
-        const extra = pendingReg.status === 'Correction Requested' && pendingReg.correction_notes
-          ? ` Requested changes: ${pendingReg.correction_notes}`
-          : '';
         res.status(403).json({
-          error: `Your Worker registration is currently "${pendingReg.status}".${extra} Login is activated once review and Admin approval are complete.`,
+          error: `Your Worker registration is currently "${pendingReg.status}". Login activates after approval.`,
         });
         return;
       }
     }
-    res.status(401).json({ error: 'Invalid credentials (Email / Mobile / Worker ID or password)' });
+    failGeneric('Unknown account or invalid identifier');
     return;
   }
 
   if (!verifyPassword(password, row.password_hash)) {
-    res.status(401).json({ error: 'Invalid credentials (Email / Mobile / Worker ID or password)' });
+    failGeneric('Invalid password', row.id);
     return;
   }
 
   if (!row.is_active) {
-    res.status(403).json({ error: 'This account is deactivated. Contact your Administrator to recover your old account.' });
+    failGeneric('Attempted login to deactivated account', row.id);
     return;
   }
 
@@ -825,23 +901,365 @@ authUsersRouter.post('/auth/login', loginRateLimit, async (req, res) => {
       : 'staff';
 
   if (actualPortal !== portal) {
-    const portalLabels: Record<'admin' | 'manager' | 'hr' | 'staff', string> = {
-      admin: 'Admin Control Login',
-      manager: 'Staff Login',
-      hr: 'HR Login',
-      staff: 'Worker Login',
-    };
-    res.status(403).json({
-      error: `This account belongs to ${portalLabels[actualPortal]}. Please switch to the ${portalLabels[actualPortal]} portal.`,
+    // Generic error prevents username/admin portal enumeration
+    failGeneric(`Portal mismatch (expected=${actualPortal})`, row.id);
+    return;
+  }
+
+  // Credentials valid — clear failed login buckets
+  clearFailedLogins(clientIp, normalizedKey);
+  const user = buildEnrichedAuthUser(row);
+
+  // If Admin has TOTP Authenticator MFA enabled, require second factor before issuing full session
+  if (user.role === 'admin' && user.mfa_enabled) {
+    const rawChallenge = crypto.randomBytes(32).toString('base64url');
+    const challengeHash = hashOpaqueToken(`mfa:${rawChallenge}`);
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+    db.prepare(`DELETE FROM admin_mfa_challenges WHERE user_id = ? AND consumed = 0`).run(user.id);
+    db.prepare(
+      `INSERT INTO admin_mfa_challenges (challenge_hash, user_id, attempts, consumed, expires_at)
+       VALUES (?, ?, 0, 0, ?)`
+    ).run(challengeHash, user.id, expiresAt);
+    logActivity(user, 'ADMIN_MFA_CHALLENGE_ISSUED', 'Auth', user.id, `MFA verification required (ip=${clientIp})`);
+    res.json({
+      mfa_required: true,
+      mfa_challenge_token: rawChallenge,
+      expires_in_seconds: 300,
     });
     return;
   }
 
-  const user = buildEnrichedAuthUser(row);
-
-  const { token, expiresAt } = createSession(user);
-  logActivity(user, 'LOGIN', 'Auth', user.id, `Signed in via ${portal} portal`);
+  // Rotate any existing session token sent in Authorization header to prevent session fixation
+  resolveUserFromAuthHeader(req);
+  const { token, expiresAt } = rotateSession(user, req.sessionTokenHash);
+  logActivity(
+    user,
+    user.role === 'admin' ? 'ADMIN_LOGIN_SUCCESS' : 'LOGIN',
+    'Auth',
+    user.id,
+    `Signed in via ${portal} portal (ip=${clientIp})`
+  );
   res.json({ token, expiresAt, user });
+});
+
+// ================= ADMIN TOTP MFA (AUTHENTICATOR APP + RECOVERY CODES) =================
+
+authUsersRouter.post('/auth/mfa/login-verify', mfaRateLimit, async (req: AuthedRequest, res) => {
+  const challengeToken = String(req.body?.mfa_challenge_token || '').trim();
+  const rawCode = String(req.body?.code || '').trim();
+  const clientIp = getClientIp(req);
+
+  if (!challengeToken || !rawCode) {
+    res.status(400).json({ error: 'Verification challenge and authenticator or recovery code are required' });
+    return;
+  }
+
+  const challengeHash = hashOpaqueToken(`mfa:${challengeToken}`);
+  const challenge = db
+    .prepare(
+      `SELECT id, user_id, attempts, consumed, expires_at
+       FROM admin_mfa_challenges
+       WHERE challenge_hash = ?`
+    )
+    .get(challengeHash) as
+    | { id: number; user_id: number; attempts: number; consumed: number; expires_at: string }
+    | undefined;
+
+  if (!challenge || challenge.consumed === 1 || new Date(challenge.expires_at).getTime() <= Date.now()) {
+    res.status(401).json({ error: 'MFA verification session expired. Please sign in again.' });
+    return;
+  }
+
+  if (challenge.attempts >= 5) {
+    db.prepare(`UPDATE admin_mfa_challenges SET consumed = 1 WHERE id = ?`).run(challenge.id);
+    logActivity(null, 'ADMIN_MFA_LOCKED', 'Auth', challenge.user_id, `MFA challenge exhausted (ip=${clientIp})`);
+    res.status(429).json({ error: 'Too many invalid verification attempts. Please sign in again.' });
+    return;
+  }
+
+  const mfaCfg = db
+    .prepare(`SELECT totp_secret_enc, is_enabled, recovery_codes_json FROM admin_mfa_configs WHERE user_id = ?`)
+    .get(challenge.user_id) as
+    | { totp_secret_enc: string; is_enabled: number; recovery_codes_json: string }
+    | undefined;
+
+  const userRow = db
+    .prepare(
+      `SELECT id, full_name, email, mobile, role, sub_role, is_active, worker_id, staff_code,
+              COALESCE(can_view_full_bank_details, 0) as can_view_full_bank_details,
+              COALESCE(admin_otp_enabled, 1) as admin_otp_enabled,
+              COALESCE(mobile_verified, 0) as mobile_verified
+       FROM users WHERE id = ? AND role = 'admin' AND is_active = 1`
+    )
+    .get(challenge.user_id) as
+    | {
+        id: number;
+        full_name: string;
+        email: string;
+        mobile: string;
+        role: UserRole;
+        sub_role: string;
+        is_active: number;
+        worker_id: number | null;
+        staff_code: string;
+        can_view_full_bank_details: number;
+        admin_otp_enabled: number;
+        mobile_verified: number;
+      }
+    | undefined;
+
+  if (!mfaCfg || !mfaCfg.is_enabled || !userRow) {
+    res.status(401).json({ error: 'MFA verification unavailable. Please sign in again.' });
+    return;
+  }
+
+  const secret = decryptMfaSecret(mfaCfg.totp_secret_enc);
+  let verified = verifyTotpCode(secret, rawCode);
+  let recoveryUsed = false;
+  let remainingRecoveryCodes: string[] = [];
+
+  try {
+    const parsed = JSON.parse(mfaCfg.recovery_codes_json || '[]');
+    if (Array.isArray(parsed)) remainingRecoveryCodes = parsed.map(String);
+  } catch {
+    remainingRecoveryCodes = [];
+  }
+
+  if (!verified && rawCode.replace(/\s+/g, '').length >= 8) {
+    const rec = verifyAndConsumeRecoveryCode(rawCode, remainingRecoveryCodes);
+    if (rec.valid) {
+      verified = true;
+      recoveryUsed = true;
+      remainingRecoveryCodes = rec.remaining;
+    }
+  }
+
+  if (!verified) {
+    db.prepare(`UPDATE admin_mfa_challenges SET attempts = attempts + 1 WHERE id = ?`).run(challenge.id);
+    logActivity(
+      null,
+      'ADMIN_MFA_LOGIN_FAILED',
+      'Auth',
+      userRow.id,
+      `Invalid MFA code entered (attempt ${challenge.attempts + 1}/5, ip=${clientIp})`
+    );
+    res.status(401).json({ error: 'Invalid authenticator code or recovery code' });
+    return;
+  }
+
+  db.transaction(() => {
+    db.prepare(`UPDATE admin_mfa_challenges SET consumed = 1 WHERE id = ?`).run(challenge.id);
+    db.prepare(
+      `UPDATE admin_mfa_configs
+       SET recovery_codes_json = ?,
+           last_verified_at = datetime('now'),
+           failed_attempts = 0,
+           locked_until = NULL,
+           updated_at = datetime('now')
+       WHERE user_id = ?`
+    ).run(JSON.stringify(remainingRecoveryCodes), userRow.id);
+  })();
+
+  const user = buildEnrichedAuthUser(userRow);
+  const { token, expiresAt } = rotateSession(user, null);
+  logActivity(
+    user,
+    'ADMIN_MFA_LOGIN_SUCCESS',
+    'Auth',
+    user.id,
+    `Admin signed in with ${recoveryUsed ? 'single-use recovery code' : 'TOTP authenticator'} (ip=${clientIp})`
+  );
+  res.json({
+    token,
+    expiresAt,
+    user,
+    recovery_code_used: recoveryUsed,
+    recovery_codes_remaining: remainingRecoveryCodes.length,
+  });
+});
+
+authUsersRouter.get('/auth/mfa/status', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+  const row = db
+    .prepare(
+      `SELECT is_enabled, enrolled_at, last_verified_at, recovery_codes_json,
+              CASE WHEN pending_secret_enc != '' THEN 1 ELSE 0 END as has_pending
+       FROM admin_mfa_configs WHERE user_id = ?`
+    )
+    .get(req.user!.id) as
+    | {
+        is_enabled: number;
+        enrolled_at: string | null;
+        last_verified_at: string | null;
+        recovery_codes_json: string;
+        has_pending: number;
+      }
+    | undefined;
+
+  let remaining = 0;
+  try {
+    const parsed = JSON.parse(row?.recovery_codes_json || '[]');
+    if (Array.isArray(parsed)) remaining = parsed.length;
+  } catch {
+    remaining = 0;
+  }
+
+  res.json({
+    enabled: Number(row?.is_enabled || 0) === 1,
+    has_pending: Number(row?.has_pending || 0) === 1,
+    enrolled_at: row?.enrolled_at || null,
+    last_verified_at: row?.last_verified_at || null,
+    recovery_codes_remaining: remaining,
+  });
+});
+
+authUsersRouter.post('/auth/mfa/setup', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+  const secret = generateTotpSecret();
+  const encrypted = encryptMfaSecret(secret);
+  const otpauthUri = buildOtpAuthUri(req.user!.email, secret, 'GK CMS');
+
+  db.prepare(
+    `INSERT INTO admin_mfa_configs (user_id, pending_secret_enc, updated_at)
+     VALUES (?, ?, datetime('now'))
+     ON CONFLICT(user_id) DO UPDATE SET
+       pending_secret_enc = excluded.pending_secret_enc,
+       updated_at = datetime('now')`
+  ).run(req.user!.id, encrypted);
+
+  logActivity(req.user, 'ADMIN_MFA_SETUP_STARTED', 'Auth', req.user!.id, 'Initiated TOTP authenticator enrollment');
+  res.json({
+    ok: true,
+    secret,
+    otpauth_uri: otpauthUri,
+    issuer: 'GK CMS',
+    account: req.user!.email,
+  });
+});
+
+authUsersRouter.post('/auth/mfa/verify-setup', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+  const code = String(req.body?.code || '').trim();
+  const row = db
+    .prepare(`SELECT pending_secret_enc FROM admin_mfa_configs WHERE user_id = ?`)
+    .get(req.user!.id) as { pending_secret_enc?: string } | undefined;
+
+  if (!row?.pending_secret_enc) {
+    res.status(400).json({ error: 'No pending MFA setup found. Start setup first.' });
+    return;
+  }
+
+  const secret = decryptMfaSecret(row.pending_secret_enc);
+  if (!verifyTotpCode(secret, code)) {
+    res.status(400).json({ error: 'Invalid 6-digit authenticator code. Check your device clock and try again.' });
+    return;
+  }
+
+  const { plainCodes, hashedCodes } = generateRecoveryCodes(8);
+  db.prepare(
+    `UPDATE admin_mfa_configs
+     SET totp_secret_enc = pending_secret_enc,
+         pending_secret_enc = '',
+         is_enabled = 1,
+         recovery_codes_json = ?,
+         enrolled_at = datetime('now'),
+         last_verified_at = datetime('now'),
+         updated_at = datetime('now')
+     WHERE user_id = ?`
+  ).run(JSON.stringify(hashedCodes), req.user!.id);
+
+  logActivity(req.user, 'ADMIN_MFA_ENABLED', 'Auth', req.user!.id, 'Enabled TOTP Authenticator 2FA with 8 recovery codes');
+  res.json({
+    ok: true,
+    enabled: true,
+    recovery_codes: plainCodes,
+  });
+});
+
+authUsersRouter.post('/auth/mfa/disable', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+  const currentPassword = String(req.body?.currentPassword || '');
+  const code = String(req.body?.code || '').trim();
+
+  const userRow = db
+    .prepare(`SELECT password_hash FROM users WHERE id = ?`)
+    .get(req.user!.id) as { password_hash: string } | undefined;
+
+  if (!userRow || !verifyPassword(currentPassword, userRow.password_hash)) {
+    res.status(400).json({ error: 'Current password is incorrect' });
+    return;
+  }
+
+  const mfaRow = db
+    .prepare(`SELECT totp_secret_enc, is_enabled, recovery_codes_json FROM admin_mfa_configs WHERE user_id = ?`)
+    .get(req.user!.id) as { totp_secret_enc: string; is_enabled: number; recovery_codes_json: string } | undefined;
+
+  if (!mfaRow || !mfaRow.is_enabled) {
+    res.json({ ok: true, enabled: false });
+    return;
+  }
+
+  const secret = decryptMfaSecret(mfaRow.totp_secret_enc);
+  let hashedCodes: string[] = [];
+  try {
+    const parsed = JSON.parse(mfaRow.recovery_codes_json || '[]');
+    if (Array.isArray(parsed)) hashedCodes = parsed.map(String);
+  } catch {
+    hashedCodes = [];
+  }
+
+  const validTotp = verifyTotpCode(secret, code);
+  const validRec = !validTotp && verifyAndConsumeRecoveryCode(code, hashedCodes).valid;
+  if (!validTotp && !validRec) {
+    res.status(400).json({ error: 'Enter a valid 6-digit authenticator code or recovery code to disable 2FA' });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE admin_mfa_configs
+     SET totp_secret_enc = '',
+         pending_secret_enc = '',
+         is_enabled = 0,
+         recovery_codes_json = '[]',
+         updated_at = datetime('now')
+     WHERE user_id = ?`
+  ).run(req.user!.id);
+
+  logActivity(req.user, 'ADMIN_MFA_DISABLED', 'Auth', req.user!.id, 'Disabled TOTP Authenticator 2FA');
+  res.json({ ok: true, enabled: false });
+});
+
+authUsersRouter.post('/auth/mfa/regenerate-recovery-codes', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+  const currentPassword = String(req.body?.currentPassword || '');
+  const code = String(req.body?.code || '').trim();
+
+  const userRow = db
+    .prepare(`SELECT password_hash FROM users WHERE id = ?`)
+    .get(req.user!.id) as { password_hash: string } | undefined;
+
+  if (!userRow || !verifyPassword(currentPassword, userRow.password_hash)) {
+    res.status(400).json({ error: 'Current password is incorrect' });
+    return;
+  }
+
+  const mfaRow = db
+    .prepare(`SELECT totp_secret_enc, is_enabled FROM admin_mfa_configs WHERE user_id = ?`)
+    .get(req.user!.id) as { totp_secret_enc: string; is_enabled: number } | undefined;
+
+  if (!mfaRow || !mfaRow.is_enabled) {
+    res.status(400).json({ error: 'Authenticator 2FA is not currently enabled' });
+    return;
+  }
+
+  const secret = decryptMfaSecret(mfaRow.totp_secret_enc);
+  if (!verifyTotpCode(secret, code)) {
+    res.status(400).json({ error: 'Invalid 6-digit authenticator code' });
+    return;
+  }
+
+  const { plainCodes, hashedCodes } = generateRecoveryCodes(8);
+  db.prepare(
+    `UPDATE admin_mfa_configs SET recovery_codes_json = ?, updated_at = datetime('now') WHERE user_id = ?`
+  ).run(JSON.stringify(hashedCodes), req.user!.id);
+
+  logActivity(req.user, 'ADMIN_MFA_RECOVERY_REGENERATED', 'Auth', req.user!.id, 'Regenerated 8 single-use recovery codes');
+  res.json({ ok: true, recovery_codes: plainCodes });
 });
 
 authUsersRouter.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
@@ -856,10 +1274,22 @@ authUsersRouter.post('/auth/logout', requireAuth, (req: AuthedRequest, res) => {
   res.json({ ok: true });
 });
 
+authUsersRouter.post('/auth/logout-all', requireAuth, (req: AuthedRequest, res) => {
+  revokeAllUserSessions(req.user!.id);
+  logActivity(req.user, 'LOGOUT_ALL_SESSIONS', 'Auth', req.user!.id, 'Invalidated all active sessions');
+  res.json({ ok: true });
+});
+
 authUsersRouter.post('/auth/change-password', requireAuth, (req: AuthedRequest, res) => {
   const { currentPassword, newPassword } = req.body ?? {};
-  if (!currentPassword || !newPassword || typeof newPassword !== 'string' || newPassword.length < 8) {
-    res.status(400).json({ error: 'Current password and a new password (min 8 characters) are required' });
+  const isAdmin = req.user!.role === 'admin';
+  if (!currentPassword || !newPassword || typeof newPassword !== 'string') {
+    res.status(400).json({ error: 'Current password and new password are required' });
+    return;
+  }
+  const pwdCheck = validateStrongPassword(newPassword, isAdmin);
+  if (!pwdCheck.valid) {
+    res.status(400).json({ error: pwdCheck.error });
     return;
   }
 
@@ -877,8 +1307,11 @@ authUsersRouter.post('/auth/change-password', requireAuth, (req: AuthedRequest, 
     newHash,
     req.user!.id
   );
-  logActivity(req.user, 'PASSWORD_CHANGED', 'Auth', req.user!.id, 'User updated account password');
-  res.json({ ok: true });
+  // Invalidate all existing sessions and rotate current session token
+  revokeAllUserSessions(req.user!.id);
+  const { token, expiresAt } = createSession(req.user!);
+  logActivity(req.user, 'PASSWORD_CHANGED', 'Auth', req.user!.id, 'User updated account password and rotated sessions');
+  res.json({ ok: true, token, expiresAt });
 });
 
 // ================= ADMIN OWNER PROFILE & GMAIL ACCOUNT CORRECTION =================

@@ -17,6 +17,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { apiFetch, getAuthToken, type AuthUser } from '../lib/api';
+import { usePWAInstall } from '../lib/usePWAInstall';
 
 interface PublicApkRelease {
   id: number;
@@ -29,13 +30,16 @@ interface PublicApkRelease {
   download_count?: number;
   created_at: string;
   download_url: string;
+  is_external?: boolean;
 }
 
 interface PublicApkInfoResponse {
   available: boolean;
+  source?: 'uploaded_apk' | 'external_url' | 'none';
   release: PublicApkRelease | null;
   assetlinks_configured?: boolean;
   package_name?: string;
+  message?: string;
 }
 
 interface AdminApkReleaseItem {
@@ -103,6 +107,10 @@ function suggestNextVersion(currentVersion?: string): string {
 export function AndroidAppApkModule({ user }: { user: AuthUser }) {
   const isAdmin = user.role === 'admin';
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const { isInstallable, isInstalled, isIOS, isAndroid, install: triggerPwaInstall } = usePWAInstall();
+  const [installingPwa, setInstallingPwa] = useState(false);
+  const [pwaJustInstalled, setPwaJustInstalled] = useState(false);
+  const [copiedAdminUrl, setCopiedAdminUrl] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [publicInfo, setPublicInfo] = useState<PublicApkInfoResponse | null>(null);
@@ -131,6 +139,13 @@ export function AndroidAppApkModule({ user }: { user: AuthUser }) {
   const [fullscreenDiag, setFullscreenDiag] = useState<FullscreenVerifyResponse | null>(null);
   const [downloadingWebviewZip, setDownloadingWebviewZip] = useState(false);
 
+  // External HTTPS APK URL config (Admin only)
+  const [extApkUrl, setExtApkUrl] = useState('');
+  const [extVersionName, setExtVersionName] = useState('1.0.0');
+  const [extPackageName, setExtPackageName] = useState('com.gulshankumar.cms');
+  const [extReleaseNotes, setExtReleaseNotes] = useState('');
+  const [savingExtUrl, setSavingExtUrl] = useState(false);
+
   const loadData = useCallback(async () => {
     setLoading(true);
     setError('');
@@ -143,15 +158,30 @@ export function AndroidAppApkModule({ user }: { user: AuthUser }) {
       }
 
       if (isAdmin) {
-        const [relRes, assetRes, verifyRes] = await Promise.all([
+        const [relRes, assetRes, verifyRes, extRes] = await Promise.all([
           apiFetch<{ ok: boolean; releases: AdminApkReleaseItem[] }>('/api/admin/android-apk/releases'),
           apiFetch<{ ok: boolean; package_name: string; sha256_fingerprints: string }>('/api/admin/android-apk/assetlinks'),
           apiFetch<FullscreenVerifyResponse>('/api/admin/android-apk/verify-fullscreen'),
+          apiFetch<{
+            ok: boolean;
+            config: {
+              external_apk_url: string;
+              version_name: string;
+              package_name: string;
+              release_notes: string;
+            };
+          }>('/api/admin/android-apk/external-url'),
         ]);
         setReleases(relRes.releases || []);
         setPackageName(assetRes.package_name || '');
         setFingerprints(assetRes.sha256_fingerprints || '');
         setFullscreenDiag(verifyRes);
+        if (extRes?.config) {
+          setExtApkUrl(extRes.config.external_apk_url || '');
+          setExtVersionName(extRes.config.version_name || '1.0.0');
+          setExtPackageName(extRes.config.package_name || 'com.gulshankumar.cms');
+          setExtReleaseNotes(extRes.config.release_notes || '');
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load Android APK information.');
@@ -288,6 +318,36 @@ export function AndroidAppApkModule({ user }: { user: AuthUser }) {
     }
   }
 
+  async function handleSaveExternalUrl(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isAdmin) return;
+    setError('');
+    setSuccessMsg('');
+    setSavingExtUrl(true);
+    try {
+      await apiFetch('/api/admin/android-apk/external-url', {
+        method: 'PUT',
+        body: {
+          external_apk_url: extApkUrl.trim(),
+          version_name: extVersionName.trim(),
+          package_name: extPackageName.trim() || 'com.gulshankumar.cms',
+          release_notes: extReleaseNotes.trim(),
+        },
+      });
+      setSuccessMsg(
+        extApkUrl.trim()
+          ? 'External HTTPS APK download link saved. Users can download directly from the Login page.'
+          : 'External APK download link cleared.'
+      );
+      notifyGlobalApkChanged();
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save external APK URL.');
+    } finally {
+      setSavingExtUrl(false);
+    }
+  }
+
   async function handleDownloadArchived(item: AdminApkReleaseItem) {
     if (item.is_active) {
       window.location.href = '/api/public/android-apk/download';
@@ -398,7 +458,34 @@ export function AndroidAppApkModule({ user }: { user: AuthUser }) {
   }
 
   const activeRelease = publicInfo?.available ? publicInfo.release : null;
-  const directDownloadUrl = `${typeof window !== 'undefined' ? window.location.origin : ''}/api/public/android-apk/download`;
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  const directDownloadUrl = `${currentOrigin}/api/public/android-apk/download`;
+  const adminAccessUrl = `${currentOrigin}/gk-admin-access`;
+
+  async function handleAdminPwaInstall() {
+    if (!isInstallable) return;
+    setInstallingPwa(true);
+    setError('');
+    try {
+      const accepted = await triggerPwaInstall();
+      if (accepted) {
+        setPwaJustInstalled(true);
+        setSuccessMsg('GK CMS App installed on this device. Open it from your Home Screen or Apps menu.');
+      }
+    } finally {
+      setInstallingPwa(false);
+    }
+  }
+
+  async function handleCopyAdminPortalUrl() {
+    try {
+      await navigator.clipboard.writeText(adminAccessUrl);
+      setCopiedAdminUrl(true);
+      setTimeout(() => setCopiedAdminUrl(false), 2500);
+    } catch {
+      setError(`Admin URL: ${adminAccessUrl}`);
+    }
+  }
 
   return (
     <div className="space-y-6">
@@ -407,11 +494,11 @@ export function AndroidAppApkModule({ user }: { user: AuthUser }) {
         <div>
           <h1 className="text-xl font-bold text-slate-900 flex items-center gap-2.5">
             <Smartphone className="w-5 h-5 text-[#0B4EA2]" />
-            Android Mobile App (APK)
+            {isAdmin ? 'Admin App Installer & Android APK Distribution' : 'Android Mobile App (APK)'}
           </h1>
           <p className="text-sm text-slate-600 mt-0.5">
             {isAdmin
-              ? 'Upload and publish the official Android APK app so all Staff, HR, Supervisors, and Workers can download it in 1 click.'
+              ? 'Install the GK CMS App directly on Admin desktop/mobile devices (PWA), manage private Admin access, and publish signed Android APKs for all staff.'
               : 'Download and install the official M/s Gulshan Kumar CMS Android app uploaded by Admin.'}
           </p>
         </div>
@@ -438,6 +525,84 @@ export function AndroidAppApkModule({ user }: { user: AuthUser }) {
           <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
           <span>{successMsg}</span>
         </div>
+      )}
+
+      {/* 0. ADMIN APP INSTALLER (Direct PWA Install + Private Admin Launcher) */}
+      {isAdmin && (
+        <section className="bg-white border border-[#0B4EA2]/30 rounded-xl shadow-xs overflow-hidden">
+          <div className="px-5 py-3.5 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <ShieldCheck className="w-4 h-4 text-emerald-400" />
+              <h2 className="text-sm font-bold">Admin App Installer (Desktop, Android &amp; iOS)</h2>
+            </div>
+            <span className="text-[11px] font-mono text-slate-300">
+              App ID: {publicInfo?.package_name || 'com.gulshankumar.cms'}
+            </span>
+          </div>
+          <div className="p-5 grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <div className="lg:col-span-7 space-y-3">
+              <div className="text-xs font-bold text-slate-900">
+                1. Install GK CMS Admin App Directly on This Device (PWA Standalone App)
+              </div>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Install GK CMS as a standalone application on Windows, macOS, Android, or iPhone without waiting for an APK build. Uses the exact same live server database, session security, TOTP 2FA, and offline queue.
+              </p>
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                {isInstallable && !isInstalled && !pwaJustInstalled ? (
+                  <button
+                    type="button"
+                    disabled={installingPwa}
+                    onClick={() => void handleAdminPwaInstall()}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-[#0B4EA2] hover:bg-[#093E82] disabled:opacity-60 rounded-lg shadow-xs"
+                  >
+                    <Download className="w-4 h-4" />
+                    {installingPwa ? 'Opening Install Prompt...' : 'Install GK CMS App Now (1 Click)'}
+                  </button>
+                ) : isInstalled || pwaJustInstalled ? (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                    Installed &amp; Running in Standalone App Mode
+                  </span>
+                ) : isIOS ? (
+                  <div className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3 w-full">
+                    <strong>iPhone / iPad (Safari):</strong> Tap the <strong>Share</strong> icon →{' '}
+                    <strong>Add to Home Screen</strong> → <strong>Add</strong>.
+                  </div>
+                ) : (
+                  <div className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3 w-full">
+                    <strong>{isAndroid ? 'Android Chrome:' : 'Chrome / Edge Desktop:'}</strong> Open this app in a full browser tab (outside preview frames), then click Chrome&apos;s{' '}
+                    <strong>⋮ menu → Install GK CMS</strong> (or the Install icon in the address bar).
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="lg:col-span-5 bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-2.5">
+              <div className="text-xs font-bold text-slate-900">
+                2. Private Admin Login Entry URL (Bookmark on Admin Device)
+              </div>
+              <p className="text-[11px] text-slate-600 leading-relaxed">
+                Admin login is hidden from the normal staff login page and protected with server-side RBAC, brute-force lockout, and optional Authenticator 2FA.
+              </p>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  value={adminAccessUrl}
+                  className="flex-1 bg-white border border-slate-300 rounded px-2.5 py-1.5 font-mono text-[11px] text-slate-800"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleCopyAdminPortalUrl()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded shrink-0"
+                >
+                  {copiedAdminUrl ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedAdminUrl ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
       )}
 
       {/* 1. ALL-STAFF DOWNLOAD CARD */}
@@ -725,6 +890,74 @@ export function AndroidAppApkModule({ user }: { user: AuthUser }) {
                       Upload &amp; Publish APK for All Staff
                     </>
                   )}
+                </button>
+              </div>
+            </form>
+          </section>
+
+          {/* 2B. ADMIN EXTERNAL HTTPS APK URL OPTION */}
+          <section className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
+            <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ExternalLink className="w-4 h-4 text-[#0B4EA2]" />
+                <h2 className="text-sm font-bold text-slate-900">
+                  Alternative: Configure External Hosted APK URL (HTTPS)
+                </h2>
+              </div>
+              <span className="text-[11px] font-medium text-slate-500">Used if no APK is uploaded above</span>
+            </div>
+            <form onSubmit={handleSaveExternalUrl} className="p-5 sm:p-6 space-y-3">
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                <div className="md:col-span-6">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Direct HTTPS APK URL (Optional)
+                  </label>
+                  <input
+                    type="url"
+                    value={extApkUrl}
+                    onChange={(e) => setExtApkUrl(e.target.value)}
+                    placeholder="https://example.com/releases/GK-CMS-v1.0.0.apk"
+                    className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[#0B4EA2]/20 focus:border-[#0B4EA2]"
+                  />
+                </div>
+                <div className="md:col-span-3">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">APK Version</label>
+                  <input
+                    type="text"
+                    value={extVersionName}
+                    onChange={(e) => setExtVersionName(e.target.value)}
+                    placeholder="1.0.0"
+                    maxLength={40}
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[#0B4EA2]/20 focus:border-[#0B4EA2]"
+                  />
+                </div>
+                <div className="md:col-span-3">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Application ID</label>
+                  <input
+                    type="text"
+                    value={extPackageName}
+                    onChange={(e) => setExtPackageName(e.target.value)}
+                    placeholder="com.gulshankumar.cms"
+                    maxLength={120}
+                    className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[#0B4EA2]/20 focus:border-[#0B4EA2]"
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <input
+                  type="text"
+                  value={extReleaseNotes}
+                  onChange={(e) => setExtReleaseNotes(e.target.value)}
+                  placeholder="Release notes shown on Login Download App modal (optional)"
+                  maxLength={500}
+                  className="flex-1 min-w-[240px] px-3 py-2 text-xs border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[#0B4EA2]/20 focus:border-[#0B4EA2]"
+                />
+                <button
+                  type="submit"
+                  disabled={savingExtUrl}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-900 disabled:opacity-50 rounded-md"
+                >
+                  {savingExtUrl ? 'Saving...' : 'Save External APK Link'}
                 </button>
               </div>
             </form>

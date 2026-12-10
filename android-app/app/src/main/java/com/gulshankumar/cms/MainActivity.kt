@@ -153,14 +153,35 @@ class MainActivity : AppCompatActivity() {
         controller.isAppearanceLightNavigationBars = true
     }
 
+    private fun isTrustedAppOrigin(uri: Uri?): Boolean {
+        if (uri == null) return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        val schemeAllowed = scheme == "https" || (BuildConfig.DEBUG && scheme == "http")
+        return schemeAllowed && allowedHost.isNotEmpty() && host == allowedHost
+    }
+
+    private fun isTrustedGoogleAuthUri(uri: Uri?): Boolean {
+        if (uri == null) return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        return scheme == "https" && (host == "accounts.google.com" || host == "oauth2.googleapis.com")
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
+    @Suppress("DEPRECATION")
     private fun configureWebView() {
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
+
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.databaseEnabled = true
         settings.allowFileAccess = false
-        settings.allowContentAccess = true
+        settings.allowContentAccess = false
+        settings.allowFileAccessFromFileURLs = false
+        settings.allowUniversalAccessFromFileURLs = false
+        settings.saveFormData = false
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
         settings.setSupportZoom(false)
@@ -173,15 +194,15 @@ class MainActivity : AppCompatActivity() {
 
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
-        cookieManager.setAcceptThirdPartyCookies(webView, true)
+        cookieManager.setAcceptThirdPartyCookies(webView, false)
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
             ): Boolean {
-                val uri = request?.url ?: return false
-                val scheme = uri.scheme?.lowercase() ?: return false
+                val uri = request?.url ?: return true
+                val scheme = uri.scheme?.lowercase() ?: return true
 
                 // Open phone, email, WhatsApp, or SMS links in their native Android apps
                 if (scheme == "tel" || scheme == "mailto" || scheme == "sms" || scheme == "whatsapp") {
@@ -193,22 +214,23 @@ class MainActivity : AppCompatActivity() {
                     return true
                 }
 
-                // Keep all GK CMS app navigation inside this standalone WebView (no URL bar)
-                val targetHost = uri.host?.lowercase()
-                if ((scheme == "https" || scheme == "http") && targetHost == allowedHost) {
+                // Keep trusted GK CMS HTTPS navigation inside this standalone WebView (no URL bar)
+                if (isTrustedAppOrigin(uri)) {
                     return false
                 }
 
-                // Keep Google Sign-In / OAuth popups functioning cleanly
-                if (targetHost != null && (targetHost.endsWith(".google.com") || targetHost == "accounts.google.com")) {
+                // Keep Google Sign-In / OAuth flows on verified HTTPS Google auth hosts only
+                if (isTrustedGoogleAuthUri(uri)) {
                     return false
                 }
 
-                // Open external third-party links outside the app
-                try {
-                    startActivity(Intent(Intent.ACTION_VIEW, uri))
-                } catch (_: Exception) {
-                    // Ignore if no browser installed
+                // Only open safe external HTTPS links outside the WebView
+                if (scheme == "https") {
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri))
+                    } catch (_: Exception) {
+                        // Ignore if no browser installed
+                    }
                 }
                 return true
             }
@@ -274,6 +296,17 @@ class MainActivity : AppCompatActivity() {
                 origin: String?,
                 callback: GeolocationPermissions.Callback?
             ) {
+                // Only grant geolocation to the trusted GK CMS HTTPS origin
+                val parsedOrigin = try {
+                    if (origin != null) Uri.parse(origin) else null
+                } catch (_: Exception) {
+                    null
+                }
+                if (!isTrustedAppOrigin(parsedOrigin)) {
+                    callback?.invoke(origin, false, false)
+                    return
+                }
+
                 val hasFine = ContextCompat.checkSelfPermission(
                     this@MainActivity,
                     Manifest.permission.ACCESS_FINE_LOCATION
@@ -299,6 +332,11 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPermissionRequest(request: PermissionRequest?) {
                 if (request == null) return
+                // Only grant camera access to the trusted GK CMS HTTPS origin
+                if (!isTrustedAppOrigin(request.origin)) {
+                    request.deny()
+                    return
+                }
                 val wantsCamera = request.resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
                 if (!wantsCamera) {
                     request.deny()
@@ -309,7 +347,7 @@ class MainActivity : AppCompatActivity() {
                     Manifest.permission.CAMERA
                 ) == PackageManager.PERMISSION_GRANTED
                 if (hasCamera) {
-                    request.grant(request.resources)
+                    request.grant(arrayOf(PermissionRequest.RESOURCE_VIDEO_CAPTURE))
                 } else {
                     pendingWebPermissionRequest = request
                     cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
@@ -317,15 +355,25 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Handle direct HTTP/HTTPS file downloads (PDFs, Excel, CSV, APK)
+        // Handle direct HTTPS file downloads strictly from the trusted GK CMS origin
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             if (url.startsWith("blob:") || url.startsWith("data:")) {
                 Toast.makeText(this, "Preparing report download...", Toast.LENGTH_SHORT).show()
                 return@setDownloadListener
             }
+            val parsedUri = try {
+                Uri.parse(url)
+            } catch (_: Exception) {
+                null
+            }
+            if (!isTrustedAppOrigin(parsedUri)) {
+                Toast.makeText(this, "Blocked untrusted download source.", Toast.LENGTH_SHORT).show()
+                return@setDownloadListener
+            }
             try {
-                val request = DownloadManager.Request(Uri.parse(url))
+                val request = DownloadManager.Request(parsedUri)
                 val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                    .replace(Regex("[^a-zA-Z0-9._-]"), "_")
                 request.setMimeType(mimeType)
                 val cookies = CookieManager.getInstance().getCookie(url)
                 if (!cookies.isNullOrEmpty()) {

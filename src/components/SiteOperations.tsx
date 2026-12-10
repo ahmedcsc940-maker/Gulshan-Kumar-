@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { Pencil, Plus, Trash2 } from 'lucide-react';
-import { apiFetch, computeClearFields, type AuthUser } from '../lib/api';
+import { Pencil, Plus, Trash2, Upload } from 'lucide-react';
+import { apiFetch, computeClearFields, isSupervisorUser, type AuthUser } from '../lib/api';
 import { useActiveWorkOrder } from '../lib/workOrderContext';
 import { MaterialStockOverview } from './MaterialStockOverview';
-import { exportStructuredReport, formatINR, formatINRPlain, TODAY_ISO } from '../lib/exportUtils';
+import { MaterialInvoiceAutoImportModal } from './MaterialInvoiceAutoImportModal';
+import { exportStructuredReport, formatINR, formatINRPlain, TODAY_ISO, type ExportFormat } from '../lib/exportUtils';
 import {
   ConfirmDeleteModal,
   dangerBtnCls,
@@ -1119,6 +1120,7 @@ export function MaterialsModule({ isAdmin = false, user }: { isAdmin?: boolean; 
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
+  const [invoiceModalOpen, setInvoiceModalOpen] = useState(false);
   const [editing, setEditing] = useState<MaterialRow | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<MaterialRow | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -1286,45 +1288,148 @@ export function MaterialsModule({ isAdmin = false, user }: { isAdmin?: boolean; 
     }
   }
 
+  const canUploadInvoice = isAdmin || (user ? !isSupervisorUser(user) : false);
+
+  async function handleExportMaterials(format: ExportFormat) {
+    if (tab === 'stock') {
+      await exportStructuredReport({
+        format,
+        filenameBase: `gulshan-kumar-material-reconciliation-${TODAY_ISO()}`,
+        sheetName: 'Stock Reconciliation',
+        title: 'Material Stock & Reconciliation Summary',
+        subtitle: `Generated on ${TODAY_ISO()} · Total Items: ${stock.length}`,
+        columns: [
+          'Location',
+          'Material Description',
+          'Total Receipts',
+          'Outward / Trf-Out',
+          'Consumption',
+          'Closing Stock',
+          'Unit',
+          'Purchase Cost (INR)',
+          'Consumption Value (INR)',
+          'Reconciliation Status',
+        ],
+        rows: stock.map((s) => {
+          const receipts =
+            s.total_receipts ?? (s.total_inward || 0) + (s.total_return || 0) + (s.total_transfer_in || 0);
+          const outward = (s.total_outward || 0) + (s.total_transfer_out || 0);
+          const consumption = s.total_consumption || 0;
+          const status =
+            s.reconciliation_status ||
+            (s.net_stock < 0 ? 'Negative Discrepancy' : s.net_stock === 0 ? 'Fully Consumed' : 'Balanced');
+          return [
+            s.location_name,
+            s.description,
+            receipts,
+            outward,
+            consumption,
+            s.net_stock,
+            s.unit,
+            formatINRPlain(s.purchase_cost || 0),
+            formatINRPlain(s.consumption_value || 0),
+            status,
+          ];
+        }),
+      });
+      return;
+    }
+
+    await exportStructuredReport({
+      format,
+      filenameBase: `gulshan-kumar-material-ledger-${TODAY_ISO()}`,
+      sheetName: 'Material Ledger',
+      title: 'Material Movement & Invoice Ledger',
+      subtitle: `Generated on ${TODAY_ISO()} · Total Movements: ${records.length} · Purchase Value: ${formatINR(financials.purchase_cost)}`,
+      columns: [
+        'Date',
+        'Movement Type',
+        'Material Description',
+        'Location',
+        'Work Order',
+        'Quantity',
+        'Unit',
+        'Unit Rate (INR)',
+        'Value (INR)',
+        'Supplier',
+        'Invoice / Challan No.',
+        'Payment Status',
+        'Remarks',
+      ],
+      rows: records.map((r) => [
+        r.entry_date,
+        r.entry_type,
+        r.description,
+        r.location_name,
+        r.work_order_number || '-',
+        r.quantity,
+        r.unit || 'Nos',
+        formatINRPlain(r.unit_rate || 0),
+        formatINRPlain(r.amount || 0),
+        r.supplier || '-',
+        r.challan_number || '-',
+        r.payment_status || 'Paid',
+        r.remarks || '',
+      ]),
+    });
+  }
+
   return (
     <div className="space-y-5">
       <SectionHeader
         title="Material Management & Reconciliation"
-        subtitle="Track material Inward, Outward, Consumption, Return, and Inter-Site Transfers with live Stock Reconciliation and Discrepancy detection."
+        subtitle="Track material Inward, Outward, Consumption, Return, and Inter-Site Transfers — or upload any supplier invoice to auto-detect items and update stock."
         actions={
-          <button
-            type="button"
-            onClick={() => {
-              setEditing(null);
-              setForm({
-                location_id: activeContract
-                  ? String(activeContract.location_id)
-                  : !isAdmin && contracts[0]
-                    ? String(contracts[0].location_id)
-                    : locations[0]
-                      ? String(locations[0].id)
-                      : '',
-                destination_location_id: locations[1] ? String(locations[1].id) : '',
-                contract_id: activeContractId || (!isAdmin && contracts[0] ? String(contracts[0].id) : ''),
-                entry_type: 'Inward',
-                description: '',
-                quantity: '',
-                unit: 'Nos',
-                unit_rate: '0',
-                entry_date: TODAY_ISO(),
-                supplier: '',
-                challan_number: '',
-                amount: '0',
-                payment_status: 'Paid',
-                remarks: '',
-              });
-              setModalOpen(true);
-            }}
-            className={primaryBtnCls}
-          >
-            <Plus className="w-4 h-4" />
-            Add Material Movement
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {canUploadInvoice && (
+              <button
+                type="button"
+                onClick={() => setInvoiceModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-amber-400 hover:bg-amber-500 text-slate-950 shadow-xs transition-colors whitespace-nowrap"
+              >
+                <Upload className="w-4 h-4" />
+                Upload Invoice (Auto-Stock)
+              </button>
+            )}
+            <ReportExportMenu
+              onExport={handleExportMaterials}
+              label={tab === 'stock' ? 'Export Reconciliation' : 'Export Ledger'}
+              reportLabel={tab === 'stock' ? 'Material Stock Reconciliation' : 'Material Movement Ledger'}
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setEditing(null);
+                setForm({
+                  location_id: activeContract
+                    ? String(activeContract.location_id)
+                    : !isAdmin && contracts[0]
+                      ? String(contracts[0].location_id)
+                      : locations[0]
+                        ? String(locations[0].id)
+                        : '',
+                  destination_location_id: locations[1] ? String(locations[1].id) : '',
+                  contract_id: activeContractId || (!isAdmin && contracts[0] ? String(contracts[0].id) : ''),
+                  entry_type: 'Inward',
+                  description: '',
+                  quantity: '',
+                  unit: 'Nos',
+                  unit_rate: '0',
+                  entry_date: TODAY_ISO(),
+                  supplier: '',
+                  challan_number: '',
+                  amount: '0',
+                  payment_status: 'Paid',
+                  remarks: '',
+                });
+                setModalOpen(true);
+              }}
+              className={primaryBtnCls}
+            >
+              <Plus className="w-4 h-4" />
+              Add Material Movement
+            </button>
+          </div>
         }
       />
 
@@ -1335,11 +1440,25 @@ export function MaterialsModule({ isAdmin = false, user }: { isAdmin?: boolean; 
         <MaterialStockOverview
           user={user}
           refreshKey={stockRefreshKey}
+          onOpenInvoiceImport={canUploadInvoice ? () => setInvoiceModalOpen(true) : undefined}
           onChanged={() => {
             void loadAll();
           }}
         />
       )}
+
+      <MaterialInvoiceAutoImportModal
+        open={invoiceModalOpen}
+        onClose={() => setInvoiceModalOpen(false)}
+        isAdmin={isAdmin}
+        locations={locations}
+        contracts={contracts}
+        onCommitted={() => {
+          setSuccess('Invoice items auto-detected and added to Material Stock & Ledger.');
+          void loadAll();
+          setStockRefreshKey((k) => k + 1);
+        }}
+      />
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCell

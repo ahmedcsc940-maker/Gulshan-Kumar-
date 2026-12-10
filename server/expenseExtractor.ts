@@ -308,19 +308,31 @@ function parseSimpleCsv(text: string): string[][] {
 
 function parseExpenseMatrix(matrix: unknown[][]) {
   if (matrix.length < 2) return [];
-  const header = (matrix[0] || []).map((c) => String(c ?? '').trim().toLowerCase());
+  let headerIdx = 0;
+  for (let i = 0; i < Math.min(matrix.length, 6); i++) {
+    const cells = (matrix[i] || []).map((c) => String(c ?? '').trim().toLowerCase());
+    let score = 0;
+    if (cells.some((h) => /\b(date|expense\s*date|bill\s*date|txn\s*date)\b/.test(h))) score++;
+    if (cells.some((h) => /\b(desc|description|particulars?|narration|items?|details?)\b/.test(h))) score++;
+    if (cells.some((h) => /\b(amounts?|total|debits?|expenses?|cost|rs|inr)\b/.test(h))) score++;
+    if (score >= 2) {
+      headerIdx = i;
+      break;
+    }
+  }
+  const header = (matrix[headerIdx] || []).map((c) => String(c ?? '').trim().toLowerCase());
   const findCol = (re: RegExp, fallback = -1) => {
     const i = header.findIndex((h) => re.test(h));
     return i !== -1 ? i : fallback;
   };
   const dateCol = findCol(/\b(date|expense\s*date|bill\s*date|txn\s*date)\b/, 0);
-  const descCol = findCol(/\b(desc|description|particular|narration|item|detail)\b/, 1);
-  const amtCol = findCol(/\b(amount|total|debit|expense|cost|rs|inr)\b/, 2);
-  const crCol = findCol(/\b(credit|cr)\b/, -1);
+  const descCol = findCol(/\b(desc|description|particulars?|narration|items?|details?)\b/, 1);
+  const amtCol = findCol(/\b(debits?|dr|expense\s*amt|expenses?|amounts?|cost|rs|inr|total)\b/, 2);
+  const crCol = findCol(/\b(credits?|cr|received|receipts?|deposits?)\b/, -1);
   const catCol = findCol(/\b(cat|category|head|type)\b/, -1);
-  const vendorCol = findCol(/\b(vendor|party|supplier|merchant|shop)\b/, -1);
+  const vendorCol = findCol(/\b(vendors?|party|parties|suppliers?|merchant|shop)\b/, -1);
   const modeCol = findCol(/\b(mode|payment\s*mode|method)\b/, -1);
-  const refCol = findCol(/\b(voucher|bill\s*no|invoice|ref|reference|utr)\b/, -1);
+  const refCol = findCol(/\b(vouchers?|bill\s*no|invoices?|ref|reference|utr)\b/, -1);
 
   const out: Array<{
     expense_date: string;
@@ -335,7 +347,7 @@ function parseExpenseMatrix(matrix: unknown[][]) {
     confidence: 'high' | 'medium' | 'low';
   }> = [];
 
-  for (let i = 1; i < matrix.length; i++) {
+  for (let i = headerIdx + 1; i < matrix.length; i++) {
     const r = matrix[i];
     if (!Array.isArray(r) || r.length === 0) continue;
     const rawDate = r[dateCol];
@@ -348,8 +360,14 @@ function parseExpenseMatrix(matrix: unknown[][]) {
       dateStr = String(rawDate ?? '').trim();
     }
     const desc = String(r[descCol] ?? '').trim();
+    if (
+      /^(grand\s*total|sub\s*total|total|opening\s*balance|closing\s*balance|balance\s*b\/f|balance\s*c\/f|brought\s*forward|carried\s*forward|net\s*balance)$/i.test(desc) ||
+      /^(grand\s*total|sub\s*total|total|opening\s*balance|closing\s*balance)$/i.test(dateStr)
+    ) {
+      continue;
+    }
     const rawAmt = Number(String(r[amtCol] ?? '0').replace(/[^0-9.-]/g, ''));
-    const rawCr = crCol !== -1 ? Number(String(r[crCol] ?? '0').replace(/[^0-9.-]/g, '')) : 0;
+    const rawCr = crCol !== -1 && crCol !== amtCol ? Number(String(r[crCol] ?? '0').replace(/[^0-9.-]/g, '')) : 0;
     const tx_type: 'Debit' | 'Credit' = rawCr > 0 && (!rawAmt || rawAmt <= 0) ? 'Credit' : 'Debit';
     const amount = tx_type === 'Credit' ? Math.abs(rawCr) : Math.abs(rawAmt);
     if (!desc || !Number.isFinite(amount) || amount <= 0) continue;

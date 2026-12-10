@@ -129,7 +129,7 @@ siteFinancialsRouter.post('/admin/files/delete-category', requireAuth, requireRo
 siteFinancialsRouter.get('/customer-receipts', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
   const user = req.user!;
   const params: unknown[] = [];
-  let where = '1=1';
+  let where = 'cr.is_deleted = 0';
 
   if (user.role === 'manager') {
     const woSql = buildWorkOrderScopeSql(user, 'cr.contract_id', params);
@@ -187,9 +187,48 @@ siteFinancialsRouter.post('/customer-receipts', requireAuth, requireRole('admin'
 
   try {
     const createdId = db.transaction(() => {
+      const cleanReceiptNo = String(receipt_number).trim();
+      const cleanBankRef = String(bank_reference).trim();
+      const numAmt = Math.round(Number(amount) * 100) / 100;
+
+      const contractRow = db
+        .prepare(`SELECT id, location_id FROM contracts WHERE id = ? AND is_deleted = 0`)
+        .get(Number(contract_id)) as { id: number; location_id: number } | undefined;
+      if (!contractRow) {
+        throw new Error('Selected work order / contract does not exist or is archived');
+      }
+      if (contractRow.location_id !== Number(location_id)) {
+        throw new Error('Selected work order does not belong to the chosen site location');
+      }
+
+      const dupNo = db
+        .prepare(`SELECT id FROM customer_receipts WHERE LOWER(TRIM(receipt_number)) = LOWER(?) AND is_deleted = 0 LIMIT 1`)
+        .get(cleanReceiptNo) as { id: number } | undefined;
+      if (dupNo) {
+        throw new Error(`Duplicate receipt blocked: Receipt number "${cleanReceiptNo}" already exists`);
+      }
+
+      if (cleanBankRef) {
+        const dupRef = db
+          .prepare(
+            `SELECT id, receipt_number FROM customer_receipts
+             WHERE is_deleted = 0 AND contract_id = ? AND receipt_date = ? AND ABS(amount - ?) < 0.01
+               AND LOWER(TRIM(bank_reference)) = LOWER(?)
+             LIMIT 1`
+          )
+          .get(Number(contract_id), String(receipt_date), numAmt, cleanBankRef) as
+          | { id: number; receipt_number: string }
+          | undefined;
+        if (dupRef) {
+          throw new Error(
+            `Duplicate transaction blocked: Same amount and bank reference already recorded under ${dupRef.receipt_number}`
+          );
+        }
+      }
+
       if (bank_tx_id) {
         const btx = db
-          .prepare(`SELECT id, tx_type, receipt_id FROM bank_transactions WHERE id = ?`)
+          .prepare(`SELECT id, tx_type, receipt_id FROM bank_transactions WHERE id = ? AND is_deleted = 0`)
           .get(Number(bank_tx_id)) as { id: number; tx_type: string; receipt_id: number | null } | undefined;
         if (!btx || btx.tx_type !== 'Credit') {
           throw new Error('Only Credit bank transactions can be linked to customer receipts');
@@ -198,8 +237,6 @@ siteFinancialsRouter.post('/customer-receipts', requireAuth, requireRole('admin'
           throw new Error('This bank credit transaction is already linked to a customer receipt');
         }
       }
-
-      const numAmt = Math.round(Number(amount) * 100) / 100;
       const info = db
         .prepare(
           `INSERT INTO customer_receipts
@@ -422,7 +459,7 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
        JOIN bank_uploads bu ON bu.id = bt.upload_id
        LEFT JOIN locations l ON l.id = bt.location_id
        LEFT JOIN contracts c ON c.id = bt.contract_id
-       WHERE bu.is_deleted = 0 AND ${bankScope.clause}${bankExtra}
+       WHERE bu.is_deleted = 0 AND bt.is_deleted = 0 AND ${bankScope.clause}${bankExtra}
        ORDER BY bt.tx_date DESC, bt.id DESC`
     )
     .all(...bankParams);
@@ -433,7 +470,7 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
           .prepare(
             `SELECT COUNT(*) as c FROM bank_transactions bt
              JOIN bank_uploads bu ON bu.id = bt.upload_id
-             WHERE bu.is_deleted = 0 AND bt.location_id IS NULL AND bt.status NOT IN ('Rejected')`
+             WHERE bu.is_deleted = 0 AND bt.is_deleted = 0 AND bt.location_id IS NULL AND bt.status NOT IN ('Rejected')`
           )
           .get() as { c: number }
       ).c
@@ -454,10 +491,17 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
        JOIN locations l ON l.id = cr.location_id
        JOIN contracts c ON c.id = cr.contract_id
        LEFT JOIN ra_bills rb ON rb.id = cr.ra_bill_id
-       WHERE ${recScope.clause}${recExtra}
+       WHERE cr.is_deleted = 0 AND ${recScope.clause}${recExtra}
        ORDER BY cr.receipt_date DESC, cr.id DESC`
     )
-    .all(...recParams) as Array<{ amount: number; ra_bill_id: number | null }>;
+    .all(...recParams) as Array<{
+      id: number;
+      receipt_date: string;
+      contract_id: number;
+      location_id: number;
+      amount: number;
+      ra_bill_id: number | null;
+    }>;
 
   const raScope = woClause('rb.contract_id', 'rb.location_id');
   const raParams = [...raScope.params];
@@ -518,9 +562,46 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
       .prepare(
         `SELECT COALESCE(SUM(lp.amount), 0) as s FROM labour_payments lp
          JOIN workers w ON w.id = lp.worker_id
-         WHERE ${lpScope.clause}${lpExtra} AND lp.payment_type IN ('Wage', 'Advance')`
+         WHERE lp.is_deleted = 0 AND ${lpScope.clause}${lpExtra} AND lp.payment_type IN ('Wage', 'Advance')`
       )
       .get(...lpParams) as { s: number }
+  ).s;
+
+  const advanceSummary = db
+    .prepare(
+      `SELECT COALESCE(SUM(CASE WHEN lp.payment_type = 'Advance' THEN lp.amount ELSE 0 END), 0) as given_amt,
+              COALESCE(SUM(CASE WHEN lp.payment_type = 'Recovery' THEN lp.amount ELSE 0 END), 0) as recovered_amt
+       FROM labour_payments lp
+       JOIN workers w ON w.id = lp.worker_id
+       WHERE lp.is_deleted = 0 AND ${lpScope.clause}${lpExtra}`
+    )
+    .get(...lpParams) as { given_amt: number; recovered_amt: number };
+  const advancesOutstanding = Math.max(0, Math.round((advanceSummary.given_amt - advanceSummary.recovered_amt) * 100) / 100);
+
+  // Approved/Paid Payroll Runs (tracked separately to prevent double counting with direct labour wages)
+  const prScope = woClause('pr.contract_id', 'pr.location_id');
+  const prParams = [...prScope.params];
+  let prExtra = '';
+  if (fromDate) {
+    prExtra += ` AND pr.payroll_month >= ?`;
+    prParams.push(fromDate.slice(0, 7));
+  }
+  if (toDate) {
+    prExtra += ` AND pr.payroll_month <= ?`;
+    prParams.push(toDate.slice(0, 7));
+  }
+  if (contractId) {
+    prExtra += ' AND pr.contract_id = ?';
+    prParams.push(contractId);
+  }
+  const payrollDisbursed = (
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(pr.total_net_payable), 0) as s
+         FROM payroll_runs pr
+         WHERE pr.is_deleted = 0 AND pr.status IN ('Approved', 'Paid') AND ${prScope.clause}${prExtra}`
+      )
+      .get(...prParams) as { s: number }
   ).s;
 
   const wScope = woClause('w.contract_id', 'w.location_id');
@@ -533,7 +614,7 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
   const pendingLabourRows = db
     .prepare(
       `SELECT COALESCE((SELECT SUM(CASE WHEN a.status='Present' THEN a.wage_snapshot WHEN a.status='Half-Day' THEN a.wage_snapshot*0.5 ELSE 0 END) FROM attendance a WHERE a.worker_id = w.id AND a.is_approved = 1), 0) -
-              COALESCE((SELECT SUM(lp.amount) FROM labour_payments lp WHERE lp.worker_id = w.id AND lp.payment_type IN ('Wage', 'Recovery')), 0) as pending
+              COALESCE((SELECT SUM(lp.amount) FROM labour_payments lp WHERE lp.worker_id = w.id AND lp.is_deleted = 0 AND lp.payment_type IN ('Wage', 'Recovery')), 0) as pending
        FROM workers w WHERE w.is_deleted = 0 AND ${wScope.clause}${wExtra}`
     )
     .all(...wParams) as Array<{ pending: number }>;
@@ -543,7 +624,219 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
     .filter((e) => e.status === 'Approved')
     .reduce((s, e) => s + e.amount, 0);
 
-  const netCashMovement = Math.round((totalMoneyReceived - totalApprovedExpenses - labourPaid) * 100) / 100;
+  const netCashMovement = Math.round((totalMoneyReceived - totalApprovedExpenses - labourPaid - payrollDisbursed) * 100) / 100;
+
+  // E. Monthly Profit & Loss Breakdown (deduplicated: RA received + unlinked receipts vs Approved Expenses + Labour Paid + Approved/Paid Payroll)
+  const monthBuckets = new Map<
+    string,
+    {
+      month: string;
+      ra_received: number;
+      direct_receipts: number;
+      total_income: number;
+      approved_expenses: number;
+      labour_paid: number;
+      payroll_paid: number;
+      material_cost: number;
+      total_outflow: number;
+      net_profit_loss: number;
+      margin_pct: number;
+    }
+  >();
+
+  const ensureMonthBucket = (m: string) => {
+    const key = /^\d{4}-\d{2}$/.test(m) ? m : '';
+    if (!key) return null;
+    let b = monthBuckets.get(key);
+    if (!b) {
+      b = {
+        month: key,
+        ra_received: 0,
+        direct_receipts: 0,
+        total_income: 0,
+        approved_expenses: 0,
+        labour_paid: 0,
+        payroll_paid: 0,
+        material_cost: 0,
+        total_outflow: 0,
+        net_profit_loss: 0,
+        margin_pct: 0,
+      };
+      monthBuckets.set(key, b);
+    }
+    return b;
+  };
+
+  // RA received by month (actual_payment_date or submission_date)
+  const raMonthlyRows = db
+    .prepare(
+      `SELECT substr(COALESCE(NULLIF(rb.actual_payment_date, ''), rb.submission_date), 1, 7) as m,
+              COALESCE(SUM(rb.received_amount), 0) as amt
+       FROM ra_bills rb
+       WHERE rb.is_deleted = 0 AND rb.status != 'Reversed' AND rb.received_amount > 0 AND ${raScope.clause}${raExtra}
+       GROUP BY m`
+    )
+    .all(...raParams) as Array<{ m: string; amt: number }>;
+  for (const r of raMonthlyRows) {
+    const b = ensureMonthBucket(r.m);
+    if (b) b.ra_received += r.amt;
+  }
+
+  for (const rec of receipts) {
+    if (rec.ra_bill_id) continue; // avoid double counting with RA bills
+    const b = ensureMonthBucket(String(rec.receipt_date || '').slice(0, 7));
+    if (b) b.direct_receipts += rec.amount;
+  }
+
+  const expMonthlyRows = db
+    .prepare(
+      `SELECT substr(e.expense_date, 1, 7) as m, COALESCE(SUM(e.amount), 0) as amt
+       FROM expenses e
+       WHERE e.is_deleted = 0 AND e.status = 'Approved' AND ${expScope.clause}${expExtra}
+       GROUP BY m`
+    )
+    .all(...expParams) as Array<{ m: string; amt: number }>;
+  for (const r of expMonthlyRows) {
+    const b = ensureMonthBucket(r.m);
+    if (b) b.approved_expenses += r.amt;
+  }
+
+  const lpMonthlyRows = db
+    .prepare(
+      `SELECT substr(lp.payment_date, 1, 7) as m, COALESCE(SUM(lp.amount), 0) as amt
+       FROM labour_payments lp
+       JOIN workers w ON w.id = lp.worker_id
+       WHERE lp.is_deleted = 0 AND lp.payment_type IN ('Wage', 'Advance') AND ${lpScope.clause}${lpExtra}
+       GROUP BY m`
+    )
+    .all(...lpParams) as Array<{ m: string; amt: number }>;
+  for (const r of lpMonthlyRows) {
+    const b = ensureMonthBucket(r.m);
+    if (b) b.labour_paid += r.amt;
+  }
+
+  const prMonthlyRows = db
+    .prepare(
+      `SELECT pr.payroll_month as m, COALESCE(SUM(pr.total_net_payable), 0) as amt
+       FROM payroll_runs pr
+       WHERE pr.is_deleted = 0 AND pr.status IN ('Approved', 'Paid') AND ${prScope.clause}${prExtra}
+       GROUP BY m`
+    )
+    .all(...prParams) as Array<{ m: string; amt: number }>;
+  for (const r of prMonthlyRows) {
+    const b = ensureMonthBucket(r.m);
+    if (b) b.payroll_paid += r.amt;
+  }
+
+  const matMonthlyRows = db
+    .prepare(
+      `SELECT substr(m.entry_date, 1, 7) as m,
+              COALESCE(SUM(CASE WHEN m.amount > 0 THEN m.amount ELSE m.quantity * m.unit_rate END), 0) as amt
+       FROM materials m
+       WHERE m.is_deleted = 0 AND m.entry_type = 'Inward' AND ${matScope.clause}${matExtra}
+       GROUP BY m`
+    )
+    .all(...matParams) as Array<{ m: string; amt: number }>;
+  for (const r of matMonthlyRows) {
+    const b = ensureMonthBucket(r.m);
+    if (b) b.material_cost += r.amt;
+  }
+
+  const monthlyPnL = Array.from(monthBuckets.values())
+    .map((b) => {
+      const totalIncome = Math.round((b.ra_received + b.direct_receipts) * 100) / 100;
+      const totalOutflow = Math.round((b.approved_expenses + b.labour_paid + b.payroll_paid) * 100) / 100;
+      const net = Math.round((totalIncome - totalOutflow) * 100) / 100;
+      const marginPct = totalIncome > 0 ? Math.round((net / totalIncome) * 1000) / 10 : 0;
+      return {
+        month: b.month,
+        ra_received: Math.round(b.ra_received * 100) / 100,
+        direct_receipts: Math.round(b.direct_receipts * 100) / 100,
+        total_income: totalIncome,
+        approved_expenses: Math.round(b.approved_expenses * 100) / 100,
+        labour_paid: Math.round(b.labour_paid * 100) / 100,
+        payroll_paid: Math.round(b.payroll_paid * 100) / 100,
+        material_cost: Math.round(b.material_cost * 100) / 100,
+        total_outflow: totalOutflow,
+        net_profit_loss: net,
+        margin_pct: marginPct,
+      };
+    })
+    .sort((a, b) => b.month.localeCompare(a.month));
+
+  // F. Project / Work-Order-Wise Profit & Loss Summary (strictly scoped)
+  const projScope = woClause('c.id', 'c.location_id');
+  const projParams = [...projScope.params];
+  let projExtra = '';
+  if (contractId) {
+    projExtra += ' AND c.id = ?';
+    projParams.push(contractId);
+  }
+  const projectRowsRaw = db
+    .prepare(
+      `SELECT c.id, c.work_order_number, c.client_name, c.status, c.contract_value,
+              l.id as location_id, l.name as location_name, l.work_type,
+              COALESCE((SELECT SUM(rb.bill_amount) FROM ra_bills rb WHERE rb.contract_id = c.id AND rb.is_deleted = 0 AND rb.status != 'Reversed'), 0) as ra_billed,
+              COALESCE((SELECT SUM(rb.approved_amount) FROM ra_bills rb WHERE rb.contract_id = c.id AND rb.is_deleted = 0 AND rb.status != 'Reversed'), 0) as ra_approved,
+              COALESCE((SELECT SUM(rb.received_amount) FROM ra_bills rb WHERE rb.contract_id = c.id AND rb.is_deleted = 0 AND rb.status != 'Reversed'), 0) as ra_received,
+              COALESCE((SELECT SUM(cr.amount) FROM customer_receipts cr WHERE cr.contract_id = c.id AND cr.is_deleted = 0 AND cr.ra_bill_id IS NULL), 0) as direct_receipts,
+              COALESCE((SELECT SUM(e.amount) FROM expenses e WHERE e.contract_id = c.id AND e.is_deleted = 0 AND e.status = 'Approved'), 0) as approved_expenses,
+              COALESCE((SELECT SUM(lp.amount) FROM labour_payments lp JOIN workers w ON w.id = lp.worker_id WHERE COALESCE(lp.contract_id, w.contract_id) = c.id AND lp.is_deleted = 0 AND lp.payment_type IN ('Wage', 'Advance')), 0) as labour_paid,
+              COALESCE((SELECT SUM(pr.total_net_payable) FROM payroll_runs pr WHERE pr.contract_id = c.id AND pr.is_deleted = 0 AND pr.status IN ('Approved', 'Paid')), 0) as payroll_paid,
+              COALESCE((SELECT SUM(CASE WHEN m.amount > 0 THEN m.amount ELSE m.quantity * m.unit_rate END) FROM materials m WHERE m.contract_id = c.id AND m.is_deleted = 0 AND m.entry_type = 'Inward'), 0) as material_cost
+       FROM contracts c
+       JOIN locations l ON l.id = c.location_id
+       WHERE c.is_deleted = 0 AND l.is_deleted = 0 AND ${projScope.clause}${projExtra}
+       ORDER BY l.name ASC, c.work_order_number ASC`
+    )
+    .all(...projParams) as Array<{
+      id: number;
+      work_order_number: string;
+      client_name: string;
+      status: string;
+      contract_value: number;
+      location_id: number;
+      location_name: string;
+      work_type: string;
+      ra_billed: number;
+      ra_approved: number;
+      ra_received: number;
+      direct_receipts: number;
+      approved_expenses: number;
+      labour_paid: number;
+      payroll_paid: number;
+      material_cost: number;
+    }>;
+
+  const projectPnL = projectRowsRaw.map((p) => {
+    const totalIncome = Math.round((p.ra_received + p.direct_receipts) * 100) / 100;
+    const totalOutflow = Math.round((p.approved_expenses + p.labour_paid + p.payroll_paid) * 100) / 100;
+    const pendingReceivables = Math.max(0, Math.round(((p.ra_approved > 0 ? p.ra_approved : p.ra_billed) - p.ra_received) * 100) / 100);
+    const net = Math.round((totalIncome - totalOutflow) * 100) / 100;
+    const marginPct = totalIncome > 0 ? Math.round((net / totalIncome) * 1000) / 10 : 0;
+    return {
+      contract_id: p.id,
+      work_order_number: p.work_order_number,
+      client_name: p.client_name,
+      status: p.status,
+      location_id: p.location_id,
+      location_name: p.location_name,
+      work_type: p.work_type,
+      contract_value: isAdmin ? Math.round(p.contract_value * 100) / 100 : 0,
+      ra_billed: Math.round(p.ra_billed * 100) / 100,
+      ra_received: Math.round(p.ra_received * 100) / 100,
+      direct_receipts: Math.round(p.direct_receipts * 100) / 100,
+      total_income: totalIncome,
+      approved_expenses: Math.round(p.approved_expenses * 100) / 100,
+      labour_paid: Math.round(p.labour_paid * 100) / 100,
+      payroll_paid: Math.round(p.payroll_paid * 100) / 100,
+      material_cost: Math.round(p.material_cost * 100) / 100,
+      total_outflow: totalOutflow,
+      pending_receivables: pendingReceivables,
+      net_profit_loss: net,
+      margin_pct: marginPct,
+    };
+  });
 
   // Company-Wide Site Comparison Matrix (Mode B)
   const siteComparison =
@@ -555,9 +848,10 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
                     COALESCE((SELECT SUM(rb.bill_amount) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed'), 0) as ra_submitted,
                     COALESCE((SELECT SUM(rb.approved_amount) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed'), 0) as ra_approved,
                     COALESCE((SELECT SUM(rb.received_amount) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed'), 0) +
-                    COALESCE((SELECT SUM(cr.amount) FROM customer_receipts cr WHERE cr.location_id = l.id AND cr.ra_bill_id IS NULL), 0) as money_received,
+                    COALESCE((SELECT SUM(cr.amount) FROM customer_receipts cr WHERE cr.location_id = l.id AND cr.is_deleted = 0 AND cr.ra_bill_id IS NULL), 0) as money_received,
                     COALESCE((SELECT SUM(e.amount) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.status = 'Approved'), 0) as approved_expenses,
-                    COALESCE((SELECT SUM(lp.amount) FROM labour_payments lp WHERE lp.location_id = l.id AND lp.payment_type IN ('Wage', 'Advance')), 0) as labour_paid,
+                    COALESCE((SELECT SUM(lp.amount) FROM labour_payments lp WHERE lp.location_id = l.id AND lp.is_deleted = 0 AND lp.payment_type IN ('Wage', 'Advance')), 0) as labour_paid,
+                    COALESCE((SELECT SUM(pr.total_net_payable) FROM payroll_runs pr WHERE pr.location_id = l.id AND pr.is_deleted = 0 AND pr.status IN ('Approved', 'Paid')), 0) as payroll_paid,
                     COALESCE((SELECT SUM(m.amount) FROM materials m WHERE m.location_id = l.id AND m.is_deleted = 0 AND m.entry_type = 'Inward'), 0) as material_cost
              FROM locations l
              WHERE l.is_deleted = 0
@@ -570,7 +864,7 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
   const bankAcctWoSql = isAdmin ? '1=1' : buildWorkOrderScopeSql(user, 'contract_id', bankAcctParams);
   const bankAccounts = (
     db
-      .prepare(`SELECT DISTINCT bank_account FROM bank_transactions WHERE bank_account != '' AND ${bankAcctWoSql} ORDER BY bank_account ASC`)
+      .prepare(`SELECT DISTINCT bank_account FROM bank_transactions WHERE is_deleted = 0 AND bank_account != '' AND ${bankAcctWoSql} ORDER BY bank_account ASC`)
       .all(...bankAcctParams) as Array<{ bank_account: string }>
   ).map((b) => b.bank_account);
 
@@ -585,6 +879,8 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
       material_purchase_cost: Math.round(materialPurchaseCost * 100) / 100,
       available_stock_value: Math.round(availableStockValue * 100) / 100,
       labour_payments: Math.round(labourPaid * 100) / 100,
+      payroll_disbursed: Math.round(payrollDisbursed * 100) / 100,
+      advances_outstanding: advancesOutstanding,
       pending_customer_payments: Math.round(raAgg.pending_customer * 100) / 100,
       pending_supplier_payments: Math.round(pendingSupplierPayments * 100) / 100,
       pending_labour_payments: Math.round(pendingLabourPayments * 100) / 100,
@@ -596,6 +892,8 @@ siteFinancialsRouter.get('/site-financials', requireAuth, requireRole('admin', '
     bankTransactions,
     receipts,
     siteComparison,
+    monthlyPnL,
+    projectPnL,
     bankAccounts,
   });
 });

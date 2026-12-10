@@ -21,6 +21,7 @@ import {
 } from '../lib/exportUtils';
 import { EmptyState, InlineAlert, ReportExportMenu, secondaryBtnCls, SectionHeader, StatCell } from './ui';
 import { MaterialStockOverview } from './MaterialStockOverview';
+import { TodayPunchingDashboard } from './TodayPunchingDashboard';
 import { useActiveWorkOrder } from '../lib/workOrderContext';
 
 interface DashboardSummary {
@@ -747,6 +748,11 @@ export function DashboardReports({
             </div>
           )}
 
+          {/* Today's Punching Dashboard (IST Asia/Kolkata, deduplicated unique counts, honest sync status) */}
+          {mode === 'dashboard' && (
+            <TodayPunchingDashboard user={user} onNavigate={onNavigate} />
+          )}
+
           {/* Material Stock Overview on Main Dashboard (Part 4) */}
           {mode === 'dashboard' && (
             <MaterialStockOverview
@@ -847,15 +853,36 @@ export function DashboardReports({
             </div>
 
             <div className="lg:col-span-4 bg-white border border-slate-200 rounded-lg p-5 flex flex-col">
-              <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-200">
                 <h2 className="text-base font-semibold text-slate-900">Active Alerts ({alerts.length})</h2>
-                <button
-                  type="button"
-                  onClick={() => onNavigate('notifications')}
-                  className="text-xs font-medium text-[#0B4EA2] hover:underline whitespace-nowrap"
-                >
-                  View all
-                </button>
+                <div className="flex items-center gap-2">
+                  {alerts.length > 0 && (
+                    <ReportExportMenu
+                      label="Export"
+                      reportLabel="Operational Alerts Digest"
+                      onExport={async (fmt) => {
+                        await exportStructuredReport({
+                          format: fmt,
+                          filenameBase: `gk-cms-alerts-${TODAY_ISO()}`,
+                          sheetName: 'Active Alerts',
+                          title: 'M/s Gulshan Kumar — Operational Alerts Digest',
+                          subtitle: `Pending Approvals, Bills, Documents & Low-Stock Alerts (${TODAY_ISO()})`,
+                          columns: ['Severity', 'Category', 'Alert Title', 'Details', 'Module'],
+                          rows: alerts.map((a) => [a.severity.toUpperCase(), a.category, a.title, a.detail, a.module]),
+                          pdfColumns: ['Severity', 'Category', 'Alert', 'Details'],
+                          pdfRows: alerts.map((a) => [a.severity.toUpperCase(), a.category, a.title, a.detail]),
+                        });
+                      }}
+                    />
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('notifications')}
+                    className="text-xs font-medium text-[#0B4EA2] hover:underline whitespace-nowrap"
+                  >
+                    View all
+                  </button>
+                </div>
               </div>
               {alerts.length === 0 ? (
                 <div className="flex-1 flex flex-col items-center justify-center py-8 text-center">

@@ -138,6 +138,7 @@ export interface AuthUser {
   assigned_work_order_ids?: number[];
   admin_otp_enabled?: number;
   mobile_verified?: number;
+  mfa_enabled?: boolean;
 }
 
 // Keep auth token strictly in memory (never localStorage/sessionStorage)
@@ -463,8 +464,10 @@ export async function apiFetch<T = unknown>(
 
     if (!res.ok) {
       let errMsg = `Request failed (${res.status})`;
+      let errPayload: unknown = undefined;
       try {
         const data = await res.json();
+        errPayload = data;
         if (data && typeof data.error === 'string') errMsg = data.error;
       } catch {
         // Ignore JSON parse errors on error response
@@ -480,7 +483,10 @@ export async function apiFetch<T = unknown>(
         };
       }
       if (tracked) markMutationFailed(errMsg);
-      throw new Error(errMsg);
+      const errObj = new Error(errMsg) as Error & { status?: number; payload?: unknown };
+      errObj.status = res.status;
+      errObj.payload = errPayload;
+      throw errObj;
     }
 
     const json = (await res.json()) as T;

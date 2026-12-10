@@ -49,6 +49,16 @@ import {
   primaryBtnCls,
   secondaryBtnCls,
 } from './ui';
+import {
+  RoomPeopleAndInventorySection,
+  type ManualRoomPerson,
+  type RoomInventoryItem,
+} from './RoomPeopleAndInventorySection';
+import {
+  listPendingOfflineRecords,
+  loadRoomsOfflineSnapshot,
+  saveRoomsOfflineSnapshot,
+} from '../lib/offlineAccommodationStore';
 
 export type AccommodationTab = 'rooms' | 'rent' | 'kitchen' | 'cylinders' | 'reports';
 
@@ -140,6 +150,11 @@ interface RoomRecord {
   updated_by_name: string;
   updated_at: string;
   workers: RoomWorkerRow[];
+  manual_persons?: ManualRoomPerson[];
+  room_inventory?: RoomInventoryItem[];
+  labour_count?: number;
+  staff_count?: number;
+  total_persons?: number;
 }
 
 interface RoomSummary {
@@ -150,6 +165,9 @@ interface RoomSummary {
   occupied_beds: number;
   available_beds: number;
   total_workers: number;
+  total_persons?: number;
+  total_labour?: number;
+  total_staff?: number;
 }
 
 interface TransferRecord {
@@ -749,6 +767,65 @@ export function AccommodationKitchenModule({
     }
   }, []);
 
+  const mergeOfflinePendingIntoRooms = useCallback(async (baseRooms: RoomRecord[]): Promise<RoomRecord[]> => {
+    const pending = await listPendingOfflineRecords();
+    if (!pending.length) return baseRooms;
+    return baseRooms.map((r) => {
+      const mergedPersons = [...(r.manual_persons || [])];
+      const mergedInv = [...(r.room_inventory || [])];
+
+      for (const rec of pending) {
+        if (rec.room_id !== r.id) continue;
+        if (rec.kind === 'person_create' || rec.kind === 'person_update') {
+          const p = rec.payload as unknown as ManualRoomPerson;
+          const existsIdx = mergedPersons.findIndex(
+            (m) =>
+              (m.client_record_id && m.client_record_id === rec.client_record_id) ||
+              (p.id > 0 && m.id === p.id)
+          );
+          const hydrated: ManualRoomPerson = {
+            ...p,
+            client_record_id: rec.client_record_id,
+            room_id: r.id,
+            room_code: r.room_code,
+            is_offline_pending: true,
+          };
+          if (existsIdx >= 0) mergedPersons[existsIdx] = { ...mergedPersons[existsIdx], ...hydrated };
+          else mergedPersons.push(hydrated);
+        } else if (rec.kind === 'inventory_create' || rec.kind === 'inventory_update') {
+          const inv = rec.payload as unknown as RoomInventoryItem;
+          const existsIdx = mergedInv.findIndex(
+            (m) =>
+              (m.client_record_id && m.client_record_id === rec.client_record_id) ||
+              (inv.id > 0 && m.id === inv.id)
+          );
+          const hydrated: RoomInventoryItem = {
+            ...inv,
+            client_record_id: rec.client_record_id,
+            room_id: r.id,
+            room_code: r.room_code,
+            is_offline_pending: true,
+          };
+          if (existsIdx >= 0) mergedInv[existsIdx] = { ...mergedInv[existsIdx], ...hydrated };
+          else mergedInv.push(hydrated);
+        }
+      }
+
+      const labourCount =
+        r.workers.length + mergedPersons.filter((m) => m.person_type === 'Labour').length;
+      const staffCount = mergedPersons.filter((m) => m.person_type !== 'Labour').length;
+
+      return {
+        ...r,
+        manual_persons: mergedPersons,
+        room_inventory: mergedInv,
+        labour_count: labourCount,
+        staff_count: staffCount,
+        total_persons: labourCount + staffCount,
+      };
+    });
+  }, []);
+
   const loadRooms = useCallback(async () => {
     setRoomsLoading(true);
     try {
@@ -762,14 +839,37 @@ export function AccommodationKitchenModule({
         `/api/accommodation/rooms${qs ? `?${qs}` : ''}`,
         { skipActiveWorkOrder: true }
       );
-      setRooms(res.rooms || []);
+      const mergedRooms = await mergeOfflinePendingIntoRooms(res.rooms || []);
+      setRooms(mergedRooms);
       if (res.summary) setRoomSummary(res.summary);
+      if (!qs) {
+        void saveRoomsOfflineSnapshot('rooms_list', { summary: res.summary, rooms: res.rooms || [] });
+      }
     } catch (err) {
-      setAlert({ type: 'error', message: err instanceof Error ? err.message : 'Failed to load rooms.' });
+      const cached = await loadRoomsOfflineSnapshot<{ summary: RoomSummary; rooms: RoomRecord[] }>('rooms_list');
+      if (cached?.data) {
+        const mergedRooms = await mergeOfflinePendingIntoRooms(cached.data.rooms || []);
+        setRooms(mergedRooms);
+        if (cached.data.summary) setRoomSummary(cached.data.summary);
+        setAlert({
+          type: 'info',
+          message: 'Offline mode: showing locally saved rooms and pending offline changes. Changes will sync automatically when online.',
+        });
+      } else {
+        setAlert({ type: 'error', message: err instanceof Error ? err.message : 'Failed to load rooms.' });
+      }
     } finally {
       setRoomsLoading(false);
     }
-  }, [roomLocFilter, roomStatusFilter, roomVacantOnly, roomSearch]);
+  }, [roomLocFilter, roomStatusFilter, roomVacantOnly, roomSearch, mergeOfflinePendingIntoRooms]);
+
+  useEffect(() => {
+    const onOfflineSynced = () => {
+      void loadRooms();
+    };
+    window.addEventListener('gk-offline-synced', onOfflineSynced);
+    return () => window.removeEventListener('gk-offline-synced', onOfflineSynced);
+  }, [loadRooms]);
 
   const loadRent = useCallback(async () => {
     setRentLoading(true);
@@ -1964,9 +2064,9 @@ export function AccommodationKitchenModule({
               subtext={`${roomSummary.active_rooms} Active · ${roomSummary.vacant_rooms} Vacant`}
             />
             <StatCell
-              label="Assigned Workers"
-              value={roomSummary.total_workers}
-              subtext="Active room occupants"
+              label="Total Persons in Rooms"
+              value={roomSummary.total_persons ?? roomSummary.total_workers}
+              subtext={`Labour: ${roomSummary.total_labour ?? roomSummary.total_workers} · Staff/Other: ${roomSummary.total_staff ?? 0}`}
               tone="positive"
             />
             <StatCell
@@ -2248,6 +2348,19 @@ export function AccommodationKitchenModule({
                         </div>
                       </div>
                     )}
+
+                    {/* Room-Wise Manual Persons (Owner Staff, Kitchen Staff, Helper, Labour) & Room LPG/Kitchen Inventory */}
+                    <RoomPeopleAndInventorySection
+                      room={room}
+                      allRooms={rooms}
+                      canManageRooms={perms.can_manage_rooms}
+                      canManageInventory={
+                        perms.can_manage_cylinders || perms.can_manage_kitchen || perms.can_manage_rooms
+                      }
+                      canExport={perms.can_export}
+                      onReloadRooms={loadRooms}
+                      onNotify={(type, message) => setAlert({ type, message })}
+                    />
                   </div>
                 );
               })}

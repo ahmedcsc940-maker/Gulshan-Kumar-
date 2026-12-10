@@ -33,6 +33,7 @@ export interface CloudSyncStatus {
   lastError: string;
   isOnline: boolean;
   pendingOfflineCount: number;
+  failedOfflineCount: number;
   cloudReady: boolean;
   cloudConnected: boolean;
   cloudUserEmail: string | null;
@@ -101,6 +102,7 @@ let status: CloudSyncStatus = {
   lastError: '',
   isOnline: typeof navigator === 'undefined' ? true : navigator.onLine,
   pendingOfflineCount: 0,
+  failedOfflineCount: 0,
   cloudReady: false,
   cloudConnected: false,
   cloudUserEmail: null,
@@ -188,13 +190,33 @@ export function subscribeCloudSyncStatus(listener: (s: CloudSyncStatus) => void)
   };
 }
 
-export function setNetworkAndQueueStatus(isOnline: boolean, pendingOfflineCount: number): void {
+export function setNetworkAndQueueStatus(
+  isOnline: boolean,
+  pendingOfflineCount: number,
+  failedOfflineCount = 0
+): void {
   if (!isOnline) {
     emit({
       isOnline: false,
       pendingOfflineCount,
+      failedOfflineCount,
       saveState: 'offline',
-      saveLabel: pendingOfflineCount > 0 ? `Offline · ${pendingOfflineCount} pending` : 'Offline',
+      saveLabel:
+        pendingOfflineCount > 0
+          ? `Offline · ${pendingOfflineCount} pending`
+          : failedOfflineCount > 0
+          ? `Offline · ${failedOfflineCount} failed`
+          : 'Offline',
+    });
+    return;
+  }
+  if (failedOfflineCount > 0) {
+    emit({
+      isOnline: true,
+      pendingOfflineCount,
+      failedOfflineCount,
+      saveState: 'failed',
+      saveLabel: `Sync Failed (${failedOfflineCount})`,
     });
     return;
   }
@@ -202,30 +224,33 @@ export function setNetworkAndQueueStatus(isOnline: boolean, pendingOfflineCount:
     emit({
       isOnline: true,
       pendingOfflineCount,
+      failedOfflineCount: 0,
       saveState: 'pending',
-      saveLabel: `Sync Pending (${pendingOfflineCount})`,
+      saveLabel: `Pending Sync (${pendingOfflineCount})`,
     });
     return;
   }
   emit({
     isOnline: true,
     pendingOfflineCount: 0,
-    ...(status.saveState === 'offline' || status.saveState === 'pending'
+    failedOfflineCount: 0,
+    ...(status.saveState === 'offline' || status.saveState === 'pending' || status.saveState === 'failed'
       ? {
           saveState: status.lastSavedAt ? 'saved' : 'idle',
-          saveLabel: status.lastSavedAt ? `Saved ${status.lastSavedAt}` : 'Ready',
+          saveLabel: status.lastSavedAt ? `Online · Saved ${status.lastSavedAt}` : 'Online',
         }
       : {}),
   });
 }
 
-export function markOfflineQueued(pendingOfflineCount: number): void {
+export function markOfflineQueued(pendingOfflineCount: number, failedOfflineCount = status.failedOfflineCount): void {
   const online = typeof navigator === 'undefined' ? true : navigator.onLine;
   emit({
     isOnline: online,
     pendingOfflineCount,
+    failedOfflineCount,
     saveState: online ? 'pending' : 'offline',
-    saveLabel: online ? `Sync Pending (${pendingOfflineCount})` : `Offline · ${pendingOfflineCount} queued`,
+    saveLabel: online ? `Pending Sync (${pendingOfflineCount})` : `Offline · ${pendingOfflineCount} pending`,
     lastError: '',
   });
 }

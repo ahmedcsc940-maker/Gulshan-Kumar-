@@ -5,23 +5,30 @@ import { Router } from 'express';
 import multer from 'multer';
 import {
   BACKUPS_DIR,
+  SCHEMA_VERSION,
   UPLOADS_BACKUP_DIR,
   UPLOADS_DIR,
   checkpointDatabase,
   createVerifiedSqliteBackup,
   db,
   get24HourBackupStatus,
+  getBackupConfig,
   getDatabaseVerificationSummary,
   getStorageDurabilitySummary,
   getSystemHealthReport,
   importAndRestoreSqliteBackupBuffer,
   listBackupManifestEntries,
+  listSchemaMigrations,
   mirrorUploadedFilesToBackup,
   recordBackupRun,
   restoreMirroredUploadsToActive,
   restoreVerifiedSqliteBackup,
   testRestoreSqliteBackupDryRun,
 } from '../db.ts';
+import {
+  encryptBackupBuffer,
+  getBackupEncryptionKeyInfo,
+} from '../backupEncryption.ts';
 import {
   buildScopeFilterSql,
   buildWorkOrderScopeSql,
@@ -35,6 +42,7 @@ import {
   requirePermission,
   requireRole,
   resolveContractLocationId,
+  verifyAuditLogChain,
   type AuthedRequest,
 } from '../auth.ts';
 import {
@@ -403,9 +411,41 @@ financeDocsRouter.get('/files/:id', requireAuth, (req: AuthedRequest, res) => {
   }
 
   const { record, diskPath } = result;
-  const disposition = req.query.download === '1' ? 'attachment' : 'inline';
-  res.setHeader('Content-Type', record.mime_type || 'application/octet-stream');
-  res.setHeader('Content-Disposition', `${disposition}; filename="${record.original_name.replace(/"/g, '')}"`);
+  const SAFE_INLINE_MIMES = new Set([
+    'application/pdf',
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+    'text/plain',
+  ]);
+  const mime = String(record.mime_type || 'application/octet-stream').toLowerCase();
+  const safeFilename = String(record.original_name || 'document')
+    .replace(/[\r\n"\\;<>]/g, '_')
+    .replace(/[^\x20-\x7E]/g, '_')
+    .slice(0, 180);
+  const wantInline = req.query.download !== '1' && SAFE_INLINE_MIMES.has(mime);
+  const disposition = wantInline ? 'inline' : 'attachment';
+
+  const SENSITIVE_MODULES = new Set([
+    'worker_document',
+    'bank_statement',
+    'admin_folder_doc',
+    'registration_doc',
+    'expense_receipt',
+  ]);
+  if (SENSITIVE_MODULES.has(record.module)) {
+    logActivity(
+      req.user,
+      'SENSITIVE_FILE_ACCESSED',
+      'Documents',
+      record.id,
+      `Accessed ${record.module} "${safeFilename}" (${disposition})`
+    );
+  }
+
+  res.setHeader('Content-Type', mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Disposition', `${disposition}; filename="${safeFilename}"`);
   res.setHeader('Cache-Control', 'private, no-store');
   fs.createReadStream(diskPath).pipe(res);
 });
@@ -605,15 +645,21 @@ financeDocsRouter.post('/expenses/meta', requireAuth, requireRole('admin', 'mana
   res.status(201).json({ ok: true, label: cleanLabel, ...getExpenseMetaPayload() });
 });
 
-financeDocsRouter.delete('/expenses/meta/:id', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const id = Number(req.params.id);
-  if (!Number.isFinite(id) || id <= 0) {
-    res.status(400).json({ error: 'Invalid saved option ID' });
-    return;
+financeDocsRouter.delete(
+  '/expenses/meta/:id',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  requirePermission('expenses_edit', 'expenses_delete'),
+  (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid saved option ID' });
+      return;
+    }
+    db.prepare(`DELETE FROM expense_saved_options WHERE id = ?`).run(id);
+    res.json({ ok: true, ...getExpenseMetaPayload() });
   }
-  db.prepare(`DELETE FROM expense_saved_options WHERE id = ?`).run(id);
-  res.json({ ok: true, ...getExpenseMetaPayload() });
-});
+);
 
 financeDocsRouter.get(
   '/expenses',
@@ -3780,7 +3826,7 @@ financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) =
   // 5. Pending expense approvals & bank statement review (Admin)
   if (isAdmin) {
     const pendingExp = (
-      db.prepare(`SELECT COUNT(*) as c FROM expenses WHERE status = 'Pending'`).get() as { c: number }
+      db.prepare(`SELECT COUNT(*) as c FROM expenses WHERE is_deleted = 0 AND status = 'Pending'`).get() as { c: number }
     ).c;
     if (pendingExp > 0) {
       alerts.push({
@@ -3840,7 +3886,7 @@ financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) =
     .prepare(
       `SELECT rb.id, rb.bill_number, rb.bill_amount, rb.received_amount
        FROM ra_bills rb
-       WHERE ${raScope.clause} AND rb.status != 'Received'
+       WHERE rb.is_deleted = 0 AND rb.status != 'Reversed' AND ${raScope.clause} AND rb.status != 'Received'
        ORDER BY rb.submission_date ASC LIMIT 10`
     )
     .all(...raScope.params) as Array<{ id: number; bill_number: string; bill_amount: number; received_amount: number }>;
@@ -3865,7 +3911,7 @@ financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) =
       `SELECT c.id, c.work_order_number, c.client_name, c.end_date, l.name as location_name
        FROM contracts c
        JOIN locations l ON l.id = c.location_id
-       WHERE ${cScope.clause} AND c.status = 'Active' AND c.end_date <= ?
+       WHERE c.is_deleted = 0 AND ${cScope.clause} AND c.status = 'Active' AND c.end_date <= ?
        ORDER BY c.end_date ASC LIMIT 15`
     )
     .all(...cScope.params, in30Days) as Array<{
@@ -4008,6 +4054,133 @@ financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) =
     }
   }
 
+  // 9. Low-Stock & Out-of-Stock Site Materials (Painting, Blasting, Scaffolding & Store Items)
+  const canSeeMaterialAlerts =
+    isAdmin ||
+    hasGranularPermission(user, 'materials_view') ||
+    hasGranularPermission(user, 'materials_manage');
+
+  if (canSeeMaterialAlerts) {
+    const mScope = workOrderScopeSql(req, 'mi.contract_id');
+    const stockItems = db
+      .prepare(
+        `SELECT mi.id, mi.name as material_name, mi.category, mi.unit, mi.opening_stock, mi.min_stock_level,
+                l.name as location_name,
+                COALESCE((
+                  SELECT SUM(
+                    CASE
+                      WHEN t.transaction_type IN ('Received', 'Returned', 'Transfer In') THEN t.quantity
+                      WHEN t.transaction_type IN ('Issued', 'Transfer Out') THEN -t.quantity
+                      WHEN t.transaction_type = 'Adjustment' THEN t.quantity
+                      ELSE 0
+                    END
+                  )
+                  FROM material_stock_transactions t
+                  WHERE t.material_item_id = mi.id AND t.is_deleted = 0
+                ), 0) as tx_delta
+         FROM material_items mi
+         JOIN locations l ON l.id = mi.location_id
+         WHERE mi.is_deleted = 0 AND ${mScope.clause}`
+      )
+      .all(...mScope.params) as Array<{
+      id: number;
+      material_name: string;
+      category: string;
+      unit: string;
+      opening_stock: number;
+      min_stock_level: number;
+      location_name: string;
+      tx_delta: number;
+    }>;
+
+    let matAlertCount = 0;
+    for (const item of stockItems) {
+      if (matAlertCount >= 12) break;
+      const available = Math.round((Number(item.opening_stock || 0) + Number(item.tx_delta || 0)) * 1000) / 1000;
+      const minLvl = Number(item.min_stock_level || 0);
+      if (available <= 0 || (minLvl > 0 && available <= minLvl)) {
+        matAlertCount++;
+        alerts.push({
+          id: `material-low-${item.id}`,
+          category: 'Material Low Stock',
+          severity: available <= 0 ? 'critical' : 'warning',
+          title: `${available <= 0 ? 'Out of Stock' : 'Low Stock'}: ${item.material_name}`,
+          detail: `${item.location_name} (${item.category}) — Available: ${available} ${item.unit} (Min: ${minLvl} ${item.unit}).`,
+          module: 'materials',
+        });
+      }
+    }
+  }
+
+  // 10. Pending Attendance Approvals, Leave Requests & Bank Verifications
+  if (isAdmin || hasGranularPermission(user, 'attendance_approve')) {
+    const attScope = workOrderScopeSql(req, 'a.contract_id');
+    const pendingAtt = (
+      db
+        .prepare(
+          `SELECT COUNT(DISTINCT a.attendance_date || ':' || COALESCE(a.contract_id, 0)) as c
+           FROM attendance a
+           WHERE a.approval_status = 'Pending Approval' AND ${attScope.clause}`
+        )
+        .get(...attScope.params) as { c: number }
+    ).c;
+    if (pendingAtt > 0) {
+      alerts.push({
+        id: 'att-pending-approvals',
+        category: 'Pending Approvals',
+        severity: 'warning',
+        title: `${pendingAtt} Attendance Sheet(s) Awaiting Approval`,
+        detail: 'Review and approve submitted site attendance sheets before payroll generation.',
+        module: 'attendance-approval',
+      });
+    }
+  }
+
+  if (isAdmin || hasGranularPermission(user, 'attendance_manage')) {
+    const lvScope = workOrderScopeSql(req, 'w.contract_id');
+    const pendingLeaves = (
+      db
+        .prepare(
+          `SELECT COUNT(*) as c
+           FROM worker_leave_requests lr
+           LEFT JOIN workers w ON w.id = lr.worker_id
+           WHERE lr.is_deleted = 0 AND lr.status = 'Pending' AND (${isAdmin ? '1=1' : lvScope.clause})`
+        )
+        .get(...(isAdmin ? [] : lvScope.params)) as { c: number }
+    ).c;
+    if (pendingLeaves > 0) {
+      alerts.push({
+        id: 'leave-pending-approvals',
+        category: 'Pending Approvals',
+        severity: 'info',
+        title: `${pendingLeaves} Leave Request(s) Pending Review`,
+        detail: 'Approve or reject staff and worker leave applications.',
+        module: 'leave-management',
+      });
+    }
+  }
+
+  if (isAdmin) {
+    const pendingBankVerify = (
+      db
+        .prepare(
+          `SELECT COUNT(*) as c FROM worker_bank_accounts
+           WHERE is_deleted = 0 AND verification_status = 'Pending'`
+        )
+        .get() as { c: number }
+    ).c;
+    if (pendingBankVerify > 0) {
+      alerts.push({
+        id: 'bank-acct-pending-verify',
+        category: 'Pending Approvals',
+        severity: 'info',
+        title: `${pendingBankVerify} Worker Bank Account(s) Awaiting Verification`,
+        detail: 'Verify passbook/IFSC details in Bank Account Details before salary transfer.',
+        module: 'bank-accounts',
+      });
+    }
+  }
+
   res.json({ alerts, count: alerts.length });
 });
 
@@ -4075,7 +4248,198 @@ financeDocsRouter.get('/admin/audit', requireAuth, requireRole('admin'), (_req, 
     return { table: name, rows: cnt };
   });
 
-  res.json({ activityLogs, uploadHistory, tableStats });
+  res.json({
+    activityLogs,
+    uploadHistory,
+    tableStats,
+    schemaMigrations: listSchemaMigrations(),
+    auditChain: verifyAuditLogChain(),
+  });
+});
+
+financeDocsRouter.get('/admin/security-events', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+  const severity = String(req.query.severity || '').trim().toLowerCase();
+  const moduleFilter = String(req.query.module || '').trim();
+  const q = String(req.query.q || '').trim();
+  const limit = Math.max(10, Math.min(500, Number(req.query.limit || 200)));
+
+  const where: string[] = [];
+  const params: unknown[] = [];
+
+  if (severity === 'info' || severity === 'warning' || severity === 'critical') {
+    where.push(`COALESCE(severity, 'info') = ?`);
+    params.push(severity);
+  }
+  if (moduleFilter) {
+    where.push(`module = ?`);
+    params.push(moduleFilter);
+  }
+  if (q) {
+    const like = `%${q}%`;
+    where.push(`(action LIKE ? OR details LIKE ? OR user_name LIKE ? OR module LIKE ?)`);
+    params.push(like, like, like, like);
+  }
+
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const events = db
+    .prepare(
+      `SELECT id, user_id, user_name, user_role, action, module, entity_id, details,
+              COALESCE(severity, 'info') as severity,
+              CASE WHEN COALESCE(entry_hash, '') != '' THEN 1 ELSE 0 END as hash_chained,
+              created_at
+       FROM activity_logs
+       ${whereSql}
+       ORDER BY id DESC
+       LIMIT ?`
+    )
+    .all(...params, limit);
+
+  let failedLoginBuckets = 0;
+  let activeLockouts = 0;
+  let totalFailedAttempts = 0;
+  try {
+    const throttleRow = db
+      .prepare(
+        `SELECT COUNT(*) as buckets,
+                COALESCE(SUM(failed_count), 0) as total_fails,
+                SUM(CASE WHEN locked_until != '' AND locked_until > datetime('now') THEN 1 ELSE 0 END) as locked
+         FROM auth_login_attempts
+         WHERE failed_count > 0`
+      )
+      .get() as { buckets?: number; total_fails?: number; locked?: number } | undefined;
+    failedLoginBuckets = Number(throttleRow?.buckets || 0);
+    totalFailedAttempts = Number(throttleRow?.total_fails || 0);
+    activeLockouts = Number(throttleRow?.locked || 0);
+  } catch {
+    // table may not exist on older snapshots
+  }
+
+  let mfaEnabledAdmins = 0;
+  let totalActiveAdmins = 0;
+  try {
+    totalActiveAdmins = Number(
+      (db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'admin' AND is_active = 1`).get() as { c: number })?.c || 0
+    );
+    mfaEnabledAdmins = Number(
+      (db.prepare(`SELECT COUNT(*) as c FROM admin_mfa_configs WHERE is_enabled = 1`).get() as { c: number })?.c || 0
+    );
+  } catch {
+    // non-fatal
+  }
+
+  const recentCounts = db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN COALESCE(severity, 'info') = 'critical' THEN 1 ELSE 0 END) as critical_count,
+         SUM(CASE WHEN COALESCE(severity, 'info') = 'warning' THEN 1 ELSE 0 END) as warning_count,
+         SUM(CASE WHEN action LIKE '%SENSITIVE%' OR action LIKE '%DOWNLOAD%' THEN 1 ELSE 0 END) as sensitive_downloads,
+         SUM(CASE WHEN action LIKE '%RESTORE%' OR action LIKE '%BACKUP%' THEN 1 ELSE 0 END) as backup_events
+       FROM activity_logs
+       WHERE created_at >= datetime('now', '-7 days')`
+    )
+    .get() as {
+    critical_count?: number;
+    warning_count?: number;
+    sensitive_downloads?: number;
+    backup_events?: number;
+  };
+
+  const auditChain = verifyAuditLogChain();
+  const alerts: Array<{ severity: 'warning' | 'critical'; title: string; detail: string }> = [];
+  if (!auditChain.verified) {
+    alerts.push({
+      severity: 'critical',
+      title: 'Audit Log Chain Mismatch Detected',
+      detail: `${auditChain.broken_links.length} audit log entry link(s) failed SHA-256 verification. Investigate database integrity immediately.`,
+    });
+  }
+  if (activeLockouts > 0) {
+    alerts.push({
+      severity: 'critical',
+      title: `${activeLockouts} Active Login Brute-Force Lockout(s)`,
+      detail: `${totalFailedAttempts} recent failed login attempt(s) recorded across ${failedLoginBuckets} tracked account/IP bucket(s).`,
+    });
+  }
+  if (totalActiveAdmins > 0 && mfaEnabledAdmins === 0) {
+    alerts.push({
+      severity: 'warning',
+      title: 'Admin Authenticator 2FA Not Enrolled Yet',
+      detail: 'Enable TOTP Authenticator MFA inside Owner & Gmail Account Settings to protect Admin access with a second factor.',
+    });
+  }
+
+  res.json({
+    ok: true,
+    events,
+    summary: {
+      active_lockouts: activeLockouts,
+      failed_login_attempts_tracked: totalFailedAttempts,
+      failed_login_buckets: failedLoginBuckets,
+      mfa_enabled_admins: mfaEnabledAdmins,
+      total_active_admins: totalActiveAdmins,
+      critical_events_7d: Number(recentCounts?.critical_count || 0),
+      warning_events_7d: Number(recentCounts?.warning_count || 0),
+      sensitive_downloads_7d: Number(recentCounts?.sensitive_downloads || 0),
+      backup_events_7d: Number(recentCounts?.backup_events || 0),
+    },
+    alerts,
+    audit_chain: auditChain,
+    schema_migrations: listSchemaMigrations(),
+  });
+});
+
+financeDocsRouter.get('/admin/backups/status', requireAuth, requireRole('admin'), (_req, res) => {
+  const entries = listBackupManifestEntries(200);
+  const lastLocal = entries.find((e) => e.local_status === 'verified') || null;
+  const lastDrive = entries.find((e) => e.remote_status === 'uploaded_verified') || null;
+  const failedDrive = entries.filter((e) => e.remote_status === 'upload_failed').slice(0, 5);
+  const keyInfo = getBackupEncryptionKeyInfo();
+  const cfg = getBackupConfig();
+
+  let driveMappedDocs = 0;
+  let totalActiveDocs = 0;
+  try {
+    totalActiveDocs = Number(
+      (db.prepare(`SELECT COUNT(*) as c FROM files WHERE COALESCE(is_deleted, 0) = 0`).get() as { c: number })?.c || 0
+    );
+    driveMappedDocs = Number(
+      (db.prepare(`SELECT COUNT(*) as c FROM drive_file_mappings WHERE verified = 1`).get() as { c: number })?.c || 0
+    );
+  } catch {
+    // non-fatal
+  }
+
+  res.json({
+    ok: true,
+    encryption: {
+      enabled: true,
+      algorithm: 'AES-256-GCM',
+      key_storage: keyInfo.configured_via === 'env' ? 'Environment Variable (BACKUP_ENCRYPTION_KEY)' : 'Isolated Server Key File (outside backup folder)',
+      key_fingerprint: keyInfo.key_fingerprint,
+      key_stored_separately: true,
+    },
+    last_local_backup: lastLocal,
+    last_drive_backup: lastDrive,
+    recent_drive_errors: failedDrive.map((f) => ({
+      filename: f.filename,
+      error: f.remote_error,
+      created_at: f.created_at,
+    })),
+    documents_sync: {
+      total_active_documents: totalActiveDocs,
+      drive_verified_documents: driveMappedDocs,
+    },
+    retention: {
+      hourly: cfg.retention_hourly,
+      daily: cfg.retention_daily,
+      weekly: cfg.retention_weekly,
+      monthly: cfg.retention_monthly,
+      min_protected_backups: 2,
+      recovery_window_hours: cfg.recovery_window_hours,
+    },
+    schema_version: SCHEMA_VERSION,
+    applied_migrations_count: listSchemaMigrations().length,
+  });
 });
 
 financeDocsRouter.get('/admin/backup', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
@@ -4472,6 +4836,43 @@ financeDocsRouter.get('/admin/backups/:filename/download', requireAuth, requireR
   fs.createReadStream(target).pipe(res);
 });
 
+financeDocsRouter.get(
+  '/admin/backups/:filename/download-encrypted',
+  requireAuth,
+  requireRole('admin'),
+  (req: AuthedRequest, res) => {
+    const raw = String(req.params.filename || '');
+    const clean = path.basename(raw);
+    if (!clean.endsWith('.db') || clean !== raw) {
+      res.status(400).json({ error: 'Invalid backup filename' });
+      return;
+    }
+    const target = path.resolve(BACKUPS_DIR, clean);
+    if (!target.startsWith(BACKUPS_DIR + path.sep) || !fs.existsSync(target)) {
+      res.status(404).json({ error: 'Backup file not found' });
+      return;
+    }
+    const plainBuf = fs.readFileSync(target);
+    const { encryptedBuffer, encryptedSha256, header } = encryptBackupBuffer(plainBuf, {
+      filename: clean,
+      schemaVersion: SCHEMA_VERSION,
+    });
+    const encName = `${clean}.gkenc`;
+    logActivity(
+      req.user,
+      'ENCRYPTED_BACKUP_DOWNLOADED',
+      'Backup',
+      encName,
+      `Downloaded AES-256-GCM encrypted backup ${encName} (plain_sha256=${header.sha256_plain.slice(0, 16)}, enc_sha256=${encryptedSha256.slice(0, 16)})`
+    );
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${encName}"`);
+    res.setHeader('X-Backup-SHA256', encryptedSha256);
+    res.setHeader('X-Backup-Encryption', 'AES-256-GCM');
+    res.send(encryptedBuffer);
+  }
+);
+
 const sqliteBackupUpload = multer({
   storage: multer.memoryStorage(),
   limits: {
@@ -4495,12 +4896,13 @@ financeDocsRouter.post(
     }
 
     if (!req.file || !req.file.buffer) {
-      res.status(400).json({ error: 'Please select a .db SQLite backup file to upload.' });
+      res.status(400).json({ error: 'Please select a .db or .db.gkenc SQLite backup file to upload.' });
       return;
     }
 
-    if (!req.file.originalname.toLowerCase().endsWith('.db')) {
-      res.status(400).json({ error: 'Only .db SQLite backup files downloaded from Contractor Management System are supported.' });
+    const lowerName = req.file.originalname.toLowerCase();
+    if (!lowerName.endsWith('.db') && !lowerName.endsWith('.gkenc')) {
+      res.status(400).json({ error: 'Only .db or AES-256-GCM encrypted .db.gkenc backup files from GK CMS are supported.' });
       return;
     }
 

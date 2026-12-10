@@ -28,7 +28,9 @@ import {
   downloadBackupJson,
   downloadFilesArchive,
   downloadPrivateFile,
+  getAuthToken,
   getRoleLabel,
+  setAuthToken,
   type AuthUser,
 } from '../lib/api';
 import {
@@ -1897,8 +1899,61 @@ export function AuditBackupModule() {
   const [data, setData] = useState<AuditResponse | null>(null);
   const [deletedFiles, setDeletedFiles] = useState<DeletedFileRow[]>([]);
   const [backupsData, setBackupsData] = useState<BackupsResponse | null>(null);
-  const [tab, setTab] = useState<'backup' | 'activity' | 'uploads' | 'deleted'>('backup');
+  const [tab, setTab] = useState<'backup' | 'security' | 'activity' | 'uploads' | 'deleted'>('backup');
   const [loading, setLoading] = useState(true);
+  const [securityEventsData, setSecurityEventsData] = useState<{
+    events: Array<{
+      id: number;
+      user_name: string;
+      user_role: string;
+      action: string;
+      module: string;
+      entity_id: string;
+      details: string;
+      severity: 'info' | 'warning' | 'critical';
+      hash_chained: number;
+      created_at: string;
+    }>;
+    summary: {
+      active_lockouts: number;
+      failed_login_attempts_tracked: number;
+      failed_login_buckets: number;
+      mfa_enabled_admins: number;
+      total_active_admins: number;
+      critical_events_7d: number;
+      warning_events_7d: number;
+      sensitive_downloads_7d: number;
+      backup_events_7d: number;
+    };
+    alerts: Array<{ severity: 'warning' | 'critical'; title: string; detail: string }>;
+    audit_chain: {
+      verified: boolean;
+      checked_entries: number;
+      legacy_unchained_entries: number;
+      broken_links: Array<{ id: number; reason: string }>;
+    };
+    schema_migrations: Array<{ version: string; name: string; checksum: string; applied_at: string }>;
+  } | null>(null);
+  const [securitySeverityFilter, setSecuritySeverityFilter] = useState<'all' | 'critical' | 'warning' | 'info'>('all');
+  const [securitySearch, setSecuritySearch] = useState('');
+  const [backupStatusSummary, setBackupStatusSummary] = useState<{
+    encryption: {
+      enabled: boolean;
+      algorithm: string;
+      key_storage: string;
+      key_fingerprint: string;
+      key_stored_separately: boolean;
+    };
+    documents_sync: {
+      total_active_documents: number;
+      drive_verified_documents: number;
+    };
+    retention: {
+      min_protected_backups: number;
+    };
+    schema_version: number;
+    applied_migrations_count: number;
+  } | null>(null);
   const [verifying, setVerifying] = useState(false);
   const [verifyResult, setVerifyResult] = useState<VerifySnapshotResult | null>(null);
   const [error, setError] = useState('');
@@ -2059,7 +2114,7 @@ export function AuditBackupModule() {
   async function loadAudit() {
     setLoading(true);
     try {
-      const [auditRes, delRes, bkpRes, cfgRes, vaultRes] = await Promise.all([
+      const [auditRes, delRes, bkpRes, cfgRes, vaultRes, secRes, statusRes] = await Promise.all([
         apiFetch<AuditResponse>('/api/admin/audit'),
         apiFetch<{ deletedFiles: DeletedFileRow[] }>('/api/admin/deleted-files'),
         apiFetch<BackupsResponse>('/api/admin/backups'),
@@ -2079,6 +2134,8 @@ export function AuditBackupModule() {
             createdAt: string;
           }>;
         }>('/api/admin/backups/server-vault').catch(() => ({ backups: [], live: null })),
+        apiFetch<NonNullable<typeof securityEventsData>>('/api/admin/security-events?limit=250').catch(() => null),
+        apiFetch<NonNullable<typeof backupStatusSummary>>('/api/admin/backups/status').catch(() => null),
       ]);
       setData(auditRes);
       setDeletedFiles(delRes.deletedFiles || []);
@@ -2086,11 +2143,40 @@ export function AuditBackupModule() {
       if (cfgRes.config) setBackupConfig(cfgRes.config);
       setServerVaultBackups(vaultRes.backups || []);
       setServerVaultLive(vaultRes.live || null);
+      if (secRes) setSecurityEventsData(secRes);
+      if (statusRes) setBackupStatusSummary(statusRes);
       await Promise.all([refreshCloudBackups(), refreshDriveStatusAndFiles()]);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load audit records');
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleDownloadEncryptedBackup(filename: string) {
+    setError('');
+    try {
+      const token = getAuthToken();
+      const res = await fetch(`/api/admin/backups/${encodeURIComponent(filename)}/download-encrypted`, {
+        credentials: 'include',
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j.error || `Encrypted backup download failed (HTTP ${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${filename}.gkenc`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setSuccess(`Downloaded AES-256-GCM encrypted backup "${filename}.gkenc" (encryption key stored separately on server).`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to download encrypted backup');
     }
   }
 
@@ -2826,6 +2912,12 @@ export function AuditBackupModule() {
       <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-md w-fit">
         {[
           { id: 'backup', label: `Cloud & SQLite Backup / Restore (${backupsData?.backups.length ?? 0})` },
+          {
+            id: 'security',
+            label: `Security Events & Migrations${
+              securityEventsData?.alerts.length ? ` (${securityEventsData.alerts.length} Alert)` : ''
+            }`,
+          },
           { id: 'activity', label: `Activity History (${data?.activityLogs.length ?? 0})` },
           { id: 'uploads', label: `Uploaded Files Manager (${activeUploads.length})` },
           { id: 'deleted', label: `Archived Files & Recovery (${deletedFiles.length})` },
@@ -2845,6 +2937,201 @@ export function AuditBackupModule() {
 
       {loading ? (
         <div className="p-8 text-center text-sm text-slate-500">Loading audit logs...</div>
+      ) : tab === 'security' ? (
+        <div className="space-y-4">
+          {/* Suspicious Activity & Security Alerts */}
+          {securityEventsData?.alerts && securityEventsData.alerts.length > 0 && (
+            <div className="space-y-2">
+              {securityEventsData.alerts.map((al, idx) => (
+                <div
+                  key={idx}
+                  className={`p-3.5 rounded-lg border text-xs flex items-start gap-2.5 ${
+                    al.severity === 'critical'
+                      ? 'bg-red-50 border-red-200 text-red-900'
+                      : 'bg-amber-50 border-amber-200 text-amber-900'
+                  }`}
+                >
+                  <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold">{al.title}</div>
+                    <div className="mt-0.5 opacity-90">{al.detail}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Security Telemetry & Audit Integrity Strip */}
+          {securityEventsData && (
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+              <div className="bg-white border border-slate-200 rounded-lg p-3.5">
+                <div className="text-slate-500">Audit Chain Integrity</div>
+                <div
+                  className={`mt-1 font-bold ${
+                    securityEventsData.audit_chain.verified ? 'text-emerald-700' : 'text-red-700'
+                  }`}
+                >
+                  {securityEventsData.audit_chain.verified ? 'Verified (SHA-256)' : 'Chain Mismatch'}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5 font-mono">
+                  {securityEventsData.audit_chain.checked_entries} chained ·{' '}
+                  {securityEventsData.audit_chain.legacy_unchained_entries} legacy
+                </div>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-lg p-3.5">
+                <div className="text-slate-500">Active Brute-Force Lockouts</div>
+                <div
+                  className={`mt-1 text-base font-bold font-mono ${
+                    securityEventsData.summary.active_lockouts > 0 ? 'text-red-700' : 'text-slate-900'
+                  }`}
+                >
+                  {securityEventsData.summary.active_lockouts}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  {securityEventsData.summary.failed_login_attempts_tracked} tracked fail(s)
+                </div>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-lg p-3.5">
+                <div className="text-slate-500">Admin 2FA (TOTP)</div>
+                <div className="mt-1 text-base font-bold font-mono text-slate-900">
+                  {securityEventsData.summary.mfa_enabled_admins} / {securityEventsData.summary.total_active_admins}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">Active Admin(s) enrolled</div>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-lg p-3.5">
+                <div className="text-slate-500">7-Day High-Severity Events</div>
+                <div className="mt-1 text-base font-bold font-mono text-slate-900">
+                  {securityEventsData.summary.critical_events_7d} crit · {securityEventsData.summary.warning_events_7d} warn
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  {securityEventsData.summary.sensitive_downloads_7d} file download(s)
+                </div>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-lg p-3.5">
+                <div className="text-slate-500">Schema Migrations</div>
+                <div className="mt-1 text-base font-bold font-mono text-[#0B4EA2]">
+                  {securityEventsData.schema_migrations.length} Applied
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">Idempotent version ledger</div>
+              </div>
+            </div>
+          )}
+
+          {/* Filterable Read-Only Security Events Log */}
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="p-4 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Tamper-Resistant Security Events &amp; Access Log (Read-Only)
+                </h3>
+                <p className="text-xs text-slate-500">
+                  All authentication, permission, file download, backup, and restore events are append-only and SHA-256 hash-chained.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={securitySeverityFilter}
+                  onChange={(e) => setSecuritySeverityFilter(e.target.value as typeof securitySeverityFilter)}
+                  className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                >
+                  <option value="all">All Severities</option>
+                  <option value="critical">Critical Only</option>
+                  <option value="warning">Warning Only</option>
+                  <option value="info">Info Only</option>
+                </select>
+                <input
+                  type="search"
+                  value={securitySearch}
+                  onChange={(e) => setSecuritySearch(e.target.value)}
+                  placeholder="Filter action, user, details..."
+                  className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md w-52"
+                />
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-slate-500">
+                    <th className="py-2.5 px-4">Timestamp</th>
+                    <th className="py-2.5 px-4">Severity</th>
+                    <th className="py-2.5 px-4">Actor</th>
+                    <th className="py-2.5 px-4">Action &amp; Module</th>
+                    <th className="py-2.5 px-4">Details</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {(securityEventsData?.events || [])
+                    .filter((ev) => securitySeverityFilter === 'all' || ev.severity === securitySeverityFilter)
+                    .filter((ev) => {
+                      const q = securitySearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return `${ev.action} ${ev.module} ${ev.user_name} ${ev.details}`.toLowerCase().includes(q);
+                    })
+                    .slice(0, 120)
+                    .map((ev) => (
+                      <tr key={ev.id} className="hover:bg-slate-50/70">
+                        <td className="py-2.5 px-4 font-mono whitespace-nowrap text-slate-500">{ev.created_at}</td>
+                        <td className="py-2.5 px-4 whitespace-nowrap">
+                          <span
+                            className={`text-[10px] font-mono uppercase font-semibold px-1.5 py-0.5 rounded ${
+                              ev.severity === 'critical'
+                                ? 'bg-red-100 text-red-800'
+                                : ev.severity === 'warning'
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {ev.severity}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4 font-medium text-slate-900 whitespace-nowrap">
+                          {ev.user_name} <span className="text-slate-500 font-normal">({getRoleLabel(ev.user_role)})</span>
+                        </td>
+                        <td className="py-2.5 px-4 font-mono text-slate-800">
+                          {ev.action}
+                          <div className="text-[10px] text-slate-500 font-sans">
+                            {ev.module} {ev.hash_chained ? '· SHA-256 Chained' : ''}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 text-slate-600">{ev.details}</td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Applied Idempotent Schema Migrations Ledger */}
+          {securityEventsData && securityEventsData.schema_migrations.length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70">
+                <h3 className="text-sm font-semibold text-slate-900">Versioned Database Schema Migrations</h3>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-slate-500">
+                      <th className="py-2 px-4">Version</th>
+                      <th className="py-2 px-4">Description</th>
+                      <th className="py-2 px-4">Checksum</th>
+                      <th className="py-2 px-4">Applied At</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {securityEventsData.schema_migrations.map((m) => (
+                      <tr key={m.version}>
+                        <td className="py-2 px-4 font-mono font-semibold text-[#0B4EA2] whitespace-nowrap">{m.version}</td>
+                        <td className="py-2 px-4 text-slate-700">{m.name}</td>
+                        <td className="py-2 px-4 font-mono text-slate-500">{m.checksum}</td>
+                        <td className="py-2 px-4 font-mono text-slate-500 whitespace-nowrap">{m.applied_at}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
       ) : tab === 'activity' ? (
         <div className="bg-white border border-slate-200 rounded-lg overflow-x-auto">
           <table className="w-full text-left border-collapse">
@@ -3770,7 +4057,7 @@ export function AuditBackupModule() {
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                   <div className="border border-slate-200 rounded-md p-3 bg-slate-50/50">
                     <div className="text-slate-500">Live SQLite Integrity</div>
                     <div className="mt-1 font-mono font-semibold text-emerald-700 uppercase">
@@ -3778,10 +4065,25 @@ export function AuditBackupModule() {
                     </div>
                   </div>
                   <div className="border border-slate-200 rounded-md p-3 bg-slate-50/50">
+                    <div className="text-slate-500">Backup Encryption at Rest</div>
+                    <div className="mt-1 font-mono font-semibold text-[#0B4EA2]">
+                      {backupStatusSummary?.encryption?.algorithm || 'AES-256-GCM'}
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Key isolated outside backups ({backupStatusSummary?.encryption?.key_fingerprint || 'active'})
+                    </div>
+                  </div>
+                  <div className="border border-slate-200 rounded-md p-3 bg-slate-50/50">
                     <div className="text-slate-500">Separate Uploaded Files Vault</div>
                     <div className="mt-1 font-mono font-semibold text-slate-900">
                       {backupsData.uploadsSummary.file_count} file(s) · {formatBytes(backupsData.uploadsSummary.total_bytes)}
                     </div>
+                    {backupStatusSummary && (
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        Drive verified: {backupStatusSummary.documents_sync.drive_verified_documents} /{' '}
+                        {backupStatusSummary.documents_sync.total_active_documents}
+                      </div>
+                    )}
                   </div>
                   <div className="border border-slate-200 rounded-md p-3 bg-slate-50/50">
                     <div className="text-slate-500">Browser LocalStorage Audit</div>
@@ -3957,7 +4259,15 @@ export function AuditBackupModule() {
                             }
                             className="text-slate-700 font-medium hover:underline"
                           >
-                            Download
+                            .db
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadEncryptedBackup(b.filename)}
+                            className="text-[#0B4EA2] font-medium hover:underline"
+                            title="Download AES-256-GCM encrypted backup (.gkenc)"
+                          >
+                            Encrypted
                           </button>
                           <button
                             type="button"
@@ -3977,7 +4287,7 @@ export function AuditBackupModule() {
               </table>
             </div>
 
-            {/* Upload & Restore .db Backup File (Preserves Data Across App Updates) */}
+            {/* Upload & Restore .db or Encrypted .db.gkenc Backup File */}
             <form
               onSubmit={handleUploadRestoreBackup}
               className="border border-[#0B4EA2]/25 bg-slate-50/70 rounded-lg p-4 space-y-3"
@@ -3985,20 +4295,19 @@ export function AuditBackupModule() {
               <div>
                 <h4 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
                   <Upload className="w-4 h-4 text-[#0B4EA2]" />
-                  Upload &amp; Restore Saved .db Backup File (After App Update)
+                  Upload &amp; Restore Saved .db or Encrypted .db.gkenc Backup File
                 </h4>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  Before publishing an app update, click <strong>Create Verified Backup Now</strong> and{' '}
-                  <strong>Download .db</strong>. After updating, upload that <span className="font-mono">.db</span> file
-                  here to restore all Users, Sites, Workers, Attendance, Payroll, Expenses &amp; RA Bills in one step.
+                  Supports both verified <span className="font-mono">.db</span> SQLite backups and AES-256-GCM encrypted{' '}
+                  <span className="font-mono">.db.gkenc</span> backups. Automatically takes a pre-restore safety snapshot before restoring.
                 </p>
               </div>
               <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
                 <div className="md:col-span-5">
-                  <label className={labelCls}>Select Downloaded .db Backup File *</label>
+                  <label className={labelCls}>Select Downloaded .db or .db.gkenc Backup File *</label>
                   <input
                     type="file"
-                    accept=".db,application/x-sqlite3,application/octet-stream"
+                    accept=".db,.gkenc,application/x-sqlite3,application/octet-stream"
                     onChange={(e) => setUploadBackupFile(e.target.files?.[0] || null)}
                     className="block w-full text-xs text-slate-700 file:mr-3 file:py-2 file:px-3 file:rounded-md file:border file:border-slate-300 file:text-xs file:font-medium file:bg-white file:text-slate-700 hover:file:bg-slate-50"
                   />
@@ -4427,26 +4736,108 @@ export function OwnerProfileModal({
     return unsub;
   }, []);
 
+  const [mfaEnabled, setMfaEnabled] = useState(false);
+  const [mfaRecoveryLeft, setMfaRecoveryLeft] = useState(0);
+  const [mfaSetupSecret, setMfaSetupSecret] = useState('');
+  const [mfaSetupUri, setMfaSetupUri] = useState('');
+  const [mfaVerifyCode, setMfaVerifyCode] = useState('');
+  const [mfaDisablePassword, setMfaDisablePassword] = useState('');
+  const [mfaDisableCode, setMfaDisableCode] = useState('');
+  const [mfaRecoveryCodes, setMfaRecoveryCodes] = useState<string[]>([]);
+  const [mfaBusy, setMfaBusy] = useState(false);
+
   useEffect(() => {
     if (!open) return;
     setError('');
     setSuccess('');
+    setMfaSetupSecret('');
+    setMfaSetupUri('');
+    setMfaVerifyCode('');
+    setMfaRecoveryCodes([]);
     setLoading(true);
-    apiFetch<{
-      owner: AuthUser;
-      company_name: string;
-    }>('/api/auth/owner-profile')
-      .then((res) => {
+    Promise.all([
+      apiFetch<{ owner: AuthUser; company_name: string }>('/api/auth/owner-profile'),
+      apiFetch<{ enabled: boolean; recovery_codes_remaining: number }>('/api/auth/mfa/status').catch(() => ({
+        enabled: false,
+        recovery_codes_remaining: 0,
+      })),
+    ])
+      .then(([res, mfa]) => {
         setFullName(res.owner.full_name || 'Gulshan Kumar');
         setEmail(res.owner.email || '');
         setMobile(res.owner.mobile || '');
         setCompanyName(res.company_name || '');
+        setMfaEnabled(Boolean(mfa.enabled));
+        setMfaRecoveryLeft(Number(mfa.recovery_codes_remaining || 0));
       })
       .catch((err: unknown) => {
         setError(err instanceof Error ? err.message : 'Failed to load owner profile');
       })
       .finally(() => setLoading(false));
   }, [open]);
+
+  async function handleStartMfaSetup() {
+    setError('');
+    setSuccess('');
+    setMfaBusy(true);
+    try {
+      const res = await apiFetch<{ secret: string; otpauth_uri: string }>('/api/auth/mfa/setup', { method: 'POST' });
+      setMfaSetupSecret(res.secret);
+      setMfaSetupUri(res.otpauth_uri);
+      setMfaVerifyCode('');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to start 2FA setup');
+    } finally {
+      setMfaBusy(false);
+    }
+  }
+
+  async function handleVerifyMfaSetup(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setSuccess('');
+    setMfaBusy(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; enabled: boolean; recovery_codes: string[] }>('/api/auth/mfa/verify-setup', {
+        method: 'POST',
+        body: { code: mfaVerifyCode.trim() },
+      });
+      setMfaEnabled(true);
+      setMfaRecoveryCodes(res.recovery_codes || []);
+      setMfaRecoveryLeft((res.recovery_codes || []).length);
+      setMfaSetupSecret('');
+      setMfaSetupUri('');
+      setMfaVerifyCode('');
+      setSuccess('Authenticator App 2FA is now enabled. Save your single-use recovery codes below in a secure place.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '2FA verification failed');
+    } finally {
+      setMfaBusy(false);
+    }
+  }
+
+  async function handleDisableMfa(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setSuccess('');
+    setMfaBusy(true);
+    try {
+      await apiFetch('/api/auth/mfa/disable', {
+        method: 'POST',
+        body: { currentPassword: mfaDisablePassword, code: mfaDisableCode.trim() },
+      });
+      setMfaEnabled(false);
+      setMfaRecoveryLeft(0);
+      setMfaDisablePassword('');
+      setMfaDisableCode('');
+      setMfaRecoveryCodes([]);
+      setSuccess('Authenticator App 2FA has been disabled for this Admin account.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not disable 2FA');
+    } finally {
+      setMfaBusy(false);
+    }
+  }
 
   async function handleSaveProfile(e: React.FormEvent) {
     e.preventDefault();
@@ -4601,6 +4992,144 @@ export function OwnerProfileModal({
                 : 'Connect Correct Google Cloud Gmail Account'}
             </button>
           </div>
+
+          <div className="pt-4 border-t border-slate-200 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                <Lock className="w-4 h-4 text-[#0B4EA2]" />
+                Admin Authenticator 2FA (TOTP)
+              </div>
+              <span
+                className={`text-[11px] font-semibold px-2 py-0.5 rounded ${
+                  mfaEnabled ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {mfaEnabled ? `Enabled (${mfaRecoveryLeft} recovery codes left)` : 'Not Enabled'}
+              </span>
+            </div>
+
+            {mfaRecoveryCodes.length > 0 && (
+              <div className="p-3 bg-amber-50 border border-amber-200 rounded-md space-y-2 text-xs">
+                <div className="font-semibold text-amber-900">
+                  Save these single-use recovery codes now (shown only once):
+                </div>
+                <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] text-slate-800">
+                  {mfaRecoveryCodes.map((c) => (
+                    <div key={c} className="bg-white border border-amber-200 rounded px-2 py-1 text-center">
+                      {c}
+                    </div>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => navigator.clipboard?.writeText(mfaRecoveryCodes.join('\n'))}
+                  className={`${secondaryBtnCls} text-xs py-1`}
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  Copy Recovery Codes
+                </button>
+              </div>
+            )}
+
+            {!mfaEnabled && !mfaSetupSecret && (
+              <div className="space-y-2">
+                <p className="text-[11px] text-slate-500">
+                  Protect Admin login at <code className="font-mono">/gk-admin-access</code> with Google Authenticator, Microsoft Authenticator, or Authy. You must verify a live 6-digit code before activation.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleStartMfaSetup}
+                  disabled={mfaBusy}
+                  className={`${secondaryBtnCls} w-full justify-center text-xs`}
+                >
+                  <ShieldCheck className="w-4 h-4 text-[#0B4EA2]" />
+                  {mfaBusy ? 'Generating Secret...' : 'Set Up Authenticator App (2FA)'}
+                </button>
+              </div>
+            )}
+
+            {mfaSetupSecret && (
+              <form onSubmit={handleVerifyMfaSetup} className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-2.5 text-xs">
+                <div className="font-medium text-slate-800">
+                  1. Add this key in your Authenticator App (Time-based / 6 digits / 30s):
+                </div>
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 font-mono bg-white border border-slate-300 rounded px-2.5 py-1.5 text-slate-900 select-all break-all">
+                    {mfaSetupSecret}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => navigator.clipboard?.writeText(mfaSetupSecret)}
+                    className={`${secondaryBtnCls} py-1.5 px-2.5`}
+                    title="Copy setup key"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                {mfaSetupUri && (
+                  <div className="text-[11px] text-slate-500 break-all">
+                    URI: <span className="font-mono">{mfaSetupUri}</span>
+                  </div>
+                )}
+                <div>
+                  <label className={labelCls}>2. Enter 6-Digit Code from Authenticator App</label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={6}
+                    value={mfaVerifyCode}
+                    onChange={(e) => setMfaVerifyCode(e.target.value.replace(/\D/g, ''))}
+                    placeholder="123456"
+                    className={`${inputCls} font-mono`}
+                  />
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMfaSetupSecret('');
+                      setMfaSetupUri('');
+                    }}
+                    className={`${secondaryBtnCls} text-xs py-1.5`}
+                  >
+                    Cancel
+                  </button>
+                  <button type="submit" disabled={mfaBusy} className={`${primaryBtnCls} text-xs py-1.5`}>
+                    {mfaBusy ? 'Verifying...' : 'Verify & Enable 2FA'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {mfaEnabled && (
+              <form onSubmit={handleDisableMfa} className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-2 text-xs">
+                <div className="font-medium text-slate-700">Disable 2FA (requires current password &amp; live code)</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="password"
+                    required
+                    value={mfaDisablePassword}
+                    onChange={(e) => setMfaDisablePassword(e.target.value)}
+                    placeholder="Current Admin password"
+                    className={inputCls}
+                  />
+                  <input
+                    type="text"
+                    required
+                    value={mfaDisableCode}
+                    onChange={(e) => setMfaDisableCode(e.target.value)}
+                    placeholder="6-digit or recovery code"
+                    className={`${inputCls} font-mono`}
+                  />
+                </div>
+                <div className="flex justify-end">
+                  <button type="submit" disabled={mfaBusy} className={`${secondaryBtnCls} text-xs py-1 text-red-700 border-red-200 hover:bg-red-50`}>
+                    {mfaBusy ? 'Disabling...' : 'Disable Authenticator 2FA'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
         </div>
       )}
     </Modal>
@@ -4632,11 +5161,14 @@ export function ChangePasswordModal({ open, onClose }: { open: boolean; onClose:
 
     setLoading(true);
     try {
-      await apiFetch('/api/auth/change-password', {
+      const res = await apiFetch<{ ok: boolean; token?: string }>('/api/auth/change-password', {
         method: 'POST',
         body: { currentPassword, newPassword },
       });
-      setSuccess('Password updated successfully.');
+      if (res.token) {
+        setAuthToken(res.token);
+      }
+      setSuccess('Password updated and active sessions rotated successfully.');
       setCurrentPassword('');
       setNewPassword('');
       setConfirm('');

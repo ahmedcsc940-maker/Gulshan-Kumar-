@@ -57,6 +57,16 @@ function ensureAndroidApkTables() {
       updated_by TEXT NOT NULL DEFAULT '',
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS android_app_download_config (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      external_apk_url TEXT NOT NULL DEFAULT '',
+      version_name TEXT NOT NULL DEFAULT '',
+      package_name TEXT NOT NULL DEFAULT 'com.gulshankumar.cms',
+      release_notes TEXT NOT NULL DEFAULT '',
+      updated_by TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
   // Safe migration for pre-existing databases created before download_count was added
@@ -115,20 +125,39 @@ function safeUnlink(filePath: string | null | undefined) {
   }
 }
 
-function isValidApkFile(filePath: string): { valid: boolean; sizeBytes: number } {
+async function isValidApkFile(filePath: string): Promise<{ valid: boolean; sizeBytes: number; reason?: string }> {
   const stat = fs.statSync(filePath);
   if (!stat.isFile() || stat.size < 64) {
-    return { valid: false, sizeBytes: stat.size };
+    return { valid: false, sizeBytes: stat.size, reason: 'File is too small to be a valid Android APK.' };
   }
   const header = Buffer.alloc(4);
   const fd = fs.openSync(filePath, 'r');
   try {
     const bytesRead = fs.readSync(fd, header, 0, 4, 0);
     // Android APK files are ZIP archives starting with PK\x03\x04
-    const valid = bytesRead === 4 && header[0] === 0x50 && header[1] === 0x4b && header[2] === 0x03 && header[3] === 0x04;
-    return { valid, sizeBytes: stat.size };
+    const hasZipMagic =
+      bytesRead === 4 && header[0] === 0x50 && header[1] === 0x4b && header[2] === 0x03 && header[3] === 0x04;
+    if (!hasZipMagic) {
+      return { valid: false, sizeBytes: stat.size, reason: 'Invalid ZIP/APK file header.' };
+    }
   } finally {
     fs.closeSync(fd);
+  }
+
+  try {
+    const buf = fs.readFileSync(filePath);
+    const zip = await JSZip.loadAsync(buf);
+    const hasManifest = Boolean(zip.files['AndroidManifest.xml']);
+    if (!hasManifest) {
+      return {
+        valid: false,
+        sizeBytes: stat.size,
+        reason: 'ZIP archive does not contain AndroidManifest.xml (not a compiled Android APK).',
+      };
+    }
+    return { valid: true, sizeBytes: stat.size };
+  } catch {
+    return { valid: false, sizeBytes: stat.size, reason: 'Corrupted or unreadable APK ZIP structure.' };
   }
 }
 
@@ -314,27 +343,77 @@ export function serveAndroidAssetLinks(_req: Request, res: Response) {
   res.json(payload);
 }
 
-// 1. Public metadata endpoint: checks whether an official Android APK release is published & downloadable for all staff
+interface ExternalApkConfigRow {
+  external_apk_url: string;
+  version_name: string;
+  package_name: string;
+  release_notes: string;
+  updated_by: string;
+  updated_at: string;
+}
+
+function getExternalApkConfig(): ExternalApkConfigRow {
+  ensureAndroidApkTables();
+  const row = db
+    .prepare(
+      `SELECT external_apk_url, version_name, package_name, release_notes, updated_by, updated_at
+       FROM android_app_download_config WHERE id = 1`
+    )
+    .get() as ExternalApkConfigRow | undefined;
+  return (
+    row || {
+      external_apk_url: '',
+      version_name: '',
+      package_name: 'com.gulshankumar.cms',
+      release_notes: '',
+      updated_by: '',
+      updated_at: '',
+    }
+  );
+}
+
+function isValidExternalApkUrl(rawUrl: string): { valid: boolean; normalized: string; error?: string } {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return { valid: true, normalized: '' };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, normalized: '', error: 'Please enter a valid HTTPS URL for the Android APK.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { valid: false, normalized: '', error: 'External APK download URL must use secure https://.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host.startsWith('10.') ||
+    host.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+    host === '169.254.169.254'
+  ) {
+    return { valid: false, normalized: '', error: 'External APK URL must point to a public HTTPS host.' };
+  }
+  return { valid: true, normalized: parsed.toString() };
+}
+
+// 1. Public metadata endpoint: checks whether an official Android APK release (uploaded or external HTTPS URL) is available
 androidApkRouter.get('/public/android-apk/info', (_req: Request, res: Response) => {
   const release = getLatestActiveRelease();
   const assetCfg = getResolvedAssetLinksConfig();
+  const extCfg = getExternalApkConfig();
   const assetlinksConfigured = Boolean(assetCfg.package_name && assetCfg.fingerprints.length > 0);
+  const resolvedPackageName = assetCfg.package_name || extCfg.package_name || 'com.gulshankumar.cms';
 
-  if (!release) {
-    res.json({
-      available: false,
-      release: null,
-      assetlinks_configured: assetlinksConfigured,
-      package_name: assetCfg.package_name,
-    });
-    return;
-  }
-
-  const filePath = resolveApkFilePath(release.storage_name);
-  res.json({
-    available: Boolean(filePath),
-    release: filePath
-      ? {
+  if (release) {
+    const filePath = resolveApkFilePath(release.storage_name);
+    if (filePath) {
+      res.json({
+        available: true,
+        source: 'uploaded_apk',
+        release: {
           id: release.id,
           version_name: release.version_name,
           release_notes: release.release_notes,
@@ -345,12 +424,107 @@ androidApkRouter.get('/public/android-apk/info', (_req: Request, res: Response) 
           download_count: release.download_count || 0,
           created_at: release.created_at,
           download_url: '/api/public/android-apk/download',
-        }
-      : null,
+          is_external: false,
+        },
+        assetlinks_configured: assetlinksConfigured,
+        package_name: resolvedPackageName,
+      });
+      return;
+    }
+  }
+
+  const extCheck = isValidExternalApkUrl(extCfg.external_apk_url);
+  if (extCheck.valid && extCheck.normalized) {
+    res.json({
+      available: true,
+      source: 'external_url',
+      release: {
+        id: 0,
+        version_name: extCfg.version_name || '1.0.0',
+        release_notes: extCfg.release_notes || '',
+        original_name: `GK-CMS-v${extCfg.version_name || '1.0.0'}.apk`,
+        size_bytes: 0,
+        sha256: '',
+        uploaded_by: extCfg.updated_by || 'admin',
+        download_count: 0,
+        created_at: extCfg.updated_at || '',
+        download_url: extCheck.normalized,
+        is_external: true,
+      },
+      assetlinks_configured: assetlinksConfigured,
+      package_name: resolvedPackageName,
+    });
+    return;
+  }
+
+  res.json({
+    available: false,
+    source: 'none',
+    release: null,
     assetlinks_configured: assetlinksConfigured,
-    package_name: assetCfg.package_name,
+    package_name: resolvedPackageName,
+    message: 'No Android APK file has been published yet. You can install the app directly via your browser (PWA) or ask Admin to publish an APK.',
   });
 });
+
+// 1b. Admin-only: Get & update external HTTPS APK download URL configuration
+androidApkRouter.get('/admin/android-apk/external-url', requireAuth, requireRole('admin'), (_req: AuthedRequest, res: Response) => {
+  const cfg = getExternalApkConfig();
+  res.json({ ok: true, config: cfg });
+});
+
+androidApkRouter.put(
+  '/admin/android-apk/external-url',
+  requireAuth,
+  requireRole('admin'),
+  async (req: AuthedRequest, res: Response) => {
+    ensureAndroidApkTables();
+    const rawUrl = String(req.body?.external_apk_url || '').trim();
+    const versionName = String(req.body?.version_name || '').trim().slice(0, 40);
+    const packageName = String(req.body?.package_name || 'com.gulshankumar.cms').trim().slice(0, 120);
+    const releaseNotes = String(req.body?.release_notes || '').trim().slice(0, 500);
+
+    const urlCheck = isValidExternalApkUrl(rawUrl);
+    if (!urlCheck.valid) {
+      res.status(400).json({ error: urlCheck.error || 'Invalid external APK URL.' });
+      return;
+    }
+    if (packageName && !ANDROID_PACKAGE_REGEX.test(packageName)) {
+      res.status(400).json({ error: 'Invalid Android Application ID (example: com.gulshankumar.cms).' });
+      return;
+    }
+
+    db.prepare(
+      `INSERT INTO android_app_download_config (id, external_apk_url, version_name, package_name, release_notes, updated_by, updated_at)
+       VALUES (1, ?, ?, ?, ?, ?, datetime('now'))
+       ON CONFLICT(id) DO UPDATE SET
+         external_apk_url = excluded.external_apk_url,
+         version_name = excluded.version_name,
+         package_name = excluded.package_name,
+         release_notes = excluded.release_notes,
+         updated_by = excluded.updated_by,
+         updated_at = datetime('now')`
+    ).run(urlCheck.normalized, versionName, packageName || 'com.gulshankumar.cms', releaseNotes, req.user!.email);
+    checkpointDatabase();
+
+    await persistNowToCloudSql({
+      snapshotType: 'live',
+      actorEmail: req.user!.email,
+    }).catch(() => {});
+
+    logActivity(
+      req.user,
+      'ANDROID_APK_EXTERNAL_URL_UPDATED',
+      'System',
+      versionName || 'external',
+      urlCheck.normalized
+        ? `Configured external Android APK URL (${urlCheck.normalized}, v${versionName || '1.0.0'})`
+        : 'Cleared external Android APK download URL'
+    );
+
+    res.json({ ok: true, config: getExternalApkConfig() });
+  }
+);
 
 // 2. Public direct APK binary download for ALL Staff, HR, Supervisors, Workers & Login page
 androidApkRouter.get('/public/android-apk/download', (_req: Request, res: Response) => {
@@ -468,11 +642,11 @@ androidApkRouter.post(
         return;
       }
 
-      const validation = isValidApkFile(tempPath);
+      const validation = await isValidApkFile(tempPath);
       if (!validation.valid) {
         safeUnlink(tempPath);
         res.status(400).json({
-          error: 'Uploaded file is not a valid Android APK package (invalid ZIP/APK header).',
+          error: validation.reason || 'Uploaded file is not a valid Android APK package (invalid ZIP/APK header or missing AndroidManifest.xml).',
         });
         return;
       }

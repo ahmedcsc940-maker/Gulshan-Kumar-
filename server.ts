@@ -40,7 +40,10 @@ import { biometricWorkOrderAssignmentsRouter } from './server/routes/biometricWo
 import { attendanceSuiteRouter } from './server/routes/attendanceSuite.ts';
 import { gatePassFormsRouter } from './server/routes/gatePassForms.ts';
 import { accommodationKitchenRouter } from './server/routes/accommodationKitchen.ts';
+import { roomPersonsAndInventoryRouter } from './server/routes/roomPersonsAndInventory.ts';
+import { todayPunchingRouter } from './server/routes/todayPunching.ts';
 import { aiPdfEditorRouter } from './server/routes/aiPdfEditor.ts';
+import { officeDocumentsRouter } from './server/routes/officeDocuments.ts';
 import { idempotencyMiddleware } from './server/idempotency.ts';
 
 function registerGracefulDbShutdown() {
@@ -75,9 +78,61 @@ async function startServer() {
   const PORT = Number(process.env.PORT) || 3000;
 
   app.disable('x-powered-by');
-  app.use((_req, res, next) => {
+  app.set('trust proxy', 1);
+
+  const configuredOrigins = new Set<string>(
+    String(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  );
+  if (process.env.APP_URL && /^https?:\/\//i.test(process.env.APP_URL.trim())) {
+    try {
+      configuredOrigins.add(new URL(process.env.APP_URL.trim()).origin);
+    } catch {
+      // Ignore malformed APP_URL
+    }
+  }
+
+  // Strict security headers & explicit CORS allowlist (never wildcard '*' on authenticated APIs)
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(), payment=(), usb=()');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self' 'unsafe-inline' https://apis.google.com https://accounts.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://securetoken.googleapis.com https://identitytoolkit.googleapis.com; frame-src 'self' https://accounts.google.com https://*.firebaseapp.com; object-src 'none'; base-uri 'self'"
+    );
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || '');
+    if (proto === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim().replace(/\/+$/, '') : '';
+    if (originHeader && req.path.startsWith('/api/')) {
+      const host = req.get('host') || '';
+      const sameOriginHttp = host ? `http://${host}` : '';
+      const sameOriginHttps = host ? `https://${host}` : '';
+      const isAllowedOrigin =
+        originHeader === sameOriginHttp ||
+        originHeader === sameOriginHttps ||
+        configuredOrigins.has(originHeader);
+
+      if (isAllowedOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', originHeader);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Idempotency-Key, X-Firebase-Id-Token, X-Google-Drive-Token');
+        if (req.method === 'OPTIONS') {
+          res.status(204).end();
+          return;
+        }
+      } else if (req.method === 'OPTIONS') {
+        res.status(403).json({ error: 'Origin not permitted by CORS policy' });
+        return;
+      }
+    }
     next();
   });
 
@@ -89,6 +144,7 @@ async function startServer() {
   app.use('/api', async (req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.setHeader('Pragma', 'no-cache');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
 
     if (req.path !== '/health') {
       await ensureContainerHydratedFromCloudSql();
@@ -150,6 +206,9 @@ async function startServer() {
   app.use('/api', attendanceSuiteRouter);
   app.use('/api', gatePassFormsRouter);
   app.use('/api', accommodationKitchenRouter);
+  app.use('/api', roomPersonsAndInventoryRouter);
+  app.use('/api', todayPunchingRouter);
+  app.use('/api', officeDocumentsRouter);
   app.use('/api', cloudSyncRouter);
 
   app.get('/.well-known/assetlinks.json', async (req, res) => {
@@ -170,11 +229,65 @@ async function startServer() {
     'unlock-pdf',
   ];
 
+  const PUBLIC_WEBSITE_ROUTES: Array<{ path: string; changefreq: string; priority: string }> = [
+    { path: '/', changefreq: 'weekly', priority: '1.0' },
+    { path: '/about', changefreq: 'monthly', priority: '0.9' },
+    { path: '/services', changefreq: 'monthly', priority: '0.9' },
+    { path: '/projects', changefreq: 'monthly', priority: '0.8' },
+    { path: '/contact', changefreq: 'monthly', priority: '0.8' },
+    { path: '/privacy-policy', changefreq: 'yearly', priority: '0.4' },
+    { path: '/terms', changefreq: 'yearly', priority: '0.4' },
+  ];
+
+  // Protect private/admin/login routes from search engine indexing even before SPA hydration
+  app.use((req, res, next) => {
+    const p = req.path.toLowerCase();
+    if (
+      p === '/gk-admin-access' ||
+      p.startsWith('/gk-admin-access/') ||
+      p === '/login' ||
+      p.startsWith('/login/') ||
+      p === '/portal-login' ||
+      p.startsWith('/admin') ||
+      p.startsWith('/dashboard') ||
+      p.startsWith('/portal') ||
+      p.startsWith('/staff') ||
+      p.startsWith('/worker')
+    ) {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+      res.setHeader('Cache-Control', 'no-store, private');
+    }
+    next();
+  });
+
   app.get('/robots.txt', (req, res) => {
     const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
     const host = req.get('host') || 'localhost:3000';
     res.type('text/plain').send(
-      `User-agent: *\nAllow: /\nDisallow: /api/\nSitemap: ${proto}://${host}/sitemap.xml\n`
+      [
+        'User-agent: *',
+        'Allow: /',
+        'Allow: /about',
+        'Allow: /services',
+        'Allow: /projects',
+        'Allow: /contact',
+        'Allow: /privacy-policy',
+        'Allow: /terms',
+        'Allow: /tools/',
+        'Disallow: /api/',
+        'Disallow: /login',
+        'Disallow: /portal-login',
+        'Disallow: /gk-admin-access',
+        'Disallow: /admin/',
+        'Disallow: /dashboard',
+        'Disallow: /portal',
+        'Disallow: /staff',
+        'Disallow: /worker',
+        'Disallow: /uploads/',
+        'Disallow: /backups/',
+        `Sitemap: ${proto}://${host}/sitemap.xml`,
+        '',
+      ].join('\n')
     );
   });
 
@@ -184,10 +297,13 @@ async function startServer() {
     const baseUrl = `${proto}://${host}`;
     const today = new Date().toISOString().slice(0, 10);
     const urls = [
-      `<url><loc>${baseUrl}/</loc><lastmod>${today}</lastmod><changefreq>weekly</changefreq><priority>1.0</priority></url>`,
+      ...PUBLIC_WEBSITE_ROUTES.map(
+        (route) =>
+          `<url><loc>${baseUrl}${route.path}</loc><lastmod>${today}</lastmod><changefreq>${route.changefreq}</changefreq><priority>${route.priority}</priority></url>`
+      ),
       ...PDF_TOOL_SLUGS.map(
         (slug) =>
-          `<url><loc>${baseUrl}/tools/${slug}</loc><lastmod>${today}</lastmod><changefreq>monthly</changefreq><priority>0.9</priority></url>`
+          `<url><loc>${baseUrl}/tools/${slug}</loc><lastmod>${today}</lastmod><changefreq>monthly</changefreq><priority>0.7</priority></url>`
       ),
     ];
     res
@@ -212,8 +328,25 @@ async function startServer() {
       res.status(413).json({ error: 'Too many files uploaded at once. Maximum is 25 files per batch.' });
       return;
     }
-    const message = err instanceof Error ? err.message : 'Internal server error';
-    res.status(400).json({ error: message });
+    const rawMsg = err instanceof Error ? err.message : '';
+    const isClientSyntaxErr =
+      typeof err === 'object' &&
+      err !== null &&
+      'type' in err &&
+      String((err as { type?: unknown }).type) === 'entity.parse.failed';
+    if (isClientSyntaxErr) {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    // Never leak internal SQLite errors, stack traces, or filesystem paths
+    const looksInternal =
+      /sqlite|sql|enoent|eacces|eperm|\/app\/|\/data\/|syntax error|cannot read properties|undefined/i.test(rawMsg);
+    if (!looksInternal && rawMsg && rawMsg.length <= 220) {
+      res.status(400).json({ error: rawMsg });
+      return;
+    }
+    console.error('[server error]', code || 'ERR', rawMsg.slice(0, 200));
+    res.status(500).json({ error: 'An unexpected server error occurred. Please try again.' });
   });
 
   if (process.env.NODE_ENV !== 'production') {

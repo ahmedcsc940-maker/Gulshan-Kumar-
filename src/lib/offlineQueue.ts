@@ -8,6 +8,17 @@ export interface QueuedMutation {
   body: unknown;
   createdAt: string;
   attempts: number;
+  status?: 'pending' | 'failed';
+  lastError?: string;
+  clientRecordId?: string;
+  entityLabel?: string;
+}
+
+export interface OfflineQueueSummary {
+  pendingCount: number;
+  failedCount: number;
+  totalCount: number;
+  items: QueuedMutation[];
 }
 
 const DB_NAME = 'siteledger_offline_queue_v1';
@@ -61,7 +72,10 @@ export async function getQueuedMutations(): Promise<QueuedMutation[]> {
       const store = tx.objectStore(STORE_NAME);
       const req = store.getAll();
       req.onsuccess = () => {
-        const items = (req.result || []) as QueuedMutation[];
+        const items = ((req.result || []) as QueuedMutation[]).map((it) => ({
+          ...it,
+          status: it.status === 'failed' ? ('failed' as const) : ('pending' as const),
+        }));
         items.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
         resolve(items);
       };
@@ -72,26 +86,28 @@ export async function getQueuedMutations(): Promise<QueuedMutation[]> {
   }
 }
 
-export async function getOfflineQueueCount(): Promise<number> {
-  const list = await getQueuedMutations();
-  return list.length;
+export async function getOfflineQueueSummary(): Promise<OfflineQueueSummary> {
+  const items = await getQueuedMutations();
+  let pendingCount = 0;
+  let failedCount = 0;
+  for (const item of items) {
+    if (item.status === 'failed') failedCount++;
+    else pendingCount++;
+  }
+  return {
+    pendingCount,
+    failedCount,
+    totalCount: items.length,
+    items,
+  };
 }
 
-export async function enqueueOfflineMutation(
-  path: string,
-  method: string,
-  body: unknown,
-  idempotencyKey: string
-): Promise<QueuedMutation> {
-  const item: QueuedMutation = {
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
-    idempotencyKey,
-    path,
-    method: method.toUpperCase(),
-    body,
-    createdAt: new Date().toISOString(),
-    attempts: 0,
-  };
+export async function getOfflineQueueCount(): Promise<number> {
+  const summary = await getOfflineQueueSummary();
+  return summary.pendingCount;
+}
+
+async function putQueuedMutation(item: QueuedMutation): Promise<void> {
   try {
     const db = await openQueueDb();
     await new Promise<void>((resolve, reject) => {
@@ -103,9 +119,6 @@ export async function enqueueOfflineMutation(
   } catch {
     // non-fatal
   }
-  const count = await getOfflineQueueCount();
-  markOfflineQueued(count);
-  return item;
 }
 
 async function removeQueuedMutation(id: string): Promise<void> {
@@ -122,6 +135,64 @@ async function removeQueuedMutation(id: string): Promise<void> {
   }
 }
 
+export async function enqueueOfflineMutation(
+  path: string,
+  method: string,
+  body: unknown,
+  idempotencyKey: string,
+  meta?: { clientRecordId?: string; entityLabel?: string }
+): Promise<QueuedMutation> {
+  const extractedClientId =
+    meta?.clientRecordId ||
+    (body && typeof body === 'object' && 'client_record_id' in body
+      ? String((body as { client_record_id?: unknown }).client_record_id || '')
+      : '');
+
+  const item: QueuedMutation = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+    idempotencyKey,
+    path,
+    method: method.toUpperCase(),
+    body,
+    createdAt: new Date().toISOString(),
+    attempts: 0,
+    status: 'pending',
+    lastError: '',
+    clientRecordId: extractedClientId || undefined,
+    entityLabel: meta?.entityLabel || undefined,
+  };
+  await putQueuedMutation(item);
+  const summary = await getOfflineQueueSummary();
+  markOfflineQueued(summary.pendingCount, summary.failedCount);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('gk-offline-queue-updated', { detail: summary }));
+  }
+  return item;
+}
+
+export async function discardOfflineMutation(id: string): Promise<OfflineQueueSummary> {
+  await removeQueuedMutation(id);
+  const summary = await getOfflineQueueSummary();
+  const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+  setNetworkAndQueueStatus(isOnline, summary.pendingCount, summary.failedCount);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('gk-offline-queue-updated', { detail: summary }));
+  }
+  return summary;
+}
+
+export async function retryFailedOfflineMutations(
+  getToken: () => string | null
+): Promise<{ synced: number; remaining: number; failed: number }> {
+  const items = await getQueuedMutations();
+  for (const item of items) {
+    if (item.status === 'failed') {
+      await putQueuedMutation({ ...item, status: 'pending', lastError: '' });
+    }
+  }
+  return flushOfflineQueue(getToken);
+}
+
 let flushingPromise: Promise<{ synced: number; remaining: number; failed: number }> | null = null;
 
 export async function flushOfflineQueue(
@@ -130,20 +201,24 @@ export async function flushOfflineQueue(
   if (flushingPromise) return flushingPromise;
   flushingPromise = (async () => {
     const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
-    const queued = await getQueuedMutations();
-    if (!isOnline || queued.length === 0) {
-      setNetworkAndQueueStatus(isOnline, queued.length);
-      return { synced: 0, remaining: queued.length, failed: 0 };
+    const initialSummary = await getOfflineQueueSummary();
+    const pendingItems = initialSummary.items.filter((i) => i.status !== 'failed');
+
+    if (!isOnline || pendingItems.length === 0) {
+      setNetworkAndQueueStatus(isOnline, initialSummary.pendingCount, initialSummary.failedCount);
+      return { synced: 0, remaining: initialSummary.pendingCount, failed: initialSummary.failedCount };
     }
     const token = getToken();
     if (!token) {
-      setNetworkAndQueueStatus(isOnline, queued.length);
-      return { synced: 0, remaining: queued.length, failed: 0 };
+      setNetworkAndQueueStatus(isOnline, initialSummary.pendingCount, initialSummary.failedCount);
+      return { synced: 0, remaining: initialSummary.pendingCount, failed: initialSummary.failedCount };
     }
 
     let synced = 0;
-    let failed = 0;
-    for (const item of queued) {
+    let failedNow = 0;
+    const syncedClientIds: string[] = [];
+
+    for (const item of pendingItems) {
       try {
         const res = await fetch(item.path, {
           method: item.method,
@@ -154,29 +229,86 @@ export async function flushOfflineQueue(
           },
           body: item.body !== undefined ? JSON.stringify(item.body) : undefined,
         });
-        if (res.ok || res.status === 409) {
+
+        if (res.ok) {
           await removeQueuedMutation(item.id);
+          if (item.clientRecordId) syncedClientIds.push(item.clientRecordId);
           synced++;
         } else if (res.status === 401 || res.status === 403) {
-          // Stop flushing until re-authenticated
+          // Preserve item as pending/failed until user re-authenticates or has permission (never bypass backend auth)
+          const errJson = await res.json().catch(() => ({}));
+          await putQueuedMutation({
+            ...item,
+            attempts: item.attempts + 1,
+            status: res.status === 403 ? 'failed' : 'pending',
+            lastError:
+              (errJson as { error?: string }).error ||
+              (res.status === 403 ? 'Permission denied by server.' : 'Sign in again to complete sync.'),
+          });
+          if (res.status === 403) failedNow++;
           break;
+        } else if (res.status === 409) {
+          // Version / uniqueness conflict: mark failed with server explanation instead of overwriting newer server data
+          const errJson = await res.json().catch(() => ({}));
+          await putQueuedMutation({
+            ...item,
+            attempts: item.attempts + 1,
+            status: 'failed',
+            lastError:
+              (errJson as { error?: string }).error ||
+              'Conflict: this record was modified on the server while you were offline.',
+          });
+          failedNow++;
         } else if (res.status >= 400 && res.status < 500) {
-          // Permanent validation error: drop to avoid blocking queue
-          await removeQueuedMutation(item.id);
-          failed++;
+          const errJson = await res.json().catch(() => ({}));
+          await putQueuedMutation({
+            ...item,
+            attempts: item.attempts + 1,
+            status: 'failed',
+            lastError: (errJson as { error?: string }).error || `Server rejected sync (HTTP ${res.status}).`,
+          });
+          failedNow++;
         } else {
-          failed++;
+          // 5xx transient error: keep pending and retry on next cycle
+          await putQueuedMutation({
+            ...item,
+            attempts: item.attempts + 1,
+            status: 'pending',
+            lastError: `Server temporarily unavailable (HTTP ${res.status}). Will retry.`,
+          });
+          failedNow++;
           break;
         }
       } catch {
-        failed++;
+        // Network dropped mid-sync: keep item pending
         break;
       }
     }
 
-    const remaining = await getOfflineQueueCount();
-    setNetworkAndQueueStatus(typeof navigator === 'undefined' ? true : navigator.onLine, remaining);
-    return { synced, remaining, failed };
+    const finalSummary = await getOfflineQueueSummary();
+    setNetworkAndQueueStatus(
+      typeof navigator === 'undefined' ? true : navigator.onLine,
+      finalSummary.pendingCount,
+      finalSummary.failedCount
+    );
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('gk-offline-queue-updated', { detail: finalSummary }));
+      if (synced > 0 || failedNow > 0) {
+        window.dispatchEvent(
+          new CustomEvent('gk-offline-synced', {
+            detail: {
+              synced,
+              remaining: finalSummary.pendingCount,
+              failed: finalSummary.failedCount,
+              syncedClientIds,
+            },
+          })
+        );
+      }
+    }
+
+    return { synced, remaining: finalSummary.pendingCount, failed: finalSummary.failedCount };
   })().finally(() => {
     flushingPromise = null;
   });
@@ -202,7 +334,6 @@ export async function hasStableConnection(): Promise<boolean> {
     return false;
   }
 
-  // Respect Network Information API hints when available to avoid flushing on unstable/broken links
   const navWithConn = typeof navigator !== 'undefined'
     ? (navigator as Navigator & { connection?: NetworkInformationLike })
     : null;
@@ -250,16 +381,16 @@ export function initOfflineQueueSync(
   const attemptAutoSync = async (requireStabilityCheck: boolean) => {
     if (autoSyncCheckInFlight || flushingPromise) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      const cnt = await getOfflineQueueCount();
-      setNetworkAndQueueStatus(false, cnt);
+      const summary = await getOfflineQueueSummary();
+      setNetworkAndQueueStatus(false, summary.pendingCount, summary.failedCount);
       return;
     }
 
     autoSyncCheckInFlight = true;
     try {
-      const cnt = await getOfflineQueueCount();
-      setNetworkAndQueueStatus(true, cnt);
-      if (cnt === 0) return;
+      const summary = await getOfflineQueueSummary();
+      setNetworkAndQueueStatus(true, summary.pendingCount, summary.failedCount);
+      if (summary.pendingCount === 0) return;
       if (!getToken()) return;
 
       if (requireStabilityCheck) {
@@ -274,8 +405,8 @@ export function initOfflineQueueSync(
   };
 
   const onOffline = async () => {
-    const count = await getOfflineQueueCount();
-    setNetworkAndQueueStatus(false, count);
+    const summary = await getOfflineQueueSummary();
+    setNetworkAndQueueStatus(false, summary.pendingCount, summary.failedCount);
   };
   const onOnline = () => {
     void attemptAutoSync(true);
@@ -322,4 +453,3 @@ export function initOfflineQueueSync(
     }
   };
 }
-

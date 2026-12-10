@@ -26,6 +26,7 @@ interface AuthScreenProps {
   needsAdminSetup: boolean;
   signedOutNotice?: string;
   onClearSignedOutNotice?: () => void;
+  onBackToWebsite?: () => void;
   onAuthenticated: (user: AuthUser) => void;
   onAdminSetupComplete: () => void;
 }
@@ -100,13 +101,15 @@ const PORTAL_META: Record<LoginPortal, { title: string; subtitle: string; scope:
 
 function isAdminPath(): boolean {
   if (typeof window === 'undefined') return false;
-  return window.location.pathname.toLowerCase().startsWith('/admin');
+  const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
+  return p === '/gk-admin-access';
 }
 
 export function AuthScreen({
   needsAdminSetup,
   signedOutNotice,
   onClearSignedOutNotice,
+  onBackToWebsite,
   onAuthenticated,
   onAdminSetupComplete,
 }: AuthScreenProps) {
@@ -115,6 +118,8 @@ export function AuthScreen({
   const [portal, setPortal] = useState<LoginPortal>(() => (isAdminPath() ? 'admin' : 'manager'));
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [mfaChallengeToken, setMfaChallengeToken] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
   const [fullName, setFullName] = useState('');
   const [mobile, setMobile] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -124,27 +129,16 @@ export function AuthScreen({
   const [success, setSuccess] = useState('');
   const [imgFailed, setImgFailed] = useState(false);
 
-  function openSeparateAdminLogin() {
-    setIsAdminPortal(true);
-    setPortal('admin');
-    setViewMode('login');
-    setError('');
-    setSuccess('');
-    try {
-      window.history.replaceState(null, '', '/admin');
-    } catch {
-      // Ignore history restriction in embedded frames
-    }
-  }
-
   function openTeamLogin(targetPortal: 'manager' | 'hr' | 'staff' = 'manager') {
     setIsAdminPortal(false);
     setPortal(targetPortal);
+    setMfaChallengeToken('');
+    setMfaCode('');
     setViewMode('login');
     setError('');
     setSuccess('');
     try {
-      window.history.replaceState(null, '', '/');
+      window.history.replaceState(null, '', '/login');
     } catch {
       // Ignore history restriction in embedded frames
     }
@@ -275,14 +269,48 @@ export function AuthScreen({
     setSuccess('');
     setLoading(true);
     try {
-      const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/login', {
+      const res = await apiFetch<{
+        token?: string;
+        user?: AuthUser;
+        mfa_required?: boolean;
+        mfa_challenge_token?: string;
+      }>('/api/auth/login', {
         method: 'POST',
         body: { email, password, portal },
       });
+      if (res.mfa_required && res.mfa_challenge_token) {
+        setMfaChallengeToken(res.mfa_challenge_token);
+        setMfaCode('');
+        setSuccess('Password verified. Enter the 6-digit code from your Authenticator App or a recovery code.');
+        return;
+      }
+      if (res.token && res.user) {
+        setAuthToken(res.token);
+        onAuthenticated(res.user);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Sign in failed');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleVerifyAdminMfa(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setSuccess('');
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/mfa/login-verify', {
+        method: 'POST',
+        body: { mfa_challenge_token: mfaChallengeToken, code: mfaCode.trim() },
+      });
+      setMfaChallengeToken('');
+      setMfaCode('');
       setAuthToken(res.token);
       onAuthenticated(res.user);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Sign in failed');
+      setError(err instanceof Error ? err.message : 'Verification failed');
     } finally {
       setLoading(false);
     }
@@ -509,28 +537,19 @@ export function AuthScreen({
     try {
       const res = await apiFetch<{
         ok: boolean;
-        fullName: string;
-        role: UserRole;
-        isDeactivated: boolean;
-        previewOtp?: string;
+        message?: string;
       }>('/api/public/account-recovery/send-otp', {
         method: 'POST',
         body: { email: recEmail.trim(), mobile: recMobile.trim() },
       });
       setRecOtpSent(true);
-      setRecPreviewOtp(res.previewOtp || '');
-      setRecAccountInfo({
-        fullName: res.fullName,
-        role: res.role,
-        isDeactivated: res.isDeactivated,
-      });
+      setRecPreviewOtp('');
+      setRecAccountInfo(null);
       setSuccess(
-        res.previewOtp
-          ? `Account found for ${res.fullName} (${getRoleLabel(res.role)}). Preview Recovery OTP: ${res.previewOtp}`
-          : `Recovery OTP sent to ${recMobile.trim()}.`
+        res.message || `If a matching account exists, a recovery OTP has been sent to ${recMobile.trim()}.`
       );
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Could not find matching account');
+      setError(err instanceof Error ? err.message : 'Could not initiate account recovery');
     } finally {
       setLoading(false);
     }
@@ -564,9 +583,7 @@ export function AuthScreen({
       );
       setSuccess(res.message);
       setEmail(recEmail.trim());
-      if (res.role === 'admin') {
-        openSeparateAdminLogin();
-      } else if (res.role === 'manager' && /\bhr\b/i.test(res.subRole || '')) {
+      if (res.role === 'manager' && /\bhr\b/i.test(res.subRole || '')) {
         openTeamLogin('hr');
       } else {
         openTeamLogin(res.role === 'staff' ? 'staff' : 'manager');
@@ -742,9 +759,34 @@ export function AuthScreen({
             <PWAInstallButton variant="login" />
           </div>
 
-          <div className="hidden lg:flex justify-end mb-3">
+          <div className="hidden lg:flex items-center justify-between gap-3 mb-3">
+            {onBackToWebsite && !isAdminPortal ? (
+              <button
+                type="button"
+                onClick={onBackToWebsite}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-[#0B4EA2] transition-colors"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Company Website</span>
+              </button>
+            ) : (
+              <span />
+            )}
             <PWAInstallButton variant="login" />
           </div>
+
+          {onBackToWebsite && !isAdminPortal && (
+            <div className="lg:hidden mb-3">
+              <button
+                type="button"
+                onClick={onBackToWebsite}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-[#0B4EA2] transition-colors"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Back to Company Website</span>
+              </button>
+            </div>
+          )}
 
           {signedOutNotice && (
             <div className="mb-4">
@@ -901,89 +943,136 @@ export function AuthScreen({
                 <div className="mt-2 text-xs text-slate-500">{meta.scope}</div>
               </div>
 
-              <form onSubmit={handleLogin} className="mt-6 space-y-4">
-                {error && <InlineAlert type="error" message={error} onDismiss={() => setError('')} />}
-                {success && <InlineAlert type="success" message={success} onDismiss={() => setSuccess('')} />}
+              {mfaChallengeToken ? (
+                <form onSubmit={handleVerifyAdminMfa} className="mt-6 space-y-4">
+                  {error && <InlineAlert type="error" message={error} onDismiss={() => setError('')} />}
+                  {success && <InlineAlert type="success" message={success} onDismiss={() => setSuccess('')} />}
 
-                <div>
-                  <label className={labelCls}>
-                    {portal === 'admin'
-                      ? 'Admin Email or Mobile Number'
-                      : portal === 'staff'
-                      ? 'Worker ID, Mobile Number, or Email'
-                      : 'Email or Mobile Number'}
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    autoComplete="username"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder={
-                      portal === 'admin'
-                        ? 'admin@company.in or 98XXXXXXXX'
-                        : portal === 'hr'
-                        ? 'hr@company.in or 98XXXXXXXX'
-                        : portal === 'manager'
-                        ? 'staff@company.in or 98XXXXXXXX'
-                        : 'SL-2026-0001, 9876543210, or email'
-                    }
-                    className={inputCls}
-                  />
-                </div>
+                  <div>
+                    <label className={labelCls}>Authenticator Code (6 digits) or Recovery Code</label>
+                    <input
+                      type="text"
+                      required
+                      autoFocus
+                      autoComplete="one-time-code"
+                      value={mfaCode}
+                      onChange={(e) => setMfaCode(e.target.value)}
+                      placeholder="123456 or XXXXX-XXXXX"
+                      className={`${inputCls} font-mono tracking-wider`}
+                    />
+                  </div>
 
-                <div>
-                  <div className="flex items-center justify-between">
-                    <label className={labelCls}>Password</label>
+                  <div className="flex items-center gap-2 pt-1">
                     <button
                       type="button"
                       onClick={() => {
+                        setMfaChallengeToken('');
+                        setMfaCode('');
                         setError('');
                         setSuccess('');
-                        setRecEmail(email);
-                        setRecOtpSent(false);
-                        setRecAccountInfo(null);
-                        setViewMode('recover');
                       }}
-                      className="text-xs font-medium text-[#0B4EA2] hover:underline mb-1"
+                      className={secondaryBtnCls}
                     >
-                      Recover Old Account?
+                      <ArrowLeft className="w-4 h-4" />
+                      Back
                     </button>
-                  </div>
-                  <div className="relative">
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      autoComplete="current-password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Enter your password"
-                      className={`${inputCls} pr-10`}
-                    />
                     <button
-                      type="button"
-                      onClick={() => setShowPassword((v) => !v)}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1"
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      type="submit"
+                      disabled={loading}
+                      className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors disabled:opacity-50"
                     >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      <ShieldCheck className="w-4 h-4" />
+                      {loading ? 'Verifying 2FA...' : 'Verify & Sign In'}
                     </button>
                   </div>
-                </div>
+                </form>
+              ) : (
+                <form onSubmit={handleLogin} className="mt-6 space-y-4">
+                  {error && <InlineAlert type="error" message={error} onDismiss={() => setError('')} />}
+                  {success && <InlineAlert type="success" message={success} onDismiss={() => setSuccess('')} />}
 
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className={`${
-                    isAdminPortal
-                      ? 'inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors disabled:opacity-50'
-                      : `${primaryBtnCls} py-2.5`
-                  } w-full mt-2`}
-                >
-                  <Lock className="w-4 h-4" />
-                  {loading ? 'Verifying Credentials...' : `Sign In to ${meta.title}`}
-                </button>
-              </form>
+                  <div>
+                    <label className={labelCls}>
+                      {portal === 'admin'
+                        ? 'Admin Email or Mobile Number'
+                        : portal === 'staff'
+                        ? 'Worker ID, Mobile Number, or Email'
+                        : 'Email or Mobile Number'}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      autoComplete="username"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder={
+                        portal === 'admin'
+                          ? 'admin@company.in or 98XXXXXXXX'
+                          : portal === 'hr'
+                          ? 'hr@company.in or 98XXXXXXXX'
+                          : portal === 'manager'
+                          ? 'staff@company.in or 98XXXXXXXX'
+                          : 'SL-2026-0001, 9876543210, or email'
+                      }
+                      className={inputCls}
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <label className={labelCls}>Password</label>
+                      {!isAdminPortal && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setError('');
+                            setSuccess('');
+                            setRecEmail(email);
+                            setRecOtpSent(false);
+                            setRecAccountInfo(null);
+                            setViewMode('recover');
+                          }}
+                          className="text-xs font-medium text-[#0B4EA2] hover:underline mb-1"
+                        >
+                          Recover Old Account?
+                        </button>
+                      )}
+                    </div>
+                    <div className="relative">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        autoComplete="current-password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Enter your password"
+                        className={`${inputCls} pr-10`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((v) => !v)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1"
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className={`${
+                      isAdminPortal
+                        ? 'inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors disabled:opacity-50'
+                        : `${primaryBtnCls} py-2.5`
+                    } w-full mt-2`}
+                  >
+                    <Lock className="w-4 h-4" />
+                    {loading ? 'Verifying Credentials...' : `Sign In to ${meta.title}`}
+                  </button>
+                </form>
+              )}
 
               {!isAdminPortal ? (
                 <div className="mt-6 pt-5 border-t border-slate-200 space-y-3 text-xs">
@@ -1013,22 +1102,10 @@ export function AuthScreen({
                       Check Application Status
                     </button>
                   </div>
-
-                  <div className="pt-3 border-t border-slate-100 flex items-center justify-between">
-                    <span className="text-slate-500">Company Administrator?</span>
-                    <button
-                      type="button"
-                      onClick={openSeparateAdminLogin}
-                      className="inline-flex items-center gap-1.5 font-semibold text-slate-800 hover:text-slate-950"
-                    >
-                      <ShieldCheck className="w-3.5 h-3.5 text-slate-700" />
-                      Admin Control Login →
-                    </button>
-                  </div>
                 </div>
               ) : (
                 <div className="mt-6 pt-4 border-t border-slate-200 text-xs text-slate-500 flex items-center justify-between">
-                  <span>Backup, Restore &amp; Cloud Sync controls are inside Admin Control after sign-in.</span>
+                  <span>Restricted Administrator Access · Protected with rate-limiting &amp; Authenticator 2FA.</span>
                 </div>
               )}
             </div>

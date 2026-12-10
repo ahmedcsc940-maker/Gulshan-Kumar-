@@ -146,9 +146,11 @@ interface ExtractedOcrRow {
 export function ExpensesModule({
   user,
   onlyRationRent = false,
+  onOpenOfficeDocument,
 }: {
   user: AuthUser;
   onlyRationRent?: boolean;
+  onOpenOfficeDocument?: (docId: number) => void;
 }) {
   const { activeContract, activeContractId } = useActiveWorkOrder();
   const isAdmin = user.role === 'admin';
@@ -209,6 +211,9 @@ export function ExpensesModule({
     month_summary: Array<{ month: string; count: number; total_amount: number }>;
     rows: ExtractedOcrRow[];
   } | null>(null);
+  const [ocrSearch, setOcrSearch] = useState('');
+  const [ocrCategoryFilter, setOcrCategoryFilter] = useState('');
+  const [ocrHideCredits, setOcrHideCredits] = useState(true);
 
   const [expenseMeta, setExpenseMeta] = useState<ExpenseMetaResponse>({
     default_categories: EXPENSE_CATEGORIES,
@@ -581,9 +586,14 @@ export function ExpensesModule({
         body: fd,
         isFormData: true,
       });
+      setOcrSearch('');
+      setOcrCategoryFilter('');
       setOcrResult({
         ...res,
-        rows: (res.rows || []).map((r) => ({ ...r, selected: !r.is_duplicate })),
+        rows: (res.rows || []).map((r) => ({
+          ...r,
+          selected: !r.is_duplicate && r.tx_type !== 'Credit',
+        })),
       });
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Expense PDF extraction failed');
@@ -1816,9 +1826,32 @@ export function ExpensesModule({
           {ocrResult && (
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-                <div>
-                  File: <span className="font-medium text-slate-900">{ocrResult.original_filename}</span> · Engine:{' '}
-                  <span className="font-mono">{ocrResult.engine}</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span>
+                    File: <span className="font-medium text-slate-900">{ocrResult.original_filename}</span> · Engine:{' '}
+                    <span className="font-mono">{ocrResult.engine}</span>
+                  </span>
+                  {onOpenOfficeDocument && /\.(xlsx|xls)$/i.test(ocrResult.original_filename) && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const imported = await apiFetch<{ document: { id: number } }>('/api/office-docs/import-from-file', {
+                            method: 'POST',
+                            body: { file_id: ocrResult.file_id },
+                          });
+                          setOcrOpen(false);
+                          onOpenOfficeDocument(imported.document.id);
+                        } catch (err: unknown) {
+                          setError(err instanceof Error ? err.message : 'Unable to open workbook in Online Excel Editor');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px]"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      Edit in Online Excel Editor
+                    </button>
+                  )}
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {ocrResult.month_summary.map((m) => (
@@ -1840,152 +1873,263 @@ export function ExpensesModule({
                 </div>
               )}
 
-              <div className="border border-slate-200 rounded-md overflow-x-auto max-h-80 overflow-y-auto">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500">
-                    <tr>
-                      <th className="py-2 px-2.5 w-8">Post</th>
-                      <th className="py-2 px-2.5">Date</th>
-                      <th className="py-2 px-2.5">Category</th>
-                      <th className="py-2 px-2.5">Vendor</th>
-                      <th className="py-2 px-2.5">Description</th>
-                      <th className="py-2 px-2.5 text-right">Amount (INR)</th>
-                      <th className="py-2 px-2.5">Type / Ref / Stock</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {ocrResult.rows.length === 0 ? (
-                      <tr>
-                        <td colSpan={7} className="py-6 text-center text-slate-500">
-                          No rows detected automatically. Click &quot;Add Manual Row&quot; below to transcribe from the uploaded document.
-                        </td>
-                      </tr>
-                    ) : (
-                      ocrResult.rows.map((row, idx) => (
-                        <tr key={row.temp_id} className={row.is_duplicate ? 'bg-amber-50/50' : ''}>
-                          <td className="py-2 px-2.5">
-                            <input
-                              type="checkbox"
-                              checked={Boolean(row.selected)}
-                              onChange={(e) => {
-                                const next = [...ocrResult.rows];
-                                next[idx] = { ...next[idx], selected: e.target.checked };
-                                setOcrResult({ ...ocrResult, rows: next });
-                              }}
-                            />
-                          </td>
-                          <td className="py-2 px-2.5">
-                            <input
-                              type="date"
-                              value={row.expense_date}
-                              onChange={(e) => {
-                                const next = [...ocrResult.rows];
-                                next[idx] = {
-                                  ...next[idx],
-                                  expense_date: e.target.value,
-                                  expense_month: e.target.value.slice(0, 7),
-                                };
-                                setOcrResult({ ...ocrResult, rows: next });
-                              }}
-                              className="px-1.5 py-1 border border-slate-300 rounded font-mono text-xs"
-                            />
-                          </td>
-                          <td className="py-2 px-2.5">
-                            <select
-                              value={row.category}
-                              onChange={(e) => {
-                                const next = [...ocrResult.rows];
-                                next[idx] = { ...next[idx], category: e.target.value };
-                                setOcrResult({ ...ocrResult, rows: next });
-                              }}
-                              className="px-1.5 py-1 border border-slate-300 rounded text-xs bg-white"
-                            >
-                              {availableCategories.map((c) => (
-                                <option key={c} value={c}>
-                                  {c}
-                                </option>
-                              ))}
-                            </select>
-                          </td>
-                          <td className="py-2 px-2.5">
-                            <input
-                              type="text"
-                              value={row.vendor_name}
-                              onChange={(e) => {
-                                const next = [...ocrResult.rows];
-                                next[idx] = { ...next[idx], vendor_name: e.target.value };
-                                setOcrResult({ ...ocrResult, rows: next });
-                              }}
-                              placeholder="Vendor"
-                              className="px-1.5 py-1 border border-slate-300 rounded text-xs w-28"
-                            />
-                          </td>
-                          <td className="py-2 px-2.5">
-                            <input
-                              type="text"
-                              value={row.description}
-                              onChange={(e) => {
-                                const next = [...ocrResult.rows];
-                                next[idx] = { ...next[idx], description: e.target.value };
-                                setOcrResult({ ...ocrResult, rows: next });
-                              }}
-                              className="px-1.5 py-1 border border-slate-300 rounded text-xs w-48"
-                            />
-                          </td>
-                          <td className="py-2 px-2.5 text-right">
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0.01"
-                              value={row.amount}
-                              onChange={(e) => {
-                                const next = [...ocrResult.rows];
-                                next[idx] = { ...next[idx], amount: Number(e.target.value) || 0 };
-                                setOcrResult({ ...ocrResult, rows: next });
-                              }}
-                              className="px-1.5 py-1 border border-slate-300 rounded font-mono text-xs text-right w-24"
-                            />
-                          </td>
-                          <td className="py-2 px-2.5 space-y-1">
-                            <div className="flex items-center gap-1.5">
-                              <span
-                                className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
-                                  row.tx_type === 'Credit'
-                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                    : 'bg-slate-100 text-slate-700 border-slate-200'
-                                }`}
+              {(() => {
+                const q = ocrSearch.trim().toLowerCase();
+                const visibleOcrRows = ocrResult.rows.filter((r) => {
+                  if (ocrHideCredits && r.tx_type === 'Credit') return false;
+                  if (ocrCategoryFilter && r.category !== ocrCategoryFilter) return false;
+                  if (q) {
+                    const hay = `${r.description} ${r.vendor_name} ${r.category} ${r.reference_number || ''} ${r.expense_date} ${r.amount}`.toLowerCase();
+                    if (!hay.includes(q)) return false;
+                  }
+                  return true;
+                });
+                const updateOcrRow = (tempId: string, patch: Partial<ExtractedOcrRow>) => {
+                  setOcrResult((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          rows: prev.rows.map((item) => (item.temp_id === tempId ? { ...item, ...patch } : item)),
+                        }
+                      : prev
+                  );
+                };
+                const selectedCount = ocrResult.rows.filter((r) => r.selected).length;
+                const ignoredCount = ocrResult.rows.length - selectedCount;
+                const hasCredits = ocrResult.rows.some((r) => r.tx_type === 'Credit');
+
+                return (
+                  <>
+                    {/* Selective Picker Toolbar */}
+                    <div className="bg-slate-50 border border-slate-200 rounded-md p-2.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            value={ocrSearch}
+                            onChange={(e) => setOcrSearch(e.target.value)}
+                            placeholder="Filter rows (desc, vendor, amount)..."
+                            className="px-2 py-1 text-xs border border-slate-300 rounded bg-white w-52"
+                          />
+                          <select
+                            value={ocrCategoryFilter}
+                            onChange={(e) => setOcrCategoryFilter(e.target.value)}
+                            className="px-2 py-1 text-xs border border-slate-300 rounded bg-white"
+                          >
+                            <option value="">All Categories</option>
+                            {availableCategories.map((c) => (
+                              <option key={c} value={c}>{c}</option>
+                            ))}
+                          </select>
+                          {hasCredits && (
+                            <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={ocrHideCredits}
+                                onChange={(e) => setOcrHideCredits(e.target.checked)}
+                              />
+                              <span>Hide Credit / Receipt Rows</span>
+                            </label>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOcrResult((prev) =>
+                                prev ? { ...prev, rows: prev.rows.map((r) => ({ ...r, selected: false })) } : prev
+                              )
+                            }
+                            className="px-2 py-1 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 font-medium"
+                          >
+                            Select None (Pick Manually)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const visibleIds = new Set(
+                                visibleOcrRows.filter((r) => !r.is_duplicate && r.tx_type !== 'Credit').map((r) => r.temp_id)
+                              );
+                              setOcrResult((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      rows: prev.rows.map((r) => (visibleIds.has(r.temp_id) ? { ...r, selected: true } : r)),
+                                    }
+                                  : prev
+                              );
+                            }}
+                            className="px-2 py-1 rounded border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-900 font-medium"
+                          >
+                            Select Visible ({visibleOcrRows.filter((r) => !r.is_duplicate && r.tx_type !== 'Credit').length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOcrResult((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      rows: prev.rows.map((r) => ({
+                                        ...r,
+                                        selected: !r.is_duplicate && r.tx_type !== 'Credit',
+                                      })),
+                                    }
+                                  : prev
+                              )
+                            }
+                            className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-medium"
+                          >
+                            Select All New
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-semibold">
+                          Taking {selectedCount} selected row(s)
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
+                          Ignoring {ignoredCount} unselected row(s)
+                        </span>
+                        <span className="text-slate-500">
+                          Tick only the rows you want in Site Expenses — unchecked rows will not be imported.
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="border border-slate-200 rounded-md overflow-x-auto max-h-80 overflow-y-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500">
+                          <tr>
+                            <th className="py-2 px-2.5 w-8">Take</th>
+                            <th className="py-2 px-2.5">Date</th>
+                            <th className="py-2 px-2.5">Category</th>
+                            <th className="py-2 px-2.5">Vendor</th>
+                            <th className="py-2 px-2.5">Description</th>
+                            <th className="py-2 px-2.5 text-right">Amount (INR)</th>
+                            <th className="py-2 px-2.5">Type / Ref / Stock</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {visibleOcrRows.length === 0 ? (
+                            <tr>
+                              <td colSpan={7} className="py-6 text-center text-slate-500">
+                                {ocrResult.rows.length === 0
+                                  ? 'No rows detected automatically. Click "Add Manual Row" below to transcribe from the uploaded document.'
+                                  : 'No rows match the current filter.'}
+                              </td>
+                            </tr>
+                          ) : (
+                            visibleOcrRows.map((row) => (
+                              <tr
+                                key={row.temp_id}
+                                className={
+                                  !row.selected
+                                    ? 'bg-slate-50/60 opacity-65'
+                                    : row.is_duplicate
+                                    ? 'bg-amber-50/50'
+                                    : ''
+                                }
                               >
-                                {row.tx_type || 'Debit'}
-                              </span>
-                              <span className="capitalize text-slate-500">{row.confidence}</span>
-                            </div>
-                            {row.reference_number && (
-                              <div className="text-[10px] font-mono text-slate-500">Ref: {row.reference_number}</div>
-                            )}
-                            {['Materials', 'Scaffolding', 'Painting'].includes(row.category) && (
-                              <label className="inline-flex items-center gap-1 text-[11px] text-[#0B4EA2] cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={Boolean(row.post_to_materials)}
-                                  onChange={(e) => {
-                                    const next = [...ocrResult.rows];
-                                    next[idx] = { ...next[idx], post_to_materials: e.target.checked };
-                                    setOcrResult({ ...ocrResult, rows: next });
-                                  }}
-                                />
-                                Post to Material Stock
-                              </label>
-                            )}
-                            {row.is_duplicate && (
-                              <div className="text-[11px] text-red-700 font-medium">{row.duplicate_reason}</div>
-                            )}
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
+                                <td className="py-2 px-2.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(row.selected)}
+                                    onChange={(e) => updateOcrRow(row.temp_id, { selected: e.target.checked })}
+                                  />
+                                </td>
+                                <td className="py-2 px-2.5">
+                                  <input
+                                    type="date"
+                                    value={row.expense_date}
+                                    onChange={(e) =>
+                                      updateOcrRow(row.temp_id, {
+                                        expense_date: e.target.value,
+                                        expense_month: e.target.value.slice(0, 7),
+                                      })
+                                    }
+                                    className="px-1.5 py-1 border border-slate-300 rounded font-mono text-xs"
+                                  />
+                                </td>
+                                <td className="py-2 px-2.5">
+                                  <select
+                                    value={row.category}
+                                    onChange={(e) => updateOcrRow(row.temp_id, { category: e.target.value })}
+                                    className="px-1.5 py-1 border border-slate-300 rounded text-xs bg-white"
+                                  >
+                                    {availableCategories.map((c) => (
+                                      <option key={c} value={c}>
+                                        {c}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </td>
+                                <td className="py-2 px-2.5">
+                                  <input
+                                    type="text"
+                                    value={row.vendor_name}
+                                    onChange={(e) => updateOcrRow(row.temp_id, { vendor_name: e.target.value })}
+                                    placeholder="Vendor"
+                                    className="px-1.5 py-1 border border-slate-300 rounded text-xs w-28"
+                                  />
+                                </td>
+                                <td className="py-2 px-2.5">
+                                  <input
+                                    type="text"
+                                    value={row.description}
+                                    onChange={(e) => updateOcrRow(row.temp_id, { description: e.target.value })}
+                                    className="px-1.5 py-1 border border-slate-300 rounded text-xs w-48"
+                                  />
+                                </td>
+                                <td className="py-2 px-2.5 text-right">
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0.01"
+                                    value={row.amount}
+                                    onChange={(e) => updateOcrRow(row.temp_id, { amount: Number(e.target.value) || 0 })}
+                                    className="px-1.5 py-1 border border-slate-300 rounded font-mono text-xs text-right w-24"
+                                  />
+                                </td>
+                                <td className="py-2 px-2.5 space-y-1">
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                                        row.tx_type === 'Credit'
+                                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                          : 'bg-slate-100 text-slate-700 border-slate-200'
+                                      }`}
+                                    >
+                                      {row.tx_type || 'Debit'}
+                                    </span>
+                                    <span className="capitalize text-slate-500">{row.confidence}</span>
+                                  </div>
+                                  {row.reference_number && (
+                                    <div className="text-[10px] font-mono text-slate-500">Ref: {row.reference_number}</div>
+                                  )}
+                                  {['Materials', 'Scaffolding', 'Painting'].includes(row.category) && (
+                                    <label className="inline-flex items-center gap-1 text-[11px] text-[#0B4EA2] cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={Boolean(row.post_to_materials)}
+                                        onChange={(e) => updateOcrRow(row.temp_id, { post_to_materials: e.target.checked })}
+                                      />
+                                      Post to Material Stock
+                                    </label>
+                                  )}
+                                  {row.is_duplicate && (
+                                    <div className="text-[11px] text-red-700 font-medium">{row.duplicate_reason}</div>
+                                  )}
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                );
+              })()}
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
                 <button

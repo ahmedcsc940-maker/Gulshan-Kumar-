@@ -4,15 +4,29 @@ import {
   Smartphone,
   X,
   CheckCircle2,
+  Wifi,
   WifiOff,
   Copy,
   Check,
   Upload,
   ExternalLink,
   ShieldCheck,
+  AlertTriangle,
+  RefreshCw,
+  Clock,
+  Trash2,
 } from 'lucide-react';
-import { useOnlineStatus, usePWAInstall } from '../lib/usePWAInstall';
+import { usePWAInstall } from '../lib/usePWAInstall';
 import { apiFetch, getAuthToken } from '../lib/api';
+import { subscribeCloudSyncStatus, type CloudSyncStatus } from '../lib/cloudSync';
+import {
+  discardOfflineMutation,
+  flushOfflineQueue,
+  getOfflineQueueSummary,
+  retryFailedOfflineMutations,
+  type OfflineQueueSummary,
+} from '../lib/offlineQueue';
+import { removePendingOfflineRecords } from '../lib/offlineAccommodationStore';
 
 interface ApkReleaseInfo {
   id: number;
@@ -23,6 +37,7 @@ interface ApkReleaseInfo {
   sha256: string;
   created_at: string;
   download_url: string;
+  is_external?: boolean;
 }
 
 function formatFileSize(bytes: number): string {
@@ -47,9 +62,11 @@ export const PWAInstallButton: React.FC<{
 
   const [apkInfo, setApkInfo] = useState<{
     available: boolean;
+    source?: 'uploaded_apk' | 'external_url' | 'none';
     release: ApkReleaseInfo | null;
     assetlinks_configured: boolean;
     package_name: string;
+    message?: string;
   } | null>(null);
 
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -97,8 +114,8 @@ export const PWAInstallButton: React.FC<{
       .catch(() => {});
   }, [showGuide, isAdmin]);
 
-  // Hide completely when already running inside installed Android app (except Admin managing APK)
-  if ((isInstalled || justInstalled) && !isAdmin) {
+  // Hide completely when already running inside installed Android app (except Admin managing APK or login screen)
+  if ((isInstalled || justInstalled) && !isAdmin && variant !== 'login') {
     return null;
   }
 
@@ -186,23 +203,46 @@ export const PWAInstallButton: React.FC<{
   }
 
   const hasApk = Boolean(apkInfo?.available && apkInfo.release);
+  const resolvedAppId = apkInfo?.package_name || 'com.gulshankumar.cms';
 
   return (
     <>
       {variant === 'login' ? (
-        <button
-          type="button"
-          onClick={() => setShowGuide(true)}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0B4EA2] bg-[#0B4EA2]/8 hover:bg-[#0B4EA2]/15 border border-[#0B4EA2]/25 rounded-md transition-colors whitespace-nowrap"
-        >
-          <Smartphone className="w-3.5 h-3.5 shrink-0" />
-          <span>{hasApk && apkInfo?.release ? `Download APK (v${apkInfo.release.version_name})` : 'Android App / APK'}</span>
-        </button>
+        <div className="inline-flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setShowGuide(true)}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border transition-colors whitespace-nowrap ${
+              hasApk
+                ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-700 shadow-2xs'
+                : 'text-[#0B4EA2] bg-[#0B4EA2]/8 hover:bg-[#0B4EA2]/15 border-[#0B4EA2]/30'
+            }`}
+          >
+            <Download className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              {hasApk && apkInfo?.release
+                ? `Download App (v${apkInfo.release.version_name})`
+                : 'Download App'}
+            </span>
+          </button>
+
+          {isInstallable && !isInstalled && !justInstalled && (
+            <button
+              type="button"
+              onClick={() => void handleNativeInstall()}
+              disabled={installing}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#0B4EA2] hover:bg-[#093E82] disabled:opacity-60 rounded-md transition-colors whitespace-nowrap"
+            >
+              <Smartphone className="w-3.5 h-3.5 shrink-0" />
+              <span>{installing ? 'Installing...' : 'Install App'}</span>
+            </button>
+          )}
+        </div>
       ) : (
         <button
           type="button"
           onClick={() => (onOpenApkPage ? onOpenApkPage() : setShowGuide(true))}
-          title={hasApk ? 'Download Official GK CMS Android APK' : 'Open Android App / APK page'}
+          title={hasApk ? 'Download Official GK CMS Android APK' : 'Open Download App / Android APK page'}
           className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white rounded-md transition-colors whitespace-nowrap shrink-0 ${
             hasApk ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-[#0B4EA2] hover:bg-[#093E82]'
           }`}
@@ -210,10 +250,10 @@ export const PWAInstallButton: React.FC<{
           <Download className="w-3.5 h-3.5 shrink-0" />
           <span className="hidden sm:inline">
             {hasApk && apkInfo?.release
-              ? `Download APK (v${apkInfo.release.version_name})`
+              ? `Download App (v${apkInfo.release.version_name})`
               : isAdmin
-              ? 'Upload APK App'
-              : 'Android App'}
+              ? 'Download / Publish App'
+              : 'Download App'}
           </span>
         </button>
       )}
@@ -235,7 +275,7 @@ export const PWAInstallButton: React.FC<{
                   className="w-10 h-10 rounded-lg bg-white p-0.5 shrink-0"
                 />
                 <div>
-                  <h3 className="text-sm font-bold leading-tight">GK CMS — Android App &amp; APK Download</h3>
+                  <h3 className="text-sm font-bold leading-tight">Download GK CMS Mobile App</h3>
                   <p className="text-[11px] text-blue-100 mt-0.5">
                     M/s Gulshan Kumar · Same Accounts &amp; Live Server Data
                   </p>
@@ -252,18 +292,33 @@ export const PWAInstallButton: React.FC<{
             </div>
 
             <div className="p-5 space-y-4 text-xs text-slate-700 max-h-[80vh] overflow-y-auto">
-              {/* Section 1: Official APK Download (if Admin has uploaded one) */}
-              {hasApk && apkInfo?.release && (
+              {/* Section 1: Real Android APK Download (or honest not-published status) */}
+              {hasApk && apkInfo?.release ? (
                 <div className="border border-emerald-200 bg-emerald-50/80 rounded-lg p-4 space-y-3">
                   <div className="flex items-start justify-between gap-3">
                     <div>
                       <div className="text-sm font-bold text-emerald-950 flex items-center gap-1.5">
                         <ShieldCheck className="w-4 h-4 text-emerald-700" />
-                        Official Android APK Ready (v{apkInfo.release.version_name})
+                        Android APK Available (v{apkInfo.release.version_name})
                       </div>
-                      <div className="text-[11px] text-emerald-800 mt-0.5">
-                        {formatFileSize(apkInfo.release.size_bytes)} · SHA-256:{' '}
-                        <span className="font-mono">{apkInfo.release.sha256.slice(0, 14)}…</span>
+                      <div className="text-[11px] text-emerald-800 mt-1 space-y-0.5">
+                        <div>
+                          Application ID: <span className="font-mono font-semibold">{resolvedAppId}</span>
+                        </div>
+                        {apkInfo.release.size_bytes > 0 && (
+                          <div>
+                            Size: {formatFileSize(apkInfo.release.size_bytes)}
+                            {apkInfo.release.sha256 ? (
+                              <>
+                                {' · '}SHA-256:{' '}
+                                <span className="font-mono">{apkInfo.release.sha256.slice(0, 14)}…</span>
+                              </>
+                            ) : null}
+                          </div>
+                        )}
+                        {apkInfo.release.is_external && (
+                          <div className="text-emerald-700">Hosted on Admin-verified HTTPS link</div>
+                        )}
                       </div>
                       {apkInfo.release.release_notes && (
                         <p className="text-xs text-emerald-900 mt-1.5">{apkInfo.release.release_notes}</p>
@@ -272,7 +327,9 @@ export const PWAInstallButton: React.FC<{
                   </div>
                   <a
                     href={apkInfo.release.download_url}
-                    download
+                    download={apkInfo.release.is_external ? undefined : true}
+                    target={apkInfo.release.is_external ? '_blank' : undefined}
+                    rel={apkInfo.release.is_external ? 'noopener noreferrer' : undefined}
                     className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md transition-colors"
                   >
                     <Download className="w-4 h-4" />
@@ -282,12 +339,26 @@ export const PWAInstallButton: React.FC<{
                     After downloading on Android, tap the `.apk` file and allow &ldquo;Install from this source&rdquo; if prompted.
                   </p>
                 </div>
+              ) : (
+                <div className="border border-amber-200 bg-amber-50/70 rounded-lg p-4 space-y-1.5">
+                  <div className="text-sm font-bold text-amber-950 flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                    Android APK File Not Yet Published
+                  </div>
+                  <p className="text-xs text-amber-900 leading-relaxed">
+                    {apkInfo?.message ||
+                      'No signed Android .apk file is currently uploaded or linked on this server. You can install the app right now using the Install App (PWA) option below, or ask Admin to publish an APK build.'}
+                  </p>
+                  <div className="text-[11px] text-amber-800 pt-0.5">
+                    Configured Application ID: <span className="font-mono font-semibold">{resolvedAppId}</span>
+                  </div>
+                </div>
               )}
 
-              {/* Section 2: Instant 1-Tap Android Install (No APK download required) */}
+              {/* Section 2: Install App (PWA) */}
               <div className="border border-slate-200 rounded-lg p-4 space-y-2.5">
                 <div className="font-semibold text-slate-900 text-sm">
-                  {isIOS ? 'Install on iPhone / iPad (Safari)' : 'Option 1: Instant Android App Install (Chrome)'}
+                  {isIOS ? 'Install App on iPhone / iPad (Safari)' : 'Install App Directly (PWA — Works Offline)'}
                 </div>
                 {isInstallable ? (
                   <button
@@ -297,8 +368,13 @@ export const PWAInstallButton: React.FC<{
                     className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#0B4EA2] hover:bg-[#093E82] disabled:opacity-60 rounded-md"
                   >
                     <Smartphone className="w-4 h-4" />
-                    {installing ? 'Installing App...' : 'Install Android App Now (1 Tap)'}
+                    {installing ? 'Installing App...' : 'Install App Now (1 Tap)'}
                   </button>
+                ) : isInstalled || justInstalled ? (
+                  <div className="flex items-center gap-2 text-emerald-700 font-medium">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    App is already installed on this device.
+                  </div>
                 ) : isIOS ? (
                   <ol className="list-decimal pl-5 space-y-1 leading-relaxed text-slate-600">
                     <li>Open this URL in <strong>Safari</strong>.</li>
@@ -307,8 +383,8 @@ export const PWAInstallButton: React.FC<{
                 ) : (
                   <ol className="list-decimal pl-5 space-y-1 leading-relaxed text-slate-600">
                     <li>
-                      Open your live app URL in <strong>Google Chrome</strong> on Android
-                      {!isAndroid ? ' (outside the preview frame).' : '.'}
+                      Open this app URL in <strong>Google Chrome</strong> on Android
+                      {!isAndroid ? ' (outside an embedded preview frame).' : '.'}
                     </li>
                     <li>
                       Tap Chrome&apos;s top-right <strong>⋮ menu → Install app</strong> (or <strong>Add to Home screen</strong>).
@@ -317,34 +393,15 @@ export const PWAInstallButton: React.FC<{
                 )}
               </div>
 
-              {/* Section 3: How to Generate Signed .apk File via PWABuilder */}
-              {(!hasApk || isAdmin) && (
+              {/* Section 3: Admin-only quick guide & URL copy */}
+              {isAdmin && (
                 <div className="border border-[#0B4EA2]/25 bg-blue-50/40 rounded-lg p-4 space-y-2.5">
                   <div className="font-semibold text-slate-900 text-sm">
-                    Option 2: Generate Signed `.apk` File (1 Minute via PWABuilder)
+                    Admin: Build &amp; Publish Signed `.apk`
                   </div>
                   <p className="text-slate-600 leading-relaxed">
-                    Your app already has a verified Android Web App Manifest, Service Worker, and adaptive icons.
-                    To download a standalone signed <strong>.apk</strong> file:
+                    Sign in as Admin and open <strong>Download Android App</strong> in the sidebar to download the standalone Android Studio project, upload your signed `.apk`, or configure an external HTTPS APK URL.
                   </p>
-                  <ol className="list-decimal pl-5 space-y-1 leading-relaxed text-slate-700">
-                    <li>Copy your live deployed HTTPS URL below.</li>
-                    <li>
-                      Open{' '}
-                      <a
-                        href="https://www.pwabuilder.com"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-[#0B4EA2] font-semibold underline inline-flex items-center gap-0.5"
-                      >
-                        pwabuilder.com <ExternalLink className="w-3 h-3" />
-                      </a>{' '}
-                      and paste the URL → click <strong>Start → Package for Stores → Android</strong>.
-                    </li>
-                    <li>
-                      Download the ZIP containing your signed <strong>.apk</strong> file (and optionally upload it below so all staff can download it right here).
-                    </li>
-                  </ol>
                   {currentOrigin && (
                     <div className="flex items-center gap-2 pt-1">
                       <input
@@ -431,7 +488,7 @@ export const PWAInstallButton: React.FC<{
                       Fullscreen TWA Asset Links (<span className="font-mono text-[11px]">/.well-known/assetlinks.json</span>)
                     </div>
                     <p className="text-[11px] text-slate-500">
-                      Paste your Android Package ID and SHA-256 certificate fingerprint from PWABuilder to hide the Chrome address bar inside the APK.
+                      Paste your Android Package ID and SHA-256 certificate fingerprint to hide the Chrome address bar inside a TWA APK.
                     </p>
                     <input
                       type="text"
@@ -476,14 +533,211 @@ export const PWAInstallButton: React.FC<{
 };
 
 export const OfflineIndicator: React.FC = () => {
-  const isOnline = useOnlineStatus();
+  const [syncStatus, setSyncStatus] = useState<CloudSyncStatus | null>(null);
+  const [queueSummary, setQueueSummary] = useState<OfflineQueueSummary>({
+    pendingCount: 0,
+    failedCount: 0,
+    totalCount: 0,
+    items: [],
+  });
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [syncingNow, setSyncingNow] = useState(false);
 
-  if (isOnline) return null;
+  async function refreshSummary() {
+    const s = await getOfflineQueueSummary();
+    setQueueSummary(s);
+  }
+
+  useEffect(() => {
+    const unsub = subscribeCloudSyncStatus((st) => {
+      setSyncStatus(st);
+    });
+    void refreshSummary();
+
+    const onQueueUpdate = () => {
+      void refreshSummary();
+    };
+    const onSynced = (e: Event) => {
+      const detail = (e as CustomEvent<{ syncedClientIds?: string[] }>).detail;
+      if (detail?.syncedClientIds?.length) {
+        void removePendingOfflineRecords(detail.syncedClientIds);
+      }
+      void refreshSummary();
+    };
+
+    window.addEventListener('gk-offline-queue-updated', onQueueUpdate);
+    window.addEventListener('gk-offline-synced', onSynced);
+    window.addEventListener('online', onQueueUpdate);
+    window.addEventListener('offline', onQueueUpdate);
+    return () => {
+      unsub();
+      window.removeEventListener('gk-offline-queue-updated', onQueueUpdate);
+      window.removeEventListener('gk-offline-synced', onSynced);
+      window.removeEventListener('online', onQueueUpdate);
+      window.removeEventListener('offline', onQueueUpdate);
+    };
+  }, []);
+
+  const isOnline = syncStatus ? syncStatus.isOnline : typeof navigator === 'undefined' ? true : navigator.onLine;
+  const pendingCount = queueSummary.pendingCount;
+  const failedCount = queueSummary.failedCount;
+
+  // Determine badge state: Offline | Sync Failed | Pending Sync | Online
+  const mode: 'offline' | 'failed' | 'pending' | 'online' = !isOnline
+    ? 'offline'
+    : failedCount > 0
+    ? 'failed'
+    : pendingCount > 0
+    ? 'pending'
+    : 'online';
+
+  async function handleManualSync() {
+    setSyncingNow(true);
+    try {
+      if (failedCount > 0) {
+        await retryFailedOfflineMutations(getAuthToken);
+      } else {
+        await flushOfflineQueue(getAuthToken);
+      }
+      await refreshSummary();
+    } finally {
+      setSyncingNow(false);
+    }
+  }
+
+  async function handleDiscard(id: string, clientRecordId?: string) {
+    await discardOfflineMutation(id);
+    if (clientRecordId) {
+      await removePendingOfflineRecords([clientRecordId]);
+    }
+    await refreshSummary();
+  }
 
   return (
-    <div className="fixed bottom-16 lg:bottom-4 left-4 z-50 flex items-center gap-2 rounded-lg bg-amber-600 px-3 py-2 text-xs font-medium text-white shadow-lg">
-      <WifiOff className="w-3.5 h-3.5 shrink-0" />
-      <span>Offline Mode — Changes will sync automatically when online.</span>
+    <div className="fixed bottom-16 lg:bottom-4 left-4 z-50 flex flex-col items-start gap-2">
+      {drawerOpen && queueSummary.items.length > 0 && (
+        <div className="w-80 max-w-[calc(100vw-2rem)] rounded-lg border border-slate-200 bg-white shadow-xl overflow-hidden text-xs">
+          <div className="px-3.5 py-2.5 bg-slate-900 text-white flex items-center justify-between">
+            <span className="font-semibold">
+              Offline Sync Queue ({queueSummary.totalCount})
+            </span>
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(false)}
+              className="p-0.5 text-slate-300 hover:text-white"
+              aria-label="Close queue"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="max-h-56 overflow-y-auto divide-y divide-slate-100">
+            {queueSummary.items.map((item) => (
+              <div key={item.id} className="p-3 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-800 truncate">
+                    {item.entityLabel || `${item.method} ${item.path.replace('/api/', '')}`}
+                  </span>
+                  <span
+                    className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                      item.status === 'failed'
+                        ? 'bg-red-100 text-red-700'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {item.status === 'failed' ? 'Sync Failed' : 'Pending Sync'}
+                  </span>
+                </div>
+                {item.lastError && (
+                  <div className="text-[11px] text-red-700 leading-snug">{item.lastError}</div>
+                )}
+                <div className="flex items-center justify-between text-[10px] text-slate-500">
+                  <span>{new Date(item.createdAt).toLocaleTimeString('en-IN')}</span>
+                  {item.status === 'failed' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDiscard(item.id, item.clientRecordId)}
+                      className="inline-flex items-center gap-1 text-red-600 hover:text-red-800 font-medium"
+                    >
+                      <Trash2 className="w-3 h-3" /> Discard
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+          <div className="px-3 py-2 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
+            <span className="text-[11px] text-slate-500">
+              {isOnline ? 'Ready to sync with server' : 'Waiting for internet connection'}
+            </span>
+            <button
+              type="button"
+              disabled={!isOnline || syncingNow}
+              onClick={() => void handleManualSync()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-[#0B4EA2] hover:bg-[#093E82] disabled:opacity-50 rounded"
+            >
+              <RefreshCw className={`w-3 h-3 ${syncingNow ? 'animate-spin' : ''}`} />
+              {syncingNow ? 'Syncing...' : failedCount > 0 ? 'Retry Failed' : 'Sync Now'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {mode !== 'online' ? (
+        <div
+          className={`flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium text-white shadow-lg ${
+            mode === 'offline'
+              ? 'bg-amber-600'
+              : mode === 'failed'
+              ? 'bg-red-600'
+              : 'bg-[#0B4EA2]'
+          }`}
+        >
+          {mode === 'offline' ? (
+            <WifiOff className="w-3.5 h-3.5 shrink-0" />
+          ) : mode === 'failed' ? (
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          ) : (
+            <Clock className="w-3.5 h-3.5 shrink-0" />
+          )}
+          <span>
+            {mode === 'offline'
+              ? pendingCount > 0
+                ? `Offline · ${pendingCount} Pending Sync`
+                : 'Offline — Local Saving Active'
+              : mode === 'failed'
+              ? `Sync Failed (${failedCount})`
+              : `Pending Sync (${pendingCount})`}
+          </span>
+          {queueSummary.totalCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setDrawerOpen((v) => !v)}
+              className="ml-1 underline text-white/95 hover:text-white font-semibold"
+            >
+              {drawerOpen ? 'Hide' : 'Details'}
+            </button>
+          )}
+          {isOnline && (pendingCount > 0 || failedCount > 0) && (
+            <button
+              type="button"
+              disabled={syncingNow}
+              onClick={() => void handleManualSync()}
+              className="ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 text-[11px] font-semibold"
+            >
+              <RefreshCw className={`w-3 h-3 ${syncingNow ? 'animate-spin' : ''}`} />
+              {failedCount > 0 ? 'Retry' : 'Sync'}
+            </button>
+          )}
+        </div>
+      ) : (
+        <div
+          title="Connected to GK CMS server"
+          className="hidden sm:flex items-center gap-1.5 rounded-md border border-emerald-200 bg-white/95 px-2.5 py-1 text-[11px] font-medium text-emerald-700 shadow-xs"
+        >
+          <Wifi className="w-3 h-3 shrink-0" />
+          <span>Online</span>
+        </div>
+      )}
     </div>
   );
 };

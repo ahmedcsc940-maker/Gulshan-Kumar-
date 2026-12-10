@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   Copy,
@@ -9,18 +10,24 @@ import {
   FileSpreadsheet,
   History,
   Landmark,
+  Loader2,
   Lock,
   Pencil,
   Plus,
   Power,
   RefreshCw,
+  ScanText,
   Search,
   ShieldCheck,
+  Sparkles,
   Trash2,
+  Upload,
+  UserCheck,
   XCircle,
 } from 'lucide-react';
 import { apiFetch, downloadPrivateFile, type AuthUser } from '../lib/api';
 import { exportStructuredReport, TODAY_ISO } from '../lib/exportUtils';
+import { WorkerDocumentAiModal } from './WorkerDocumentAiModal';
 import {
   EmptyState,
   FileInputWithRemove,
@@ -34,6 +41,38 @@ import {
   primaryBtnCls,
   secondaryBtnCls,
 } from './ui';
+
+interface PassbookExtractResponse {
+  ok: boolean;
+  extracted: {
+    document_type: string;
+    bank_name: string;
+    account_holder_name: string;
+    account_number: string;
+    account_number_masked: string;
+    ifsc_code: string;
+    branch_name: string;
+    upi_id: string;
+    micr_code: string;
+    cif_number: string;
+    confidence: 'high' | 'medium' | 'low';
+  };
+  duplicate_account: {
+    worker_id: number;
+    worker_name: string;
+    staff_code: string;
+  } | null;
+  suggested_workers: Array<{
+    worker_id: number;
+    staff_code: string;
+    worker_name: string;
+    location_name: string;
+    has_bank_account: boolean;
+    match_reason: string;
+    score: number;
+  }>;
+  warnings: string[];
+}
 
 export interface WorkerBankSummaryRow {
   worker_id: number;
@@ -128,6 +167,14 @@ export function WorkerBankDetailsPanel({
   const [clearUpi, setClearUpi] = useState(false);
   const [remarks, setRemarks] = useState('');
   const [proofFile, setProofFile] = useState<File | null>(null);
+  const [scanningPassbook, setScanningPassbook] = useState(false);
+  const [scanSummary, setScanSummary] = useState<{
+    documentType: string;
+    confidence: string;
+    warnings: string[];
+    duplicateAccount: PassbookExtractResponse['duplicate_account'];
+  } | null>(null);
+  const passbookInputRef = useRef<HTMLInputElement>(null);
 
   const [verifying, setVerifying] = useState(false);
   const [verifyRemarks, setVerifyRemarks] = useState('');
@@ -174,10 +221,58 @@ export function WorkerBankDetailsPanel({
       setClearUpi(false);
       setRemarks('');
       setProofFile(null);
+      setScanSummary(null);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load worker bank account details');
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handlePassbookAutoDetect(file: File | null) {
+    if (!file) return;
+    setError('');
+    setSuccess('');
+    setScanSummary(null);
+    setProofFile(file);
+    setScanningPassbook(true);
+    try {
+      const fd = new FormData();
+      fd.append('passbook_file', file);
+      fd.append('worker_id', String(workerId));
+      const res = await apiFetch<PassbookExtractResponse>('/api/worker-bank-accounts/ai-extract-passbook', {
+        method: 'POST',
+        body: fd,
+        isFormData: true,
+        allowOfflineQueue: false,
+      });
+      const ex = res.extracted;
+      if (ex.bank_name) setBankName(ex.bank_name);
+      if (ex.account_holder_name) setAccountHolderName(ex.account_holder_name);
+      if (ex.account_number) {
+        setAccountNumber(ex.account_number);
+        setConfirmAccountNumber(ex.account_number);
+      }
+      if (ex.ifsc_code) setIfscCode(ex.ifsc_code);
+      if (ex.branch_name) setBranchName(ex.branch_name);
+      if (ex.upi_id) setUpiId(ex.upi_id);
+      if (!remarks.trim()) {
+        setRemarks(`Auto-detected from ${ex.document_type || 'Bank Passbook'}`);
+      }
+      setScanSummary({
+        documentType: ex.document_type || 'Bank Passbook',
+        confidence: ex.confidence || 'medium',
+        warnings: res.warnings || [],
+        duplicateAccount: res.duplicate_account || null,
+      });
+      setSuccess(
+        `Auto-detected bank details from ${ex.document_type || 'Passbook'}. Please review the filled fields below and click Save.`
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not auto-detect passbook details. You can enter them manually.');
+    } finally {
+      setScanningPassbook(false);
+      if (passbookInputRef.current) passbookInputRef.current.value = '';
     }
   }
 
@@ -453,6 +548,79 @@ export function WorkerBankDetailsPanel({
         </div>
       )}
 
+      {/* Passbook / Cancelled Cheque Auto-Detect Banner */}
+      <div className="bg-blue-50/70 border border-blue-200 rounded-md p-3.5 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-start gap-2.5">
+            <ScanText className="w-4 h-4 text-[#0B4EA2] shrink-0 mt-0.5" />
+            <div>
+              <div className="text-xs font-semibold text-slate-900">
+                Upload Passbook / Cancelled Cheque — Auto-Detect Bank Details
+              </div>
+              <div className="text-[11px] text-slate-600 mt-0.5">
+                Upload front page of passbook or cheque (PDF / JPG / PNG / WebP) to automatically fill Bank Name, Account Holder, Account No, IFSC &amp; Branch.
+              </div>
+            </div>
+          </div>
+          <div>
+            <input
+              ref={passbookInputRef}
+              type="file"
+              accept=".pdf,.jpg,.jpeg,.png,.webp"
+              onChange={(e) => void handlePassbookAutoDetect(e.target.files?.[0] || null)}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={scanningPassbook}
+              onClick={() => passbookInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#0B4EA2] hover:bg-[#093d80] rounded-md disabled:opacity-60"
+            >
+              {scanningPassbook ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  Reading Passbook...
+                </>
+              ) : (
+                <>
+                  <Upload className="w-3.5 h-3.5" />
+                  Upload &amp; Auto-Detect
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {scanSummary && (
+          <div className="bg-white border border-blue-200 rounded p-2.5 text-xs space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-emerald-800 inline-flex items-center gap-1">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Detected: {scanSummary.documentType}
+              </span>
+              <span className="text-[11px] px-2 py-0.5 rounded bg-slate-100 text-slate-700 capitalize">
+                Confidence: {scanSummary.confidence}
+              </span>
+            </div>
+            {scanSummary.duplicateAccount && (
+              <div className="text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1 flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Warning: Account number already linked to <strong>{scanSummary.duplicateAccount.worker_name}</strong> ({scanSummary.duplicateAccount.staff_code}).
+                </span>
+              </div>
+            )}
+            {scanSummary.warnings.length > 0 && (
+              <ul className="list-disc pl-4 text-[11px] text-amber-800 space-y-0.5">
+                {scanSummary.warnings.map((w, i) => (
+                  <li key={i}>{w}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Bank Account Entry / Update Form */}
       <form onSubmit={handleSave} className="space-y-3.5">
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -588,8 +756,8 @@ export function WorkerBankDetailsPanel({
         </div>
 
         <div>
-          <label className={labelCls}>Upload Bank Passbook / Cancelled Cheque (PDF / JPG / PNG, optional)</label>
-          <FileInputWithRemove file={proofFile} onChange={setProofFile} accept=".pdf,.jpg,.jpeg,.png" />
+          <label className={labelCls}>Upload Bank Passbook / Cancelled Cheque (PDF / JPG / PNG / WebP, optional)</label>
+          <FileInputWithRemove file={proofFile} onChange={setProofFile} accept=".pdf,.jpg,.jpeg,.png,.webp" />
         </div>
 
         <div className="flex justify-end pt-2 border-t border-slate-200">
@@ -634,6 +802,7 @@ export function WorkerBankDetailsPanel({
 export function WorkerBankAccountsModule({ user }: { user: AuthUser }) {
   const [records, setRecords] = useState<WorkerBankSummaryRow[]>([]);
   const [locations, setLocations] = useState<Array<{ id: number; name: string }>>([]);
+  const [contracts, setContracts] = useState<Array<{ id: number; location_id: number; work_order_number: string }>>([]);
   const [stats, setStats] = useState({
     total_workers: 0,
     with_bank_details: 0,
@@ -659,6 +828,29 @@ export function WorkerBankAccountsModule({ user }: { user: AuthUser }) {
   const [removeReason, setRemoveReason] = useState('');
   const [exporting, setExporting] = useState(false);
 
+  // Quick Passbook Auto-Detect Modal (right inside Bank Account Details folder)
+  const [passbookModalOpen, setPassbookModalOpen] = useState(false);
+  const [pbFile, setPbFile] = useState<File | null>(null);
+  const [pbScanning, setPbScanning] = useState(false);
+  const [pbSaving, setPbSaving] = useState(false);
+  const [pbError, setPbError] = useState('');
+  const [pbResult, setPbResult] = useState<PassbookExtractResponse | null>(null);
+  const [pbWorkerId, setPbWorkerId] = useState('');
+  const [pbForm, setPbForm] = useState({
+    bank_name: '',
+    account_holder_name: '',
+    account_number: '',
+    confirm_account_number: '',
+    ifsc_code: '',
+    branch_name: '',
+    upi_id: '',
+    remarks: '',
+  });
+  const pbFileInputRef = useRef<HTMLInputElement>(null);
+
+  // Also allow Aadhaar / PAN / Passbook multi-document AI scan right from Bank Account Details
+  const [kycAiModalOpen, setKycAiModalOpen] = useState(false);
+
   const isAdmin = user.role === 'admin';
 
   async function loadData() {
@@ -669,22 +861,137 @@ export function WorkerBankAccountsModule({ user }: { user: AuthUser }) {
       if (locationFilter) qs.set('location_id', locationFilter);
       if (statusFilter) qs.set('status', statusFilter);
       if (search.trim()) qs.set('search', search.trim());
-      const [bankRes, locRes] = await Promise.all([
+      const [bankRes, locRes, conRes] = await Promise.all([
         apiFetch<{
           records: WorkerBankSummaryRow[];
           stats: typeof stats;
           permissions?: { can_verify?: boolean; can_view_full_account?: boolean; can_export_unmasked?: boolean };
         }>(`/api/worker-bank-accounts?${qs.toString()}`),
         apiFetch<{ locations: Array<{ id: number; name: string }> }>('/api/locations'),
+        apiFetch<{ contracts: Array<{ id: number; location_id: number; work_order_number: string }> }>('/api/contracts').catch(
+          () => ({ contracts: [] })
+        ),
       ]);
       setRecords(bankRes.records || []);
       setStats(bankRes.stats || stats);
       setCanViewFullAccount(Boolean(bankRes.permissions?.can_view_full_account));
       setLocations(locRes.locations || []);
+      setContracts(conRes.contracts || []);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load bank account details');
     } finally {
       setLoading(false);
+    }
+  }
+
+  function resetPassbookModal() {
+    setPbFile(null);
+    setPbResult(null);
+    setPbError('');
+    setPbWorkerId('');
+    setPbForm({
+      bank_name: '',
+      account_holder_name: '',
+      account_number: '',
+      confirm_account_number: '',
+      ifsc_code: '',
+      branch_name: '',
+      upi_id: '',
+      remarks: '',
+    });
+  }
+
+  async function handleQuickPassbookScan(file: File | null) {
+    if (!file) return;
+    setPbFile(file);
+    setPbError('');
+    setPbScanning(true);
+    try {
+      const fd = new FormData();
+      fd.append('passbook_file', file);
+      if (pbWorkerId) fd.append('worker_id', pbWorkerId);
+      const res = await apiFetch<PassbookExtractResponse>('/api/worker-bank-accounts/ai-extract-passbook', {
+        method: 'POST',
+        body: fd,
+        isFormData: true,
+        allowOfflineQueue: false,
+      });
+      setPbResult(res);
+      const ex = res.extracted;
+      setPbForm({
+        bank_name: ex.bank_name || '',
+        account_holder_name: ex.account_holder_name || '',
+        account_number: ex.account_number || '',
+        confirm_account_number: ex.account_number || '',
+        ifsc_code: ex.ifsc_code || '',
+        branch_name: ex.branch_name || '',
+        upi_id: ex.upi_id || '',
+        remarks: `Auto-detected from ${ex.document_type || 'Bank Passbook'}`,
+      });
+      if (!pbWorkerId && res.suggested_workers && res.suggested_workers.length > 0) {
+        setPbWorkerId(String(res.suggested_workers[0].worker_id));
+      }
+    } catch (err: unknown) {
+      setPbError(err instanceof Error ? err.message : 'Failed to scan passbook');
+    } finally {
+      setPbScanning(false);
+      if (pbFileInputRef.current) pbFileInputRef.current.value = '';
+    }
+  }
+
+  async function handleQuickPassbookSave(e: React.FormEvent) {
+    e.preventDefault();
+    setPbError('');
+    const wid = Number(pbWorkerId);
+    if (!wid) {
+      setPbError('Please select the Worker / Employee to link this bank passbook to.');
+      return;
+    }
+    const cleanIfsc = pbForm.ifsc_code.trim().toUpperCase();
+    if (!IFSC_REGEX.test(cleanIfsc)) {
+      setPbError('Invalid IFSC Code. Must follow RBI 11-character format (e.g. SBIN0001234).');
+      return;
+    }
+    const cleanAcct = pbForm.account_number.replace(/\s+/g, '');
+    const cleanConfirm = pbForm.confirm_account_number.replace(/\s+/g, '');
+    if (!/^[0-9]{9,18}$/.test(cleanAcct)) {
+      setPbError('Account Number must contain 9 to 18 numeric digits.');
+      return;
+    }
+    if (cleanAcct !== cleanConfirm) {
+      setPbError('Account Number and Confirm Account Number must match exactly.');
+      return;
+    }
+
+    setPbSaving(true);
+    try {
+      const targetWorker = records.find((r) => r.worker_id === wid);
+      const fd = new FormData();
+      fd.append('bank_name', pbForm.bank_name.trim());
+      fd.append('account_holder_name', pbForm.account_holder_name.trim());
+      fd.append('designation', targetWorker?.bank_designation || targetWorker?.designation || 'Worker');
+      fd.append('account_number', cleanAcct);
+      fd.append('confirm_account_number', cleanConfirm);
+      fd.append('ifsc_code', cleanIfsc);
+      fd.append('branch_name', pbForm.branch_name.trim());
+      if (pbForm.upi_id.trim()) fd.append('upi_id', pbForm.upi_id.trim());
+      if (pbForm.remarks.trim()) fd.append('remarks', pbForm.remarks.trim());
+      if (pbFile) fd.append('proof_file', pbFile);
+
+      await apiFetch(`/api/worker-bank-accounts/worker/${wid}`, {
+        method: 'POST',
+        body: fd,
+      });
+      setSuccess(
+        `Passbook auto-detected & bank details saved securely for ${targetWorker ? `${targetWorker.worker_name} (${targetWorker.staff_code})` : `Worker #${wid}`}.`
+      );
+      setPassbookModalOpen(false);
+      resetPassbookModal();
+      await loadData();
+    } catch (err: unknown) {
+      setPbError(err instanceof Error ? err.message : 'Failed to save bank account details');
+    } finally {
+      setPbSaving(false);
     }
   }
 
@@ -812,13 +1119,33 @@ export function WorkerBankAccountsModule({ user }: { user: AuthUser }) {
             <button
               type="button"
               onClick={() => {
-                setAddWorkerChoice('');
-                setAddPickerOpen(true);
+                resetPassbookModal();
+                setPassbookModalOpen(true);
               }}
               className={primaryBtnCls}
             >
+              <ScanText className="w-4 h-4" />
+              Upload Passbook (Auto-Detect)
+            </button>
+            <button
+              type="button"
+              onClick={() => setKycAiModalOpen(true)}
+              className={secondaryBtnCls}
+              title="Upload Aadhaar, PAN, and Bank Passbook together to auto-detect worker profile & bank details"
+            >
+              <Sparkles className="w-4 h-4 text-[#0B4EA2]" />
+              Scan Aadhaar / PAN / Passbook
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAddWorkerChoice('');
+                setAddPickerOpen(true);
+              }}
+              className={secondaryBtnCls}
+            >
               <Plus className="w-4 h-4" />
-              Add Bank Account
+              Add Manual
             </button>
             {canViewFullAccount && (
               <button
@@ -1162,6 +1489,269 @@ export function WorkerBankAccountsModule({ user }: { user: AuthUser }) {
           </div>
         )}
       </Modal>
+
+      {/* Upload Passbook — Auto-Detect Bank Details Modal */}
+      <Modal
+        open={passbookModalOpen}
+        title="Upload Bank Passbook / Cancelled Cheque — Auto-Detect"
+        subtitle="Upload a passbook photo or PDF to automatically extract Bank Name, Account Number, IFSC, Branch & match the worker."
+        onClose={() => {
+          setPassbookModalOpen(false);
+          resetPassbookModal();
+        }}
+        maxWidth="max-w-2xl"
+      >
+        <div className="space-y-4">
+          {pbError && <InlineAlert type="error" message={pbError} onDismiss={() => setPbError('')} />}
+
+          {/* Upload / Scan Dropzone */}
+          <div className="border-2 border-dashed border-blue-200 bg-blue-50/50 rounded-lg p-5 text-center space-y-2.5">
+            <input
+              ref={pbFileInputRef}
+              type="file"
+              accept=".pdf,.jpg,.jpeg,.png,.webp"
+              onChange={(e) => void handleQuickPassbookScan(e.target.files?.[0] || null)}
+              className="hidden"
+            />
+            <div className="w-10 h-10 rounded-full bg-white border border-blue-200 mx-auto flex items-center justify-center text-[#0B4EA2]">
+              {pbScanning ? <Loader2 className="w-5 h-5 animate-spin" /> : <ScanText className="w-5 h-5" />}
+            </div>
+            <div>
+              <div className="text-sm font-semibold text-slate-900">
+                {pbScanning
+                  ? 'Scanning Passbook / Cheque...'
+                  : pbFile
+                  ? `Uploaded: ${pbFile.name}`
+                  : 'Upload Bank Passbook Front Page or Cancelled Cheque'}
+              </div>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Supports PDF, JPG, PNG, WebP (max 15 MB) · Auto-detects Bank Name, Account Holder, Account No, IFSC &amp; Branch
+              </p>
+            </div>
+            <div>
+              <button
+                type="button"
+                disabled={pbScanning}
+                onClick={() => pbFileInputRef.current?.click()}
+                className={primaryBtnCls}
+              >
+                <Upload className="w-4 h-4" />
+                {pbScanning ? 'Reading Passbook...' : pbFile ? 'Upload Different Passbook' : 'Choose Passbook / Cheque File'}
+              </button>
+            </div>
+          </div>
+
+          {pbResult && (
+            <form onSubmit={handleQuickPassbookSave} className="space-y-4">
+              {/* Confidence, Warnings & Duplicate Alert */}
+              <div className="bg-slate-50 border border-slate-200 rounded-md p-3 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-emerald-800 inline-flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4" />
+                    Auto-Detected: {pbResult.extracted.document_type}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700 capitalize">
+                    Confidence: {pbResult.extracted.confidence}
+                  </span>
+                </div>
+                {pbResult.duplicate_account && (
+                  <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded p-2 flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700" />
+                    <span>
+                      This account number is already linked to{' '}
+                      <strong>
+                        {pbResult.duplicate_account.worker_name} ({pbResult.duplicate_account.staff_code})
+                      </strong>
+                      .
+                    </span>
+                  </div>
+                )}
+                {pbResult.warnings.length > 0 && (
+                  <ul className="list-disc pl-4 text-amber-800 space-y-0.5">
+                    {pbResult.warnings.map((w, i) => (
+                      <li key={i}>{w}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              {/* Worker Selection (Auto-Matched by Passbook Name) */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className={labelCls}>Link to Worker / Employee *</label>
+                  {pbResult.suggested_workers.length > 0 && (
+                    <span className="text-[11px] font-medium text-emerald-700 inline-flex items-center gap-1">
+                      <UserCheck className="w-3.5 h-3.5" />
+                      Suggested: {pbResult.suggested_workers[0].worker_name} ({pbResult.suggested_workers[0].match_reason})
+                    </span>
+                  )}
+                </div>
+                <select
+                  required
+                  value={pbWorkerId}
+                  onChange={(e) => setPbWorkerId(e.target.value)}
+                  className={inputCls}
+                >
+                  <option value="">— Select Worker / Employee —</option>
+                  {pbResult.suggested_workers.length > 0 && (
+                    <optgroup label="Auto-Matched Workers">
+                      {pbResult.suggested_workers.map((sw) => (
+                        <option key={`sug-${sw.worker_id}`} value={sw.worker_id}>
+                          ★ {sw.staff_code} · {sw.worker_name} ({sw.location_name}) — {sw.match_reason}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <optgroup label="All Accessible Workers">
+                    {records.map((r) => (
+                      <option key={r.worker_id} value={r.worker_id}>
+                        {r.staff_code} · {r.worker_name} ({r.location_name})
+                        {r.bank_account_id ? ' [Has Bank]' : ' [Missing Bank]'}
+                      </option>
+                    ))}
+                  </optgroup>
+                </select>
+              </div>
+
+              {/* Review & Edit Auto-Detected Fields */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className={labelCls}>Bank Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={pbForm.bank_name}
+                    onChange={(e) => setPbForm({ ...pbForm, bank_name: e.target.value })}
+                    placeholder="e.g. State Bank of India"
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>Account Holder Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={pbForm.account_holder_name}
+                    onChange={(e) => setPbForm({ ...pbForm, account_holder_name: e.target.value })}
+                    placeholder="Exact name on passbook"
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>Account Number *</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    required
+                    value={pbForm.account_number}
+                    onChange={(e) => setPbForm({ ...pbForm, account_number: e.target.value.replace(/[^0-9]/g, '') })}
+                    placeholder="9–18 numeric digits"
+                    autoComplete="off"
+                    className={`${inputCls} font-mono`}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>Confirm Account Number *</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    required
+                    value={pbForm.confirm_account_number}
+                    onChange={(e) =>
+                      setPbForm({ ...pbForm, confirm_account_number: e.target.value.replace(/[^0-9]/g, '') })
+                    }
+                    placeholder="Re-enter account number"
+                    autoComplete="off"
+                    className={`${inputCls} font-mono`}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>IFSC Code *</label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={11}
+                    value={pbForm.ifsc_code}
+                    onChange={(e) =>
+                      setPbForm({ ...pbForm, ifsc_code: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '') })
+                    }
+                    placeholder="e.g. SBIN0001234"
+                    className={`${inputCls} font-mono uppercase`}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>Branch Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={pbForm.branch_name}
+                    onChange={(e) => setPbForm({ ...pbForm, branch_name: e.target.value })}
+                    placeholder="e.g. Noonmati Refinery Branch"
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>UPI ID (Optional)</label>
+                  <input
+                    type="text"
+                    value={pbForm.upi_id}
+                    onChange={(e) => setPbForm({ ...pbForm, upi_id: e.target.value })}
+                    placeholder="e.g. worker@oksbi"
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>Remarks</label>
+                  <input
+                    type="text"
+                    value={pbForm.remarks}
+                    onChange={(e) => setPbForm({ ...pbForm, remarks: e.target.value })}
+                    placeholder="Auto-detected from Bank Passbook"
+                    className={inputCls}
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPassbookModalOpen(false);
+                    resetPassbookModal();
+                  }}
+                  className={secondaryBtnCls}
+                >
+                  Cancel
+                </button>
+                <button type="submit" disabled={pbSaving} className={primaryBtnCls}>
+                  <ShieldCheck className="w-4 h-4" />
+                  {pbSaving ? 'Encrypting & Saving...' : 'Save Bank Account & Proof'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </Modal>
+
+      {/* Multi-Document AI Scan Modal (Aadhaar, PAN, Passbook together — same as Manpower / Worker Documents) */}
+      <WorkerDocumentAiModal
+        open={kycAiModalOpen}
+        onClose={() => setKycAiModalOpen(false)}
+        user={user}
+        locations={locations}
+        contracts={contracts}
+        existingWorkers={records.map((r) => ({
+          id: r.worker_id,
+          staff_code: r.staff_code,
+          name: r.worker_name,
+          location_name: r.location_name,
+          work_order_number: r.work_order_number,
+        }))}
+        onSaved={(msg) => {
+          setSuccess(msg);
+          void loadData();
+        }}
+      />
     </div>
   );
 }

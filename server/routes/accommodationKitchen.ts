@@ -409,8 +409,11 @@ accommodationKitchenRouter.get(
 
     const roomIds = scopedRooms.map((r) => Number(r.id));
     const workersByRoom = new Map<number, Array<Record<string, unknown>>>();
+    const personsByRoom = new Map<number, Array<Record<string, unknown>>>();
+    const inventoryByRoom = new Map<number, Array<Record<string, unknown>>>();
 
     if (roomIds.length > 0) {
+      const ph = roomIds.map(() => '?').join(',');
       const assignedRows = db
         .prepare(
           `SELECT arw.id as assignment_id, arw.room_id, arw.worker_id, arw.bed_label,
@@ -424,7 +427,7 @@ accommodationKitchenRouter.get(
            LEFT JOIN contracts c ON c.id = w.contract_id
            WHERE arw.is_active = 1
              AND w.is_deleted = 0
-             AND arw.room_id IN (${roomIds.map(() => '?').join(',')})
+             AND arw.room_id IN (${ph})
            ORDER BY w.name ASC`
         )
         .all(...roomIds) as Array<Record<string, unknown>>;
@@ -433,6 +436,43 @@ accommodationKitchenRouter.get(
         const rid = Number(row.room_id);
         if (!workersByRoom.has(rid)) workersByRoom.set(rid, []);
         workersByRoom.get(rid)!.push(row);
+      }
+
+      const assignedPersons = db
+        .prepare(
+          `SELECT arp.id as assignment_id, arp.room_id, arp.person_id, arp.bed_label,
+                  arp.assigned_date, arp.remarks as assignment_remarks, arp.assigned_by_name,
+                  p.client_record_id, p.name, p.mobile, p.worker_id_ref, p.linked_worker_id,
+                  p.person_type, p.role_title, p.daily_wage, p.joining_date, p.remarks,
+                  p.row_version, p.updated_at
+           FROM accommodation_room_persons arp
+           JOIN accommodation_persons p ON p.id = arp.person_id
+           WHERE arp.is_active = 1
+             AND p.is_deleted = 0
+             AND arp.room_id IN (${ph})
+           ORDER BY p.person_type ASC, p.name ASC`
+        )
+        .all(...roomIds) as Array<Record<string, unknown>>;
+
+      for (const row of assignedPersons) {
+        const rid = Number(row.room_id);
+        if (!personsByRoom.has(rid)) personsByRoom.set(rid, []);
+        personsByRoom.get(rid)!.push(row);
+      }
+
+      const roomInvRows = db
+        .prepare(
+          `SELECT ri.*
+           FROM room_inventory_items ri
+           WHERE ri.is_deleted = 0 AND ri.room_id IN (${ph})
+           ORDER BY ri.item_type ASC, ri.item_name ASC`
+        )
+        .all(...roomIds) as Array<Record<string, unknown>>;
+
+      for (const row of roomInvRows) {
+        const rid = Number(row.room_id);
+        if (!inventoryByRoom.has(rid)) inventoryByRoom.set(rid, []);
+        inventoryByRoom.get(rid)!.push(row);
       }
     }
 
@@ -443,11 +483,24 @@ accommodationKitchenRouter.get(
         available_beds: number;
         is_vacant: boolean;
         workers: Array<Record<string, unknown>>;
+        manual_persons: Array<Record<string, unknown>>;
+        room_inventory: Array<Record<string, unknown>>;
+        labour_count: number;
+        staff_count: number;
+        total_persons: number;
       } => {
         const rid = Number(r.id);
         const cap = Math.max(1, Number(r.capacity || 1));
         const workers = workersByRoom.get(rid) || [];
-        const occupied = workers.length;
+        const manualPersons = personsByRoom.get(rid) || [];
+        const roomInventory = inventoryByRoom.get(rid) || [];
+        const manualLabourCount = manualPersons.filter(
+          (p) => String(p.person_type) === 'Labour' || String(p.person_type) === 'Helper'
+        ).length;
+        const staffCount = manualPersons.length - manualLabourCount;
+        const labourCount = workers.length + manualLabourCount;
+        const totalPersons = workers.length + manualPersons.length;
+        const occupied = totalPersons;
         const available = Math.max(0, cap - occupied);
         return {
           ...r,
@@ -456,6 +509,11 @@ accommodationKitchenRouter.get(
           available_beds: available,
           is_vacant: occupied === 0,
           workers,
+          manual_persons: manualPersons,
+          room_inventory: roomInventory,
+          labour_count: labourCount,
+          staff_count: staffCount,
+          total_persons: totalPersons,
         };
       })
       .filter((r) => {
@@ -470,13 +528,21 @@ accommodationKitchenRouter.get(
               String(w.staff_code || '').toLowerCase().includes(search) ||
               String(w.mobile || '').toLowerCase().includes(search)
           );
+          const personHit = r.manual_persons.some(
+            (p) =>
+              String(p.name || '').toLowerCase().includes(search) ||
+              String(p.worker_id_ref || '').toLowerCase().includes(search) ||
+              String(p.mobile || '').toLowerCase().includes(search) ||
+              String(p.person_type || '').toLowerCase().includes(search) ||
+              String(p.role_title || '').toLowerCase().includes(search)
+          );
           const roomHit =
             String(r.room_code || '').toLowerCase().includes(search) ||
             String(r.room_name || '').toLowerCase().includes(search) ||
             String(r.address || '').toLowerCase().includes(search) ||
             String(r.location_name || '').toLowerCase().includes(search) ||
             String(r.landlord_name || '').toLowerCase().includes(search);
-          if (!roomHit && !workerHit) return false;
+          if (!roomHit && !workerHit && !personHit) return false;
         }
         return true;
       });
@@ -488,7 +554,10 @@ accommodationKitchenRouter.get(
       total_capacity: enriched.reduce((sum, r) => sum + r.capacity, 0),
       occupied_beds: enriched.reduce((sum, r) => sum + r.occupied_beds, 0),
       available_beds: enriched.reduce((sum, r) => sum + r.available_beds, 0),
-      total_workers: enriched.reduce((sum, r) => sum + r.occupied_beds, 0),
+      total_workers: enriched.reduce((sum, r) => sum + r.workers.length, 0),
+      total_persons: enriched.reduce((sum, r) => sum + r.total_persons, 0),
+      total_labour: enriched.reduce((sum, r) => sum + r.labour_count, 0),
+      total_staff: enriched.reduce((sum, r) => sum + r.staff_count, 0),
     };
 
     res.json({ summary, rooms: enriched });

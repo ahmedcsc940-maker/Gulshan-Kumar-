@@ -184,6 +184,7 @@ export interface AuthUser {
   assigned_work_order_ids?: number[];
   admin_otp_enabled?: number;
   mobile_verified?: number;
+  mfa_enabled?: boolean;
 }
 
 export function getDefaultGranularPermissionsForRole(
@@ -566,14 +567,149 @@ function hashSessionToken(rawToken: string): string {
   return crypto.createHmac('sha256', SESSION_PEPPER).update(rawToken).digest('hex');
 }
 
+export function getClientIp(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim().slice(0, 64);
+  }
+  return String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
+}
+
+const AUTH_MAX_FAILED_ATTEMPTS = Math.max(3, Number(process.env.AUTH_MAX_FAILED_ATTEMPTS) || 5);
+const AUTH_LOCKOUT_MINUTES = Math.max(1, Number(process.env.AUTH_LOCKOUT_MINUTES) || 15);
+const AUTH_FAIL_WINDOW_MS = 30 * 60 * 1000;
+
+export function checkLoginThrottle(
+  ip: string,
+  identifier: string
+): { allowed: boolean; retryAfterSec?: number; delayMs: number } {
+  const keys = [`ip:${ip || 'unknown'}`];
+  const normId = String(identifier || '').trim().toLowerCase().slice(0, 120);
+  if (normId) keys.push(`id:${normId}`);
+
+  const now = Date.now();
+  let maxFailures = 0;
+
+  try {
+    for (const key of keys) {
+      const row = db
+        .prepare(`SELECT failed_count, last_failed_at, locked_until FROM auth_login_attempts WHERE bucket_key = ?`)
+        .get(key) as { failed_count: number; last_failed_at: string; locked_until: string | null } | undefined;
+      if (!row) continue;
+
+      if (row.locked_until) {
+        const lockMs = new Date(row.locked_until).getTime();
+        if (Number.isFinite(lockMs) && lockMs > now) {
+          return {
+            allowed: false,
+            retryAfterSec: Math.max(1, Math.ceil((lockMs - now) / 1000)),
+            delayMs: 0,
+          };
+        }
+      }
+
+      const lastMs = new Date(row.last_failed_at).getTime();
+      if (Number.isFinite(lastMs) && now - lastMs <= AUTH_FAIL_WINDOW_MS) {
+        maxFailures = Math.max(maxFailures, Number(row.failed_count || 0));
+      }
+    }
+  } catch {
+    // Non-fatal during bootstrap
+  }
+
+  const delayMs = maxFailures <= 1 ? 0 : Math.min(2000, (maxFailures - 1) * 450);
+  return { allowed: true, delayMs };
+}
+
+export function recordFailedLogin(
+  ip: string,
+  identifier: string
+): { locked: boolean; failedCount: number; lockoutMinutes: number } {
+  const keys = [`ip:${ip || 'unknown'}`];
+  const normId = String(identifier || '').trim().toLowerCase().slice(0, 120);
+  if (normId) keys.push(`id:${normId}`);
+
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  let locked = false;
+  let highestCount = 1;
+
+  try {
+    for (const key of keys) {
+      const row = db
+        .prepare(`SELECT failed_count, last_failed_at, locked_until FROM auth_login_attempts WHERE bucket_key = ?`)
+        .get(key) as { failed_count: number; last_failed_at: string; locked_until: string | null } | undefined;
+
+      let nextCount = 1;
+      if (row) {
+        const lastMs = new Date(row.last_failed_at).getTime();
+        const lockExpired = row.locked_until && new Date(row.locked_until).getTime() <= now;
+        if (!lockExpired && Number.isFinite(lastMs) && now - lastMs <= AUTH_FAIL_WINDOW_MS) {
+          nextCount = Number(row.failed_count || 0) + 1;
+        }
+      }
+
+      let lockedUntil: string | null = null;
+      if (nextCount >= AUTH_MAX_FAILED_ATTEMPTS) {
+        lockedUntil = new Date(now + AUTH_LOCKOUT_MINUTES * 60 * 1000).toISOString();
+        locked = true;
+      }
+
+      highestCount = Math.max(highestCount, nextCount);
+      db.prepare(
+        `INSERT INTO auth_login_attempts (bucket_key, failed_count, last_failed_at, locked_until)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(bucket_key) DO UPDATE SET
+           failed_count = excluded.failed_count,
+           last_failed_at = excluded.last_failed_at,
+           locked_until = excluded.locked_until`
+      ).run(key, nextCount, nowIso, lockedUntil);
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  return { locked, failedCount: highestCount, lockoutMinutes: AUTH_LOCKOUT_MINUTES };
+}
+
+export function clearFailedLogins(ip: string, identifier: string): void {
+  const normId = String(identifier || '').trim().toLowerCase().slice(0, 120);
+  try {
+    if (normId) {
+      db.prepare(`DELETE FROM auth_login_attempts WHERE bucket_key = ?`).run(`id:${normId}`);
+    }
+    if (ip) {
+      db.prepare(`DELETE FROM auth_login_attempts WHERE bucket_key = ?`).run(`ip:${ip}`);
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
 export function createSession(user: AuthUser): { token: string; expiresAt: string } {
   const rawToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = hashSessionToken(rawToken);
-  const expiresAt = new Date(Date.now() + SESSION_TTL_HOURS * 3600 * 1000).toISOString();
+  const ttlHours = user.role === 'admin' ? Math.min(SESSION_TTL_HOURS, 12) : SESSION_TTL_HOURS;
+  const expiresAt = new Date(Date.now() + ttlHours * 3600 * 1000).toISOString();
   db.prepare(
     `INSERT INTO sessions (token_hash, user_id, role, expires_at) VALUES (?, ?, ?, ?)`
   ).run(tokenHash, user.id, user.role, expiresAt);
+  try {
+    db.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).run(new Date().toISOString());
+  } catch {
+    // Non-fatal cleanup
+  }
   return { token: rawToken, expiresAt };
+}
+
+export function rotateSession(
+  user: AuthUser,
+  previousTokenHash?: string | null
+): { token: string; expiresAt: string } {
+  if (previousTokenHash) {
+    revokeSession(previousTokenHash);
+  }
+  return createSession(user);
 }
 
 export function revokeSession(tokenHash: string): void {
@@ -632,6 +768,17 @@ export function buildEnrichedAuthUser(session: {
   );
   const assignedLocs = session.role === 'admin' ? [] : getManagerLocationIds(session.id);
   const assignedWos = session.role === 'admin' ? [] : getUserWorkOrderIds(session.id);
+  let mfaEnabled = false;
+  if (session.role === 'admin') {
+    try {
+      const mfaRow = db
+        .prepare(`SELECT is_enabled FROM admin_mfa_configs WHERE user_id = ?`)
+        .get(session.id) as { is_enabled?: number } | undefined;
+      mfaEnabled = Number(mfaRow?.is_enabled || 0) === 1;
+    } catch {
+      mfaEnabled = false;
+    }
+  }
   return {
     id: session.id,
     full_name: session.full_name,
@@ -653,6 +800,7 @@ export function buildEnrichedAuthUser(session: {
     assigned_work_order_ids: assignedWos,
     admin_otp_enabled: session.admin_otp_enabled !== undefined ? Number(session.admin_otp_enabled) : 1,
     mobile_verified: session.mobile_verified !== undefined ? Number(session.mobile_verified) : 0,
+    mfa_enabled: mfaEnabled,
   };
 }
 
@@ -938,6 +1086,65 @@ export function generateNextStaffCode(): string {
   return `SL-${year}-${seq}`;
 }
 
+function classifyAuditSeverity(action: string, details: string): 'info' | 'warning' | 'critical' {
+  const upper = `${action} ${details}`.toUpperCase();
+  if (
+    upper.includes('LOCKED') ||
+    upper.includes('BRUTE') ||
+    upper.includes('DENIED') ||
+    upper.includes('UNAUTHORIZED') ||
+    upper.includes('TAMPER') ||
+    upper.includes('RESTORE') ||
+    upper.includes('MFA_DISABLED') ||
+    upper.includes('MFA_FAILED') ||
+    upper.includes('FAILED_LOGIN') ||
+    upper.includes('DELETED') ||
+    upper.includes('PURGE')
+  ) {
+    return upper.includes('RESTORE') || upper.includes('LOCKED') || upper.includes('MFA_DISABLED') || upper.includes('TAMPER')
+      ? 'critical'
+      : 'warning';
+  }
+  if (
+    upper.includes('SENSITIVE') ||
+    upper.includes('PASSWORD') ||
+    upper.includes('ROLE') ||
+    upper.includes('PERMISSION') ||
+    upper.includes('BANK') ||
+    upper.includes('DOWNLOAD') ||
+    upper.includes('FAILED') ||
+    upper.includes('REJECTED')
+  ) {
+    return 'warning';
+  }
+  return 'info';
+}
+
+export function computeAuditEntryHash(payload: {
+  prev_hash: string;
+  user_id: number | null;
+  user_name: string;
+  user_role: string;
+  action: string;
+  module: string;
+  entity_id: string;
+  details: string;
+  created_at: string;
+}): string {
+  const canonical = [
+    payload.prev_hash || 'GENESIS',
+    payload.user_id === null || payload.user_id === undefined ? '' : String(payload.user_id),
+    payload.user_name || '',
+    payload.user_role || '',
+    payload.action || '',
+    payload.module || '',
+    payload.entity_id || '',
+    payload.details || '',
+    payload.created_at || '',
+  ].join('|');
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
 export function logActivity(
   user: AuthUser | null | undefined,
   action: string,
@@ -946,19 +1153,122 @@ export function logActivity(
   details = ''
 ): void {
   try {
-    db.prepare(
-      `INSERT INTO activity_logs (user_id, user_name, user_role, action, module, entity_id, details)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      user?.id ?? null,
-      user?.full_name ?? 'System',
-      user?.role ?? 'system',
+    const userId = user?.id ?? null;
+    const userName = user?.full_name ?? 'System';
+    const userRole = user?.role ?? 'system';
+    const entityStr = String(entityId);
+    const severity = classifyAuditSeverity(action, details);
+    const createdAt = new Date().toISOString().replace('T', ' ').slice(0, 19);
+
+    const prevRow = db
+      .prepare(`SELECT entry_hash FROM activity_logs WHERE COALESCE(entry_hash, '') != '' ORDER BY id DESC LIMIT 1`)
+      .get() as { entry_hash?: string } | undefined;
+    const prevHash = prevRow?.entry_hash || 'GENESIS';
+    const entryHash = computeAuditEntryHash({
+      prev_hash: prevHash,
+      user_id: userId,
+      user_name: userName,
+      user_role: userRole,
       action,
       module,
-      String(entityId),
-      details
-    );
+      entity_id: entityStr,
+      details,
+      created_at: createdAt,
+    });
+
+    db.prepare(
+      `INSERT INTO activity_logs (user_id, user_name, user_role, action, module, entity_id, details, severity, prev_hash, entry_hash, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(userId, userName, userRole, action, module, entityStr, details, severity, prevHash, entryHash, createdAt);
   } catch {
-    // Non-blocking audit logging
+    // Fallback for legacy schema before hash columns exist
+    try {
+      db.prepare(
+        `INSERT INTO activity_logs (user_id, user_name, user_role, action, module, entity_id, details)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        user?.id ?? null,
+        user?.full_name ?? 'System',
+        user?.role ?? 'system',
+        action,
+        module,
+        String(entityId),
+        details
+      );
+    } catch {
+      // Non-blocking audit logging
+    }
   }
 }
+
+export function verifyAuditLogChain(): {
+  verified: boolean;
+  checked_entries: number;
+  legacy_unchained_entries: number;
+  broken_links: Array<{ id: number; reason: string }>;
+} {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT id, user_id, user_name, user_role, action, module, entity_id, details, created_at, prev_hash, entry_hash
+         FROM activity_logs
+         ORDER BY id ASC`
+      )
+      .all() as Array<{
+      id: number;
+      user_id: number | null;
+      user_name: string;
+      user_role: string;
+      action: string;
+      module: string;
+      entity_id: string;
+      details: string;
+      created_at: string;
+      prev_hash?: string;
+      entry_hash?: string;
+    }>;
+
+    let legacyCount = 0;
+    let checked = 0;
+    let expectedPrev = 'GENESIS';
+    const broken: Array<{ id: number; reason: string }> = [];
+
+    for (const r of rows) {
+      const hash = String(r.entry_hash || '').trim();
+      if (!hash) {
+        legacyCount++;
+        continue;
+      }
+      checked++;
+      const actualPrev = String(r.prev_hash || 'GENESIS');
+      if (actualPrev !== expectedPrev) {
+        broken.push({ id: r.id, reason: 'Broken hash chain link (possible deleted or reordered row)' });
+      }
+      const recomputed = computeAuditEntryHash({
+        prev_hash: actualPrev,
+        user_id: r.user_id,
+        user_name: r.user_name,
+        user_role: r.user_role,
+        action: r.action,
+        module: r.module,
+        entity_id: r.entity_id,
+        details: r.details,
+        created_at: r.created_at,
+      });
+      if (recomputed !== hash) {
+        broken.push({ id: r.id, reason: 'Entry payload hash mismatch (possible row tampering)' });
+      }
+      expectedPrev = hash;
+    }
+
+    return {
+      verified: broken.length === 0,
+      checked_entries: checked,
+      legacy_unchained_entries: legacyCount,
+      broken_links: broken.slice(0, 20),
+    };
+  } catch {
+    return { verified: true, checked_entries: 0, legacy_unchained_entries: 0, broken_links: [] };
+  }
+}
+

@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 import path from 'path';
 import multer from 'multer';
+import { GoogleGenAI, Type } from '@google/genai';
+import { extractText } from 'unpdf';
 import { Router, type Response } from 'express';
 import { checkpointDatabase, db } from '../db.ts';
 import {
@@ -1152,3 +1154,726 @@ materialStockRouter.get(
     });
   }
 );
+
+// ================= AI MATERIAL INVOICE AUTO-DETECT & ATOMIC STOCK IMPORT =================
+
+const ALLOWED_INVOICE_PARSE_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp']);
+const MATERIAL_INVOICE_CATEGORIES = [
+  'Paints & Primers',
+  'Thinner & Solvents',
+  'Abrasives & Grit',
+  'Scaffolding',
+  'PPE & Safety',
+  'Tools & Consumables',
+  'Hardware',
+  'General',
+] as const;
+
+const invoiceParseUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024, files: 1 },
+});
+
+function detectInvoiceMimeAndMagic(buf: Buffer, ext: string): string | null {
+  if (!buf || buf.length < 4) return null;
+  if (ext === '.pdf') {
+    return buf.subarray(0, 5).toString('ascii') === '%PDF-' ? 'application/pdf' : null;
+  }
+  if (ext === '.jpg' || ext === '.jpeg') {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff ? 'image/jpeg' : null;
+  }
+  if (ext === '.png') {
+    return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 ? 'image/png' : null;
+  }
+  if (ext === '.webp') {
+    return buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+      ? 'image/webp'
+      : null;
+  }
+  return null;
+}
+
+function normalizeInvoiceIsoDate(raw: unknown): string {
+  const s = String(raw || '').trim();
+  if (!s) return new Date().toISOString().slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+
+  const dmy = s.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})$/);
+  if (dmy) {
+    const d = Number(dmy[1]);
+    const m = Number(dmy[2]);
+    let y = Number(dmy[3]);
+    if (y < 100) y = y >= 70 ? 1900 + y : 2000 + y;
+    if (y >= 1990 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+
+  const monthNames: Record<string, number> = {
+    jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+    jul: 7, aug: 8, sep: 9, sept: 9, oct: 10, nov: 11, dec: 12,
+  };
+  const textDate = s.match(/^(\d{1,2})[\s./-]+([A-Za-z]{3,9})[\s.,/-]+(\d{2,4})$/);
+  if (textDate) {
+    const d = Number(textDate[1]);
+    const m = monthNames[textDate[2].toLowerCase().slice(0, 4)] || monthNames[textDate[2].toLowerCase().slice(0, 3)];
+    let y = Number(textDate[3]);
+    if (y < 100) y = y >= 70 ? 1900 + y : 2000 + y;
+    if (m && y >= 1990 && y <= 2100 && d >= 1 && d <= 31) {
+      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+  return new Date().toISOString().slice(0, 10);
+}
+
+function normalizeMaterialUnit(raw: unknown): string {
+  const s = String(raw || '').trim().toLowerCase().replace(/\./g, '');
+  if (!s) return 'Nos';
+  if (['l', 'ltr', 'ltrs', 'litre', 'litres', 'liter', 'liters', 'lt'].includes(s)) return 'Litre';
+  if (['kg', 'kgs', 'kilogram', 'kilograms', 'kilo'].includes(s)) return 'KG';
+  if (['mt', 'ton', 'tons', 'tonne', 'tonnes', 'metric ton'].includes(s)) return 'MT';
+  if (['pc', 'pcs', 'piece', 'pieces'].includes(s)) return 'Piece';
+  if (['no', 'nos', 'number', 'numbers', 'unit', 'units', 'ea', 'each'].includes(s)) return 'Nos';
+  if (['drum', 'drums', 'bbl', 'barrel', 'tin', 'tins', 'can', 'cans', 'bucket', 'buckets', 'pail', 'pails'].includes(s)) return 'Drum';
+  if (['bag', 'bags', 'sack', 'sacks', 'pkt', 'packet', 'packets'].includes(s)) return 'Bag';
+  if (['box', 'boxes', 'ctn', 'carton', 'cartons', 'pack', 'packs'].includes(s)) return 'Box';
+  if (['set', 'sets', 'kit', 'kits', 'pair', 'pairs'].includes(s)) return 'Set';
+  if (['m', 'mtr', 'mtrs', 'meter', 'meters', 'metre', 'metres', 'rmt', 'rft', 'ft'].includes(s)) return 'Metre';
+  if (['sqm', 'sqmtr', 'sqft', 'm2'].includes(s)) return 'Sqm';
+  if (['roll', 'rolls', 'coil', 'coils', 'bundle', 'bundles'].includes(s)) return 'Roll';
+  return String(raw || 'Nos').trim().slice(0, 24) || 'Nos';
+}
+
+function normalizeMaterialCategory(rawCategory: unknown, itemName: string): string {
+  const cleaned = String(rawCategory || '').trim();
+  const exact = MATERIAL_INVOICE_CATEGORIES.find((c) => c.toLowerCase() === cleaned.toLowerCase());
+  if (exact) return exact;
+
+  const text = `${cleaned} ${itemName}`.toLowerCase();
+  if (/\b(thinner|solvent|xylene|toluene|turpentine|cleaner|reducer)\b/.test(text)) return 'Thinner & Solvents';
+  if (/\b(paint|primer|epoxy|pu\b|polyurethane|enamel|zinc|coating|hardener|putty|bitumen|aluminium\s*paint|red\s*oxide)\b/.test(text)) {
+    return 'Paints & Primers';
+  }
+  if (/\b(grit|garnet|slag|copper\s*slag|sand|abrasive|shot|blasting|emery)\b/.test(text)) return 'Abrasives & Grit';
+  if (/\b(scaffold|pipe|coupler|clamp|ledger|plank|jalli|jack|base\s*plate|swivel|prop|span|tube)\b/.test(text)) {
+    return 'Scaffolding';
+  }
+  if (/\b(helmet|glove|harness|goggle|mask|respirator|shoe|boot|vest|jacket|ppe|safety|earplug|belt)\b/.test(text)) {
+    return 'PPE & Safety';
+  }
+  if (/\b(brush|roller|tray|nozzle|hose|gun|scraper|wire\s*brush|disc|wheel|blade|tape|cotton|rag|consumable|tool|spanners?)\b/.test(text)) {
+    return 'Tools & Consumables';
+  }
+  if (/\b(bolt|nut|washer|screw|nail|wire|chain|lock|hinge|clamp|rod|angle|channel|plate|steel|hardware)\b/.test(text)) {
+    return 'Hardware';
+  }
+  return 'General';
+}
+
+function createMaterialGeminiClient(): GoogleGenAI | null {
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+materialStockRouter.post(
+  '/material-stock/invoice-parse',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  invoiceParseUpload.single('invoice_file'),
+  async (req: AuthedRequest, res: Response) => {
+    if (isSupervisorUser(req.user)) {
+      res.status(403).json({ error: 'Only Admin or Location Manager can import material invoices into stock.' });
+      return;
+    }
+
+    if (!req.file) {
+      res.status(400).json({ error: 'Please upload a material invoice file (PDF, JPG, PNG, or WebP).' });
+      return;
+    }
+
+    const ext = path.extname(req.file.originalname || '').toLowerCase();
+    if (!ALLOWED_INVOICE_PARSE_EXTS.has(ext)) {
+      res.status(400).json({ error: 'Supported invoice formats are PDF, JPG, PNG, and WebP.' });
+      return;
+    }
+
+    const detectedMime = detectInvoiceMimeAndMagic(req.file.buffer, ext);
+    if (!detectedMime) {
+      res.status(400).json({ error: 'Uploaded file content does not match a valid PDF or image format.' });
+      return;
+    }
+
+    const contractId = req.body?.contract_id ? Number(req.body.contract_id) : null;
+    let locationId = req.body?.location_id ? Number(req.body.location_id) : 0;
+
+    if (req.user!.role !== 'admin') {
+      if (!contractId || !canAccessContract(req.user!, contractId)) {
+        res.status(403).json({ error: 'Please select one of your assigned Work Orders before uploading an invoice.' });
+        return;
+      }
+      locationId = resolveContractLocationId(contractId) ?? locationId;
+    } else if (contractId && !locationId) {
+      locationId = resolveContractLocationId(contractId) ?? locationId;
+    }
+
+    if (!Number.isInteger(locationId) || locationId <= 0) {
+      res.status(400).json({ error: 'Please select a valid Site/Location or Work Order.' });
+      return;
+    }
+
+    const locRow = db
+      .prepare(`SELECT id, name FROM locations WHERE id = ? AND COALESCE(is_deleted, 0) = 0`)
+      .get(locationId) as { id: number; name: string } | undefined;
+    if (!locRow) {
+      res.status(404).json({ error: 'Selected Site/Location was not found.' });
+      return;
+    }
+
+    const ai = createMaterialGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'Invoice auto-detection service is not configured (GEMINI_API_KEY missing in Settings > Secrets).',
+      });
+      return;
+    }
+
+    // Store the uploaded invoice privately right away so committing stock attaches it without re-uploading
+    let savedInvoiceFile: { id: string; original_name: string };
+    try {
+      const saved = savePrivateFile({
+        file: req.file,
+        module: 'material_doc',
+        uploadedBy: req.user!.id,
+        locationId: locRow.id,
+        contractId,
+        locationLabel: locRow.name,
+      });
+      savedInvoiceFile = { id: saved.id, original_name: saved.original_name };
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to store uploaded invoice file.' });
+      return;
+    }
+
+    let extractedPdfText = '';
+    if (detectedMime === 'application/pdf') {
+      try {
+        const parsed = await extractText(new Uint8Array(req.file.buffer), { mergePages: true });
+        extractedPdfText = String(parsed?.text || '').trim().slice(0, 24000);
+      } catch {
+        // Scanned/image PDF — Gemini multimodal will read inlineData directly
+      }
+    }
+
+    const promptText = [
+      'You are an expert Indian industrial contracting procurement accountant.',
+      'Extract ALL purchased material line items and header details from this supplier tax invoice / delivery challan / bill.',
+      'Rules:',
+      '1. Extract supplier_name (seller/vendor company name), supplier_gstin (if visible), invoice_number (Invoice No / Bill No / Challan No), invoice_date (YYYY-MM-DD), and grand_total (number in INR).',
+      '2. For EVERY material line item row in the invoice table, extract:',
+      '   - material_name: clean, specific material description (include paint shade, grade, or pack size if printed, e.g. "Epoxy Primer Grey 20L", "Copper Slag Grit", "MS Scaffolding Pipe 6m"). Do NOT include summary rows like CGST, SGST, IGST, Freight, Round Off, or Grand Total as material items.',
+      '   - category: choose the closest from ["Paints & Primers", "Thinner & Solvents", "Abrasives & Grit", "Scaffolding", "PPE & Safety", "Tools & Consumables", "Hardware", "General"].',
+      '   - hsn_code: HSN/SAC code if visible, else "".',
+      '   - quantity: numeric quantity purchased (must be > 0).',
+      '   - unit: standard unit such as Litre, KG, Piece, Nos, Drum, Bag, Box, Set, Metre, Sqm, MT, Roll.',
+      '   - unit_rate: rate per unit in INR (number; if only taxable amount and qty are visible, compute amount/quantity).',
+      '   - gst_percent: GST percentage if visible (e.g. 18), else 0.',
+      '   - amount: line total amount in INR (number; include tax only if line total column is inclusive, otherwise taxable line value).',
+      '   - remarks: brief extra detail like batch/pack size if printed, else "".',
+      '3. Be accurate to the printed numbers. Never invent items that are not in the document.',
+      extractedPdfText ? `\nSupplementary extracted PDF text:\n${extractedPdfText}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: detectedMime,
+                data: req.file.buffer.toString('base64'),
+              },
+            },
+            { text: promptText },
+          ],
+        },
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              supplier_name: { type: Type.STRING },
+              supplier_gstin: { type: Type.STRING },
+              invoice_number: { type: Type.STRING },
+              invoice_date: { type: Type.STRING },
+              grand_total: { type: Type.NUMBER },
+              notes: { type: Type.STRING },
+              items: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    material_name: { type: Type.STRING },
+                    category: { type: Type.STRING },
+                    hsn_code: { type: Type.STRING },
+                    quantity: { type: Type.NUMBER },
+                    unit: { type: Type.STRING },
+                    unit_rate: { type: Type.NUMBER },
+                    gst_percent: { type: Type.NUMBER },
+                    amount: { type: Type.NUMBER },
+                    remarks: { type: Type.STRING },
+                  },
+                  required: ['material_name', 'quantity', 'unit'],
+                },
+              },
+            },
+            required: ['supplier_name', 'invoice_number', 'items'],
+          },
+        },
+      });
+
+      const rawText = (response.text ?? '').trim();
+      if (!rawText) {
+        res.status(502).json({ error: 'Invoice auto-detection returned an empty response. Please try a clearer image or PDF.' });
+        return;
+      }
+
+      const parsedJson = JSON.parse(rawText) as {
+        supplier_name?: string;
+        supplier_gstin?: string;
+        invoice_number?: string;
+        invoice_date?: string;
+        grand_total?: number;
+        notes?: string;
+        items?: Array<{
+          material_name?: string;
+          category?: string;
+          hsn_code?: string;
+          quantity?: number;
+          unit?: string;
+          unit_rate?: number;
+          gst_percent?: number;
+          amount?: number;
+          remarks?: string;
+        }>;
+      };
+
+      const supplierName = String(parsedJson.supplier_name || '').trim().slice(0, 140);
+      const supplierGstin = String(parsedJson.supplier_gstin || '').trim().slice(0, 32);
+      const invoiceNumber = String(parsedJson.invoice_number || '').trim().slice(0, 100);
+      const invoiceDate = normalizeInvoiceIsoDate(parsedJson.invoice_date);
+
+      // Load existing material_items for this location + work order to auto-match against current stock
+      const existingItems = db
+        .prepare(
+          `SELECT mi.id, mi.material_code, mi.name, mi.category, mi.unit, mi.opening_stock, mi.min_stock_level,
+                  COALESCE((
+                    SELECT SUM(CASE
+                      WHEN t.transaction_type IN ('Received', 'Returned', 'Transfer In') THEN ABS(t.quantity)
+                      WHEN t.transaction_type IN ('Issued', 'Transfer Out') THEN -ABS(t.quantity)
+                      WHEN t.transaction_type = 'Adjustment' THEN t.quantity
+                      ELSE 0 END)
+                    FROM material_stock_transactions t
+                    WHERE t.material_item_id = mi.id AND COALESCE(t.is_deleted, 0) = 0 AND t.approval_status = 'Approved'
+                  ), 0) as tx_delta
+           FROM material_items mi
+           WHERE mi.location_id = ? AND COALESCE(mi.contract_id, 0) = COALESCE(?, 0)
+             AND COALESCE(mi.is_deleted, 0) = 0`
+        )
+        .all(locRow.id, contractId) as Array<{
+        id: number;
+        material_code: string;
+        name: string;
+        category: string;
+        unit: string;
+        opening_stock: number;
+        min_stock_level: number;
+        tx_delta: number;
+      }>;
+
+      const normalizeKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      const dupCheckStmt = db.prepare(
+        `SELECT id FROM material_stock_transactions
+         WHERE material_item_id = ? AND transaction_type = 'Received'
+           AND LOWER(invoice_number) = LOWER(?) AND ABS(quantity - ?) < 0.0001
+           AND COALESCE(is_deleted, 0) = 0
+         LIMIT 1`
+      );
+
+      const rawItems = Array.isArray(parsedJson.items) ? parsedJson.items : [];
+      const detectedItems = rawItems
+        .map((row, index) => {
+          const materialName = String(row.material_name || '').trim().slice(0, 140);
+          const qty = roundQty(Math.abs(Number(row.quantity || 0)));
+          if (!materialName || qty <= 0) return null;
+
+          const unit = normalizeMaterialUnit(row.unit);
+          const category = normalizeMaterialCategory(row.category, materialName);
+          let unitRate = Math.max(0, Number(row.unit_rate || 0));
+          let amount = Math.max(0, Number(row.amount || 0));
+          if (unitRate <= 0 && amount > 0 && qty > 0) {
+            unitRate = Math.round((amount / qty) * 100) / 100;
+          } else if (amount <= 0 && unitRate > 0 && qty > 0) {
+            amount = Math.round(unitRate * qty * 100) / 100;
+          } else {
+            unitRate = Math.round(unitRate * 100) / 100;
+            amount = Math.round(amount * 100) / 100;
+          }
+
+          const targetKey = normalizeKey(materialName);
+          const matched =
+            existingItems.find(
+              (ex) => normalizeKey(ex.name) === targetKey && ex.unit.toLowerCase() === unit.toLowerCase()
+            ) ||
+            existingItems.find((ex) => normalizeKey(ex.name) === targetKey);
+
+          const isDuplicate = Boolean(
+            matched && invoiceNumber && dupCheckStmt.get(matched.id, invoiceNumber, qty)
+          );
+
+          const hsn = String(row.hsn_code || '').trim().slice(0, 24);
+          const gstPct = Math.max(0, Math.min(100, Number(row.gst_percent || 0)));
+          const extraRemarks = [
+            String(row.remarks || '').trim(),
+            hsn ? `HSN: ${hsn}` : '',
+            gstPct > 0 ? `GST: ${gstPct}%` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')
+            .slice(0, 300);
+
+          return {
+            row_id: `inv-row-${index + 1}`,
+            material_name: materialName,
+            category: matched ? matched.category : category,
+            hsn_code: hsn,
+            quantity: qty,
+            unit: matched ? matched.unit : unit,
+            unit_rate: unitRate,
+            gst_percent: gstPct,
+            amount,
+            remarks: extraRemarks,
+            existing_item_id: matched ? matched.id : null,
+            existing_item_code: matched ? matched.material_code : null,
+            existing_available_stock: matched ? roundQty(Number(matched.opening_stock || 0) + Number(matched.tx_delta || 0)) : null,
+            is_duplicate: isDuplicate,
+            selected: !isDuplicate,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+
+      const computedTotal = Math.round(detectedItems.reduce((s, r) => s + r.amount, 0) * 100) / 100;
+      const grandTotal =
+        Number.isFinite(Number(parsedJson.grand_total)) && Number(parsedJson.grand_total) > 0
+          ? Math.round(Number(parsedJson.grand_total) * 100) / 100
+          : computedTotal;
+
+      logActivity(
+        req.user,
+        'MATERIAL_INVOICE_PARSED',
+        'Material Stock',
+        savedInvoiceFile.id,
+        `Auto-detected ${detectedItems.length} material item(s) from invoice "${invoiceNumber || savedInvoiceFile.original_name}" (${supplierName || 'Unknown Supplier'})`
+      );
+
+      res.json({
+        proof_file_id: savedInvoiceFile.id,
+        proof_file_name: savedInvoiceFile.original_name,
+        location_id: locRow.id,
+        location_name: locRow.name,
+        contract_id: contractId,
+        invoice: {
+          supplier_name: supplierName,
+          supplier_gstin: supplierGstin,
+          invoice_number: invoiceNumber,
+          invoice_date: invoiceDate,
+          grand_total: grandTotal,
+          notes: String(parsedJson.notes || '').trim().slice(0, 400),
+        },
+        items: detectedItems,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to analyze invoice document';
+      const isQuota = /RESOURCE_EXHAUSTED|429|quota/i.test(msg);
+      const isAuthErr = /API_KEY_INVALID|PERMISSION_DENIED|403/i.test(msg);
+      res.status(isQuota ? 429 : isAuthErr ? 403 : 502).json({
+        error: isAuthErr
+          ? 'Gemini API key was rejected. Please verify GEMINI_API_KEY in Settings > Secrets.'
+          : isQuota
+          ? 'Gemini API quota reached temporarily. Please retry in a moment or check Settings > Secrets.'
+          : `Could not auto-detect items from this invoice: ${msg}`,
+      });
+    }
+  }
+);
+
+materialStockRouter.post(
+  '/material-stock/invoice-commit',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  (req: AuthedRequest, res: Response) => {
+    if (isSupervisorUser(req.user)) {
+      res.status(403).json({ error: 'Only Admin or Location Manager can save invoice items into material stock.' });
+      return;
+    }
+
+    const contractId = req.body?.contract_id ? Number(req.body.contract_id) : null;
+    let locationId = req.body?.location_id ? Number(req.body.location_id) : 0;
+
+    if (req.user!.role !== 'admin') {
+      if (!contractId || !canAccessContract(req.user!, contractId)) {
+        res.status(403).json({ error: 'Access denied: please select one of your assigned Work Orders.' });
+        return;
+      }
+      locationId = resolveContractLocationId(contractId) ?? locationId;
+    } else if (contractId && !locationId) {
+      locationId = resolveContractLocationId(contractId) ?? locationId;
+    }
+
+    if (!Number.isInteger(locationId) || locationId <= 0) {
+      res.status(400).json({ error: 'Valid Site/Location or Work Order is required.' });
+      return;
+    }
+
+    const locRow = db
+      .prepare(`SELECT id, name FROM locations WHERE id = ? AND COALESCE(is_deleted, 0) = 0`)
+      .get(locationId) as { id: number; name: string } | undefined;
+    if (!locRow) {
+      res.status(404).json({ error: 'Selected Site/Location not found.' });
+      return;
+    }
+
+    const supplierName = String(req.body?.supplier_name || '').trim().slice(0, 140);
+    const invoiceNumber = String(req.body?.invoice_number || '').trim().slice(0, 100);
+    const invoiceDate = normalizeInvoiceIsoDate(req.body?.invoice_date);
+    const paymentStatus = req.body?.payment_status === 'Pending' ? 'Pending' : 'Paid';
+    const headerRemarks = String(req.body?.remarks || '').trim().slice(0, 300);
+    const skipDuplicates = req.body?.skip_duplicates !== false;
+
+    let proofFileId: string | null = null;
+    if (typeof req.body?.proof_file_id === 'string' && req.body.proof_file_id.trim()) {
+      const f = db
+        .prepare(`SELECT id FROM files WHERE id = ? AND COALESCE(is_deleted, 0) = 0 LIMIT 1`)
+        .get(req.body.proof_file_id.trim()) as { id: string } | undefined;
+      if (f) proofFileId = f.id;
+    }
+
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (rawItems.length === 0) {
+      res.status(400).json({ error: 'Select at least one material line item from the invoice to stock.' });
+      return;
+    }
+    if (rawItems.length > 200) {
+      res.status(400).json({ error: 'Maximum 200 line items per invoice commit.' });
+      return;
+    }
+
+    const findItemById = db.prepare(
+      `SELECT id, material_code, name, unit FROM material_items
+       WHERE id = ? AND location_id = ? AND COALESCE(contract_id, 0) = COALESCE(?, 0) AND COALESCE(is_deleted, 0) = 0
+       LIMIT 1`
+    );
+    const findItemByNameUnit = db.prepare(
+      `SELECT id, material_code, name, unit FROM material_items
+       WHERE location_id = ? AND COALESCE(contract_id, 0) = COALESCE(?, 0)
+         AND LOWER(name) = LOWER(?) AND LOWER(unit) = LOWER(?) AND COALESCE(is_deleted, 0) = 0
+       LIMIT 1`
+    );
+    const insertItemStmt = db.prepare(
+      `INSERT INTO material_items (
+        material_code, name, category, location_id, contract_id, opening_stock, min_stock_level, unit, remarks,
+        created_by, updated_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`
+    );
+    const dupCheckStmt = db.prepare(
+      `SELECT id FROM material_stock_transactions
+       WHERE material_item_id = ? AND transaction_type = 'Received'
+         AND LOWER(invoice_number) = LOWER(?) AND ABS(quantity - ?) < 0.0001
+         AND COALESCE(is_deleted, 0) = 0
+       LIMIT 1`
+    );
+    const insertLegacyMaterialStmt = db.prepare(
+      `INSERT INTO materials (
+        location_id, contract_id, entry_type, description, quantity, unit, unit_rate,
+        entry_date, supplier, challan_number, amount, payment_status, remarks, created_by, created_at
+      ) VALUES (?, ?, 'Inward', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+    );
+    const insertStockTxStmt = db.prepare(
+      `INSERT INTO material_stock_transactions (
+        material_item_id, location_id, contract_id, transaction_type, quantity, unit, unit_rate, amount,
+        supplier_name, invoice_number, transaction_date, worker_id, target_location_id, linked_transfer_id,
+        proof_file_id, remarks, approval_status, approved_by, approved_at, fingerprint, created_by, created_at
+      ) VALUES (?, ?, ?, 'Received', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', ?, ?, 'Approved', ?, datetime('now'), ?, ?, datetime('now'))`
+    );
+    const touchItemStmt = db.prepare(`UPDATE material_items SET updated_at = datetime('now') WHERE id = ?`);
+
+    let itemsCreated = 0;
+    let itemsUpdated = 0;
+    let transactionsAdded = 0;
+    let totalAmount = 0;
+    const skippedDuplicates: Array<{ material_name: string; quantity: number; unit: string }> = [];
+    const savedItems: Array<{
+      material_item_id: number;
+      material_code: string;
+      material_name: string;
+      category: string;
+      quantity: number;
+      unit: string;
+      unit_rate: number;
+      amount: number;
+      action: 'created' | 'stocked';
+    }> = [];
+
+    db.transaction(() => {
+      for (const raw of rawItems) {
+        const materialName = String(raw?.material_name || '').trim().slice(0, 140);
+        const qty = roundQty(Math.abs(Number(raw?.quantity || 0)));
+        if (materialName.length < 2 || qty <= 0) continue;
+
+        const unit = normalizeMaterialUnit(raw?.unit);
+        const category = normalizeMaterialCategory(raw?.category, materialName);
+        const minStockLevel = Math.max(0, roundQty(Number(raw?.min_stock_level || 0)));
+        let unitRate = Math.max(0, Number(raw?.unit_rate || 0));
+        let amount = Math.max(0, Number(raw?.amount || 0));
+        if (amount <= 0 && unitRate > 0) {
+          amount = Math.round(qty * unitRate * 100) / 100;
+        } else if (unitRate <= 0 && amount > 0) {
+          unitRate = Math.round((amount / qty) * 100) / 100;
+        } else {
+          unitRate = Math.round(unitRate * 100) / 100;
+          amount = Math.round(amount * 100) / 100;
+        }
+
+        const itemRemarks = [String(raw?.remarks || '').trim(), headerRemarks]
+          .filter(Boolean)
+          .join(' · ')
+          .slice(0, 380);
+
+        let targetItem: { id: number; material_code: string; name: string; unit: string } | undefined;
+        if (raw?.existing_item_id) {
+          targetItem = findItemById.get(Number(raw.existing_item_id), locRow.id, contractId) as
+            | { id: number; material_code: string; name: string; unit: string }
+            | undefined;
+        }
+        if (!targetItem) {
+          targetItem = findItemByNameUnit.get(locRow.id, contractId, materialName, unit) as
+            | { id: number; material_code: string; name: string; unit: string }
+            | undefined;
+        }
+
+        let action: 'created' | 'stocked' = 'stocked';
+        if (!targetItem) {
+          const code = generateMaterialCode(materialName, locRow.id);
+          const created = insertItemStmt.run(
+            code,
+            materialName,
+            category,
+            locRow.id,
+            contractId,
+            minStockLevel,
+            unit,
+            `Auto-created from Invoice ${invoiceNumber || invoiceDate}`,
+            req.user!.id,
+            req.user!.id
+          );
+          targetItem = { id: Number(created.lastInsertRowid), material_code: code, name: materialName, unit };
+          itemsCreated += 1;
+          action = 'created';
+        } else {
+          itemsUpdated += 1;
+        }
+
+        if (skipDuplicates && invoiceNumber && dupCheckStmt.get(targetItem.id, invoiceNumber, qty)) {
+          skippedDuplicates.push({ material_name: materialName, quantity: qty, unit: targetItem.unit });
+          continue;
+        }
+
+        // 1. Insert into legacy `materials` table (Inward) so Movement Ledger & Purchase Financials stay synchronized
+        const matInfo = insertLegacyMaterialStmt.run(
+          locRow.id,
+          contractId,
+          targetItem.name,
+          qty,
+          targetItem.unit,
+          unitRate,
+          invoiceDate,
+          supplierName,
+          invoiceNumber,
+          amount,
+          paymentStatus,
+          itemRemarks || `Auto-stocked via invoice ${invoiceNumber || invoiceDate}`,
+          req.user!.id
+        );
+        const matId = Number(matInfo.lastInsertRowid);
+
+        // 2. Insert matching Approved 'Received' stock transaction with deterministic legacy_material_<id> fingerprint
+        //    so ensureLegacyMaterialsReconciled() never double-counts this invoice import.
+        insertStockTxStmt.run(
+          targetItem.id,
+          locRow.id,
+          contractId,
+          qty,
+          targetItem.unit,
+          unitRate,
+          amount,
+          supplierName,
+          invoiceNumber,
+          invoiceDate,
+          proofFileId,
+          itemRemarks || `Auto-stocked via invoice ${invoiceNumber || invoiceDate}`,
+          req.user!.id,
+          `legacy_material_${matId}`,
+          req.user!.id
+        );
+
+        touchItemStmt.run(targetItem.id);
+        transactionsAdded += 1;
+        totalAmount = Math.round((totalAmount + amount) * 100) / 100;
+        savedItems.push({
+          material_item_id: targetItem.id,
+          material_code: targetItem.material_code,
+          material_name: targetItem.name,
+          category,
+          quantity: qty,
+          unit: targetItem.unit,
+          unit_rate: unitRate,
+          amount,
+          action,
+        });
+      }
+    })();
+
+    checkpointDatabase();
+    logActivity(
+      req.user,
+      'MATERIAL_INVOICE_STOCKED',
+      'Material Stock',
+      proofFileId || locRow.id,
+      `Auto-stocked ${transactionsAdded} item(s) (${itemsCreated} new, ${itemsUpdated} existing, ${skippedDuplicates.length} duplicate skipped) from Invoice "${invoiceNumber || 'N/A'}" (${supplierName || 'Supplier'}) at ${locRow.name} — Total INR ${totalAmount}`
+    );
+
+    res.status(201).json({
+      ok: true,
+      items_created: itemsCreated,
+      items_updated: itemsUpdated,
+      transactions_added: transactionsAdded,
+      skipped_duplicates: skippedDuplicates,
+      total_amount: totalAmount,
+      proof_file_id: proofFileId,
+      saved_items: savedItems,
+    });
+  }
+);
+

@@ -1,3 +1,5 @@
+import { getAuthToken } from '../lib/api';
+
 export interface PdfProcessResult {
   token: string;
   downloadUrl: string;
@@ -59,6 +61,11 @@ export function postFormWithProgress<T>(
   return new Promise<T>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url, true);
+    xhr.withCredentials = true;
+    const token = getAuthToken();
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    }
 
     xhr.upload.onprogress = (evt) => {
       if (!evt.lengthComputable) return;
@@ -114,17 +121,41 @@ export async function inspectPdfFile(file: File): Promise<PdfInspectResult> {
 }
 
 export async function deleteTempOutput(token: string): Promise<void> {
+  const headers: Record<string, string> = {};
+  const authToken = getAuthToken();
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
   await fetch(`/api/pdf/download/${encodeURIComponent(token)}`, {
     method: 'DELETE',
+    credentials: 'include',
+    headers,
   });
 }
 
 export function triggerFileDownload(downloadUrl: string, fileName: string) {
-  const a = document.createElement('a');
-  a.href = downloadUrl;
-  a.download = fileName;
-  a.rel = 'noopener noreferrer';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
+  const headers: Record<string, string> = {};
+  const authToken = getAuthToken();
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
+  void fetch(downloadUrl, { credentials: 'include', headers })
+    .then(async (res) => {
+      if (!res.ok) throw new Error('Download failed');
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = fileName;
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(objUrl), 30_000);
+    })
+    .catch(() => {
+      const a = document.createElement('a');
+      a.href = downloadUrl;
+      a.download = fileName;
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    });
 }

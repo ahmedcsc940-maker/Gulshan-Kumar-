@@ -64,6 +64,8 @@ interface SiteFinancialsResponse {
     material_purchase_cost: number;
     available_stock_value: number;
     labour_payments: number;
+    payroll_disbursed?: number;
+    advances_outstanding?: number;
     pending_customer_payments: number;
     pending_supplier_payments: number;
     pending_labour_payments: number;
@@ -131,7 +133,43 @@ interface SiteFinancialsResponse {
     money_received: number;
     approved_expenses: number;
     labour_paid: number;
+    payroll_paid?: number;
     material_cost: number;
+  }>;
+  monthlyPnL?: Array<{
+    month: string;
+    ra_received: number;
+    direct_receipts: number;
+    total_income: number;
+    approved_expenses: number;
+    labour_paid: number;
+    payroll_paid: number;
+    material_cost: number;
+    total_outflow: number;
+    net_profit_loss: number;
+    margin_pct: number;
+  }>;
+  projectPnL?: Array<{
+    contract_id: number;
+    work_order_number: string;
+    client_name: string;
+    status: string;
+    location_id: number;
+    location_name: string;
+    work_type: string;
+    contract_value: number;
+    ra_billed: number;
+    ra_received: number;
+    direct_receipts: number;
+    total_income: number;
+    approved_expenses: number;
+    labour_paid: number;
+    payroll_paid: number;
+    material_cost: number;
+    total_outflow: number;
+    pending_receivables: number;
+    net_profit_loss: number;
+    margin_pct: number;
   }>;
   bankAccounts: string[];
 }
@@ -151,8 +189,8 @@ export function SiteFinancialsModule({ user }: { user: AuthUser }) {
   const [bankAccount, setBankAccount] = useState('');
   const [approvalStatus, setApprovalStatus] = useState('');
 
-  const [tab, setTab] = useState<'comparison' | 'receipts' | 'expenses' | 'materials' | 'bank'>(
-    isAdmin ? 'comparison' : 'expenses'
+  const [tab, setTab] = useState<'pnl' | 'comparison' | 'receipts' | 'expenses' | 'materials' | 'bank'>(
+    isAdmin ? 'pnl' : 'pnl'
   );
   const [data, setData] = useState<SiteFinancialsResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -249,6 +287,99 @@ export function SiteFinancialsModule({ user }: { user: AuthUser }) {
 
   async function handleExportReport(format: ExportFormat) {
     if (!data) return;
+    if (tab === 'pnl') {
+      const projRows = data.projectPnL || [];
+      const monthRows = data.monthlyPnL || [];
+      if (projRows.length > 0) {
+        await exportStructuredReport({
+          format,
+          filenameBase: `gk-cms-project-profit-loss-${TODAY_ISO()}`,
+          sheetName: 'Project Profit & Loss',
+          title: 'Project / Work-Order Profit & Loss Summary',
+          subtitle: 'Deduplicated Income (RA Received + Unlinked Receipts) vs Outflows (Approved Expenses + Labour + Payroll)',
+          columns: [
+            'Work Order',
+            'Site',
+            'Client',
+            'Total Income (INR)',
+            'Approved Expenses (INR)',
+            'Labour Paid (INR)',
+            'Payroll Paid (INR)',
+            'Total Outflow (INR)',
+            'Pending Receivables (INR)',
+            'Net Profit / Loss (INR)',
+            'Margin (%)',
+          ],
+          rows: projRows.map((p) => [
+            p.work_order_number,
+            p.location_name,
+            p.client_name,
+            p.total_income,
+            p.approved_expenses,
+            p.labour_paid,
+            p.payroll_paid,
+            p.total_outflow,
+            p.pending_receivables,
+            p.net_profit_loss,
+            p.margin_pct,
+          ]),
+          pdfColumns: ['Work Order', 'Site', 'Income', 'Expenses', 'Labour+Pay', 'Pending RA', 'Net P&L', 'Margin'],
+          pdfRows: projRows.map((p) => [
+            p.work_order_number,
+            p.location_name,
+            formatINRPlain(p.total_income),
+            formatINRPlain(p.approved_expenses),
+            formatINRPlain(p.labour_paid + p.payroll_paid),
+            formatINRPlain(p.pending_receivables),
+            formatINRPlain(p.net_profit_loss),
+            `${p.margin_pct}%`,
+          ]),
+        });
+        return;
+      }
+      if (monthRows.length > 0) {
+        await exportStructuredReport({
+          format,
+          filenameBase: `gk-cms-monthly-profit-loss-${TODAY_ISO()}`,
+          sheetName: 'Monthly Profit & Loss',
+          title: 'Monthly Profit & Loss Summary',
+          subtitle: 'Deduplicated monthly income vs approved expenses, labour payments, and payroll',
+          columns: [
+            'Month',
+            'RA Received (INR)',
+            'Direct Receipts (INR)',
+            'Total Income (INR)',
+            'Approved Expenses (INR)',
+            'Labour Paid (INR)',
+            'Payroll Paid (INR)',
+            'Net Profit / Loss (INR)',
+            'Margin (%)',
+          ],
+          rows: monthRows.map((m) => [
+            m.month,
+            m.ra_received,
+            m.direct_receipts,
+            m.total_income,
+            m.approved_expenses,
+            m.labour_paid,
+            m.payroll_paid,
+            m.net_profit_loss,
+            m.margin_pct,
+          ]),
+          pdfColumns: ['Month', 'Income', 'Expenses', 'Labour', 'Payroll', 'Net P&L', 'Margin'],
+          pdfRows: monthRows.map((m) => [
+            m.month,
+            formatINRPlain(m.total_income),
+            formatINRPlain(m.approved_expenses),
+            formatINRPlain(m.labour_paid),
+            formatINRPlain(m.payroll_paid),
+            formatINRPlain(m.net_profit_loss),
+            `${m.margin_pct}%`,
+          ]),
+        });
+        return;
+      }
+    }
     if (isAdmin && mode === 'company' && data.siteComparison.length > 0) {
       await exportStructuredReport({
         format,
@@ -553,24 +684,24 @@ export function SiteFinancialsModule({ user }: { user: AuthUser }) {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <StatCell
+              label="Expenses, Labour & Payroll"
+              value={formatINR(s.total_expenses + s.labour_payments + (s.payroll_disbursed || 0))}
+              subtext={`Expenses ${formatINR(s.total_expenses)} · Labour ${formatINR(s.labour_payments)} · Payroll ${formatINR(s.payroll_disbursed || 0)}`}
+            />
+            <StatCell
               label="Material Purchase Cost"
               value={formatINR(s.material_purchase_cost)}
-              subtext={`Pending Supplier Bills: ${formatINR(s.pending_supplier_payments)}`}
+              subtext={`Stock Value: ${formatINR(s.available_stock_value)} · Pending Supplier: ${formatINR(s.pending_supplier_payments)}`}
             />
             <StatCell
-              label="Available Stock Value (Distinct)"
-              value={formatINR(s.available_stock_value)}
-              subtext="Weighted average value of net stock on site"
-            />
-            <StatCell
-              label="Pending Labour Wages"
+              label="Advances & Pending Wages"
               value={formatINR(s.pending_labour_payments)}
-              subtext="Earned approved attendance minus paid"
+              subtext={`Outstanding Worker Advances: ${formatINR(s.advances_outstanding || 0)}`}
               tone={s.pending_labour_payments > 0 ? 'warning' : 'default'}
             />
             {isAdmin && (
               <StatCell
-                label="Unallocated Bank Transactions"
+                label="Unallocated Bank Queue"
                 value={s.unallocated_bank_transactions}
                 subtext="Bank rows not yet tagged to a site"
                 tone={s.unallocated_bank_transactions > 0 ? 'warning' : 'default'}
@@ -582,6 +713,15 @@ export function SiteFinancialsModule({ user }: { user: AuthUser }) {
 
       {/* Detail Tabs */}
       <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-md w-fit">
+        <button
+          type="button"
+          onClick={() => setTab('pnl')}
+          className={`px-3 py-1.5 text-xs font-medium rounded whitespace-nowrap ${
+            tab === 'pnl' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+          }`}
+        >
+          Profit &amp; Loss ({(data?.projectPnL?.length ?? 0)})
+        </button>
         {isAdmin && mode === 'company' && (
           <button
             type="button"
@@ -633,6 +773,157 @@ export function SiteFinancialsModule({ user }: { user: AuthUser }) {
 
       {loading ? (
         <div className="p-8 text-center text-sm text-slate-500">Calculating site financial ledger...</div>
+      ) : tab === 'pnl' ? (
+        <div className="space-y-5">
+          <div className="bg-blue-50/70 border border-blue-200 rounded-lg px-4 py-2.5 text-xs text-slate-700">
+            <span className="font-semibold text-[#0B4EA2]">Verified Accounting Formula (No Double-Counting):</span>{' '}
+            Income = Received RA Bills + Unlinked Customer Receipts. Outflow = Approved Site Expenses + Labour Payments/Advances + Approved/Paid Payroll. Material inward cost is shown separately for reference so expenses booked under Materials are never counted twice.
+          </div>
+
+          {/* Project / Work-Order Profit & Loss */}
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">Project / Work-Order Profit &amp; Loss Summary</h3>
+                <p className="text-xs text-slate-500">Deduplicated income, operating costs, pending receivables, and net margin per work order.</p>
+              </div>
+              <ReportExportMenu
+                label="Export Project P&L"
+                reportLabel="Project Profit & Loss"
+                disabled={!data?.projectPnL?.length}
+                onExport={handleExportReport}
+              />
+            </div>
+            <div className="overflow-x-auto">
+              {!data?.projectPnL || data.projectPnL.length === 0 ? (
+                <EmptyState title="No project financial records" description="Active contracts and site transactions will appear here." />
+              ) : (
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/50 text-xs font-medium text-slate-500">
+                      <th className="py-3 px-4">Work Order &amp; Site</th>
+                      <th className="py-3 px-4 text-right">Total Income</th>
+                      <th className="py-3 px-4 text-right">Approved Expenses</th>
+                      <th className="py-3 px-4 text-right">Labour &amp; Payroll</th>
+                      <th className="py-3 px-4 text-right">Material Cost (Ref)</th>
+                      <th className="py-3 px-4 text-right">Pending RA</th>
+                      <th className="py-3 px-4 text-right">Net Profit / Loss</th>
+                      <th className="py-3 px-4 text-right">Margin</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-sm">
+                    {data.projectPnL.map((row) => (
+                      <tr key={row.contract_id} className="hover:bg-slate-50/80">
+                        <td className="py-3 px-4">
+                          <div className="font-medium text-slate-900">{row.work_order_number}</div>
+                          <div className="text-xs text-slate-500">{row.location_name} · {row.client_name}</div>
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-700 font-medium">
+                          {formatINR(row.total_income)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(row.approved_expenses)}</td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums">
+                          {formatINR(row.labour_paid + row.payroll_paid)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-500">
+                          {formatINR(row.material_cost)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-amber-700">
+                          {formatINR(row.pending_receivables)}
+                        </td>
+                        <td
+                          className={`py-3 px-4 text-right font-mono tabular-nums font-semibold ${
+                            row.net_profit_loss >= 0 ? 'text-emerald-700' : 'text-red-700'
+                          }`}
+                        >
+                          {formatINR(row.net_profit_loss)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-xs">
+                          {row.total_income > 0 ? `${row.margin_pct}%` : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+
+          {/* Monthly Profit & Loss */}
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">Monthly Profit &amp; Loss Summary</h3>
+                <p className="text-xs text-slate-500">Month-by-month cash inflows versus approved expenses, labour disbursements, and payroll.</p>
+              </div>
+              <ReportExportMenu
+                label="Export Monthly P&L"
+                reportLabel="Monthly Profit & Loss"
+                disabled={!data?.monthlyPnL?.length}
+                onExport={async (fmt) => {
+                  const rows = data?.monthlyPnL || [];
+                  await exportStructuredReport({
+                    format: fmt,
+                    filenameBase: `gk-cms-monthly-profit-loss-${TODAY_ISO()}`,
+                    sheetName: 'Monthly Profit & Loss',
+                    title: 'Monthly Profit & Loss Summary',
+                    subtitle: 'Deduplicated monthly income vs approved expenses, labour, and payroll',
+                    columns: ['Month', 'RA Received (INR)', 'Direct Receipts (INR)', 'Total Income (INR)', 'Approved Expenses (INR)', 'Labour Paid (INR)', 'Payroll Paid (INR)', 'Net Profit / Loss (INR)', 'Margin (%)'],
+                    rows: rows.map((m) => [m.month, m.ra_received, m.direct_receipts, m.total_income, m.approved_expenses, m.labour_paid, m.payroll_paid, m.net_profit_loss, m.margin_pct]),
+                    pdfColumns: ['Month', 'Income', 'Expenses', 'Labour', 'Payroll', 'Net P&L', 'Margin'],
+                    pdfRows: rows.map((m) => [m.month, formatINRPlain(m.total_income), formatINRPlain(m.approved_expenses), formatINRPlain(m.labour_paid), formatINRPlain(m.payroll_paid), formatINRPlain(m.net_profit_loss), `${m.margin_pct}%`]),
+                  });
+                }}
+              />
+            </div>
+            <div className="overflow-x-auto">
+              {!data?.monthlyPnL || data.monthlyPnL.length === 0 ? (
+                <EmptyState title="No monthly ledger entries in selected filter" description="Record RA bills, receipts, expenses, or payroll to see monthly P&L." />
+              ) : (
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/50 text-xs font-medium text-slate-500">
+                      <th className="py-3 px-4">Month</th>
+                      <th className="py-3 px-4 text-right">RA Received</th>
+                      <th className="py-3 px-4 text-right">Direct Receipts</th>
+                      <th className="py-3 px-4 text-right">Total Income</th>
+                      <th className="py-3 px-4 text-right">Approved Expenses</th>
+                      <th className="py-3 px-4 text-right">Labour Paid</th>
+                      <th className="py-3 px-4 text-right">Payroll Paid</th>
+                      <th className="py-3 px-4 text-right">Net Profit / Loss</th>
+                      <th className="py-3 px-4 text-right">Margin</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-sm">
+                    {data.monthlyPnL.map((m) => (
+                      <tr key={m.month} className="hover:bg-slate-50/80">
+                        <td className="py-3 px-4 font-mono font-medium text-slate-900">{m.month}</td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(m.ra_received)}</td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(m.direct_receipts)}</td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-700 font-medium">
+                          {formatINR(m.total_income)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(m.approved_expenses)}</td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(m.labour_paid)}</td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(m.payroll_paid)}</td>
+                        <td
+                          className={`py-3 px-4 text-right font-mono tabular-nums font-semibold ${
+                            m.net_profit_loss >= 0 ? 'text-emerald-700' : 'text-red-700'
+                          }`}
+                        >
+                          {formatINR(m.net_profit_loss)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-xs">
+                          {m.total_income > 0 ? `${m.margin_pct}%` : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </div>
       ) : tab === 'comparison' && isAdmin && mode === 'company' ? (
         <div className="bg-white border border-slate-200 rounded-lg overflow-x-auto">
           {!data || data.siteComparison.length === 0 ? (

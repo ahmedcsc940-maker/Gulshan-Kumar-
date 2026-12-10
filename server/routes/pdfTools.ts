@@ -7,10 +7,12 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import JSZip from 'jszip';
 import { PDFDocument, StandardFonts, degrees, rgb } from '@cantoo/pdf-lib';
+import { requireAuth, type AuthedRequest } from '../auth.ts';
 
 const execFileAsync = promisify(execFile);
 
 export const pdfToolsRouter = Router();
+pdfToolsRouter.use('/pdf', requireAuth);
 
 const MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 MB per file
 const MAX_MULTI_FILES = 25;
@@ -24,6 +26,7 @@ const PREVIEWS_DIR = path.join(TMP_BASE, 'previews');
 
 interface DownloadEntry {
   token: string;
+  ownerUserId: number;
   filePath: string;
   downloadName: string;
   mimeType: string;
@@ -34,6 +37,7 @@ interface DownloadEntry {
 
 interface PreviewSession {
   token: string;
+  ownerUserId: number;
   dirPath: string;
   pageCount: number;
   createdAt: number;
@@ -201,7 +205,12 @@ function cleanupUploadedFiles(req: Request) {
   }
 }
 
-function registerDownload(bufferOrPath: Buffer | string, downloadName: string, mimeType: string): DownloadEntry {
+function registerDownload(
+  bufferOrPath: Buffer | string,
+  downloadName: string,
+  mimeType: string,
+  ownerUserId: number
+): DownloadEntry {
   ensureDirs();
   const token = crypto.randomUUID();
   const jobDir = path.join(DOWNLOADS_DIR, token);
@@ -219,6 +228,7 @@ function registerDownload(bufferOrPath: Buffer | string, downloadName: string, m
   const now = Date.now();
   const entry: DownloadEntry = {
     token,
+    ownerUserId,
     filePath: outPath,
     downloadName: downloadName.replace(/["\r\n\\/]/g, '_'),
     mimeType,
@@ -424,6 +434,7 @@ pdfToolsRouter.post('/pdf/editor/render', handleUpload(upload.single('file')), a
     const now = Date.now();
     previewRegistry.set(token, {
       token,
+      ownerUserId: (req as AuthedRequest).user!.id,
       dirPath: previewDir,
       pageCount: maxPreviewPages,
       createdAt: now,
@@ -682,7 +693,12 @@ pdfToolsRouter.post('/pdf/editor/apply', handleUpload(upload.single('file')), as
 
     const outBytes = await outDoc.save();
     const baseName = sanitizeBaseName(req.file.originalname, 'edited');
-    const entry = registerDownload(Buffer.from(outBytes), `${baseName}-edited.pdf`, 'application/pdf');
+    const entry = registerDownload(
+      Buffer.from(outBytes),
+      `${baseName}-edited.pdf`,
+      'application/pdf',
+      (req as AuthedRequest).user!.id
+    );
 
     res.json({
       token: entry.token,
@@ -770,9 +786,11 @@ pdfToolsRouter.post('/pdf/pdf-to-jpg', handleUpload(upload.single('file')), asyn
         url: `/api/pdf/preview/${previewToken}/${i + 1}`,
       });
     }
+    const ownerId = (req as AuthedRequest).user!.id;
     const now = Date.now();
     previewRegistry.set(previewToken, {
       token: previewToken,
+      ownerUserId: ownerId,
       dirPath: previewDir,
       pageCount: maxThumbs,
       createdAt: now,
@@ -785,7 +803,8 @@ pdfToolsRouter.post('/pdf/pdf-to-jpg', handleUpload(upload.single('file')), asyn
       entry = registerDownload(
         path.join(workDir, jpgFiles[0]),
         `${baseName}-page-${selectedPages[0] || 1}.jpg`,
-        'image/jpeg'
+        'image/jpeg',
+        ownerId
       );
     } else {
       const zipPath = path.join(workDir, `${baseName}-images.zip`);
@@ -796,7 +815,7 @@ pdfToolsRouter.post('/pdf/pdf-to-jpg', handleUpload(upload.single('file')), asyn
         })),
         zipPath
       );
-      entry = registerDownload(zipPath, `${baseName}-jpg-pages.zip`, 'application/zip');
+      entry = registerDownload(zipPath, `${baseName}-jpg-pages.zip`, 'application/zip', ownerId);
     }
 
     res.json({
@@ -882,7 +901,12 @@ pdfToolsRouter.post('/pdf/jpg-to-pdf', handleUpload(upload.array('files', MAX_MU
     const outBytes = await pdfDoc.save();
     const totalInputSize = files.reduce((sum, f) => sum + f.size, 0);
     const baseName = files.length === 1 ? sanitizeBaseName(files[0].originalname, 'image') : 'images-combined';
-    const entry = registerDownload(Buffer.from(outBytes), `${baseName}.pdf`, 'application/pdf');
+    const entry = registerDownload(
+      Buffer.from(outBytes),
+      `${baseName}.pdf`,
+      'application/pdf',
+      (req as AuthedRequest).user!.id
+    );
 
     res.json({
       token: entry.token,
@@ -961,7 +985,8 @@ pdfToolsRouter.post('/pdf/resize', handleUpload(upload.single('file')), async (r
     const entry = registerDownload(
       Buffer.from(outBytes),
       `${baseName}-${pageSize.toLowerCase()}.pdf`,
-      'application/pdf'
+      'application/pdf',
+      (req as AuthedRequest).user!.id
     );
 
     res.json({
@@ -1027,7 +1052,12 @@ pdfToolsRouter.post('/pdf/compress', handleUpload(upload.single('file')), async 
     }
 
     const baseName = sanitizeBaseName(req.file.originalname, 'document');
-    const entry = registerDownload(finalPath, `${baseName}-compressed.pdf`, 'application/pdf');
+    const entry = registerDownload(
+      finalPath,
+      `${baseName}-compressed.pdf`,
+      'application/pdf',
+      (req as AuthedRequest).user!.id
+    );
     const savedBytes = Math.max(0, req.file.size - entry.sizeBytes);
     const savedPercent = req.file.size > 0 ? Math.round((savedBytes / req.file.size) * 1000) / 10 : 0;
 
@@ -1082,7 +1112,12 @@ pdfToolsRouter.post('/pdf/merge', handleUpload(upload.array('files', MAX_MULTI_F
     }
 
     const outBytes = await mergedDoc.save();
-    const entry = registerDownload(Buffer.from(outBytes), 'merged-document.pdf', 'application/pdf');
+    const entry = registerDownload(
+      Buffer.from(outBytes),
+      'merged-document.pdf',
+      'application/pdf',
+      (req as AuthedRequest).user!.id
+    );
 
     res.json({
       token: entry.token,
@@ -1128,7 +1163,12 @@ pdfToolsRouter.post('/pdf/split', handleUpload(upload.single('file')), async (re
       );
       copied.forEach((p) => outDoc.addPage(p));
       const outBytes = await outDoc.save();
-      const entry = registerDownload(Buffer.from(outBytes), `${baseName}-extracted.pdf`, 'application/pdf');
+      const entry = registerDownload(
+        Buffer.from(outBytes),
+        `${baseName}-extracted.pdf`,
+        'application/pdf',
+        (req as AuthedRequest).user!.id
+      );
 
       res.json({
         token: entry.token,
@@ -1188,12 +1228,13 @@ pdfToolsRouter.post('/pdf/split', handleUpload(upload.single('file')), async (re
     }
 
     let entry: DownloadEntry;
+    const ownerId = (req as AuthedRequest).user!.id;
     if (generatedFiles.length === 1) {
-      entry = registerDownload(generatedFiles[0].filePath, generatedFiles[0].name, 'application/pdf');
+      entry = registerDownload(generatedFiles[0].filePath, generatedFiles[0].name, 'application/pdf', ownerId);
     } else {
       const zipPath = path.join(workDir, `${baseName}-split.zip`);
       await createZipFromFiles(generatedFiles, zipPath);
-      entry = registerDownload(zipPath, `${baseName}-split-parts.zip`, 'application/zip');
+      entry = registerDownload(zipPath, `${baseName}-split-parts.zip`, 'application/zip', ownerId);
     }
 
     res.json({
@@ -1253,7 +1294,12 @@ pdfToolsRouter.post('/pdf/rotate', handleUpload(upload.single('file')), async (r
 
     const outBytes = await pdfDoc.save();
     const baseName = sanitizeBaseName(req.file.originalname, 'document');
-    const entry = registerDownload(Buffer.from(outBytes), `${baseName}-rotated.pdf`, 'application/pdf');
+    const entry = registerDownload(
+      Buffer.from(outBytes),
+      `${baseName}-rotated.pdf`,
+      'application/pdf',
+      (req as AuthedRequest).user!.id
+    );
 
     res.json({
       token: entry.token,
@@ -1320,7 +1366,12 @@ pdfToolsRouter.post('/pdf/protect', handleUpload(upload.single('file')), async (
     ]);
 
     const baseName = sanitizeBaseName(req.file.originalname, 'document');
-    const entry = registerDownload(outPath, `${baseName}-protected.pdf`, 'application/pdf');
+    const entry = registerDownload(
+      outPath,
+      `${baseName}-protected.pdf`,
+      'application/pdf',
+      (req as AuthedRequest).user!.id
+    );
 
     res.json({
       token: entry.token,
@@ -1387,7 +1438,12 @@ pdfToolsRouter.post('/pdf/unlock', handleUpload(upload.single('file')), async (r
     const outBytes = fs.readFileSync(outPath);
     const verifiedDoc = await PDFDocument.load(outBytes);
     const baseName = sanitizeBaseName(req.file.originalname, 'document');
-    const entry = registerDownload(outPath, `${baseName}-unlocked.pdf`, 'application/pdf');
+    const entry = registerDownload(
+      outPath,
+      `${baseName}-unlocked.pdf`,
+      'application/pdf',
+      (req as AuthedRequest).user!.id
+    );
 
     res.json({
       token: entry.token,
@@ -1408,7 +1464,7 @@ pdfToolsRouter.post('/pdf/unlock', handleUpload(upload.single('file')), async (r
 
 // ==================== 12. SECURE DOWNLOAD, PREVIEW & IMMEDIATE DELETE ====================
 
-pdfToolsRouter.get('/pdf/download/:token', (req, res) => {
+pdfToolsRouter.get('/pdf/download/:token', (req: AuthedRequest, res) => {
   const token = String(req.params.token || '');
   if (!isValidUuid(token)) {
     res.status(400).json({ error: 'Invalid download token.' });
@@ -1421,6 +1477,10 @@ pdfToolsRouter.get('/pdf/download/:token', (req, res) => {
       downloadRegistry.delete(token);
     }
     res.status(404).json({ error: 'This temporary file has expired and was automatically deleted.' });
+    return;
+  }
+  if (entry.ownerUserId !== req.user!.id && req.user!.role !== 'admin') {
+    res.status(403).json({ error: 'Access denied to this temporary PDF output.' });
     return;
   }
   const resolved = path.resolve(entry.filePath);
@@ -1437,7 +1497,7 @@ pdfToolsRouter.get('/pdf/download/:token', (req, res) => {
   res.sendFile(resolved);
 });
 
-pdfToolsRouter.delete('/pdf/download/:token', (req, res) => {
+pdfToolsRouter.delete('/pdf/download/:token', (req: AuthedRequest, res) => {
   const token = String(req.params.token || '');
   if (!isValidUuid(token)) {
     res.status(400).json({ error: 'Invalid download token.' });
@@ -1445,13 +1505,17 @@ pdfToolsRouter.delete('/pdf/download/:token', (req, res) => {
   }
   const entry = downloadRegistry.get(token);
   if (entry) {
+    if (entry.ownerUserId !== req.user!.id && req.user!.role !== 'admin') {
+      res.status(403).json({ error: 'Access denied to delete this temporary PDF output.' });
+      return;
+    }
     safeRmSync(path.dirname(entry.filePath));
     downloadRegistry.delete(token);
   }
   res.json({ deleted: true });
 });
 
-pdfToolsRouter.get('/pdf/preview/:token/:page', (req, res) => {
+pdfToolsRouter.get('/pdf/preview/:token/:page', (req: AuthedRequest, res) => {
   const token = String(req.params.token || '');
   const pageNum = Number(req.params.page);
   if (!isValidUuid(token) || !Number.isInteger(pageNum) || pageNum < 1 || pageNum > 60) {
@@ -1463,12 +1527,16 @@ pdfToolsRouter.get('/pdf/preview/:token/:page', (req, res) => {
     res.status(404).json({ error: 'Preview session expired.' });
     return;
   }
+  if (session.ownerUserId !== req.user!.id && req.user!.role !== 'admin') {
+    res.status(403).json({ error: 'Access denied to this PDF preview session.' });
+    return;
+  }
   const filePath = path.resolve(session.dirPath, `page-${pageNum}.jpg`);
   if (!filePath.startsWith(PREVIEWS_DIR + path.sep) || !fs.existsSync(filePath)) {
     res.status(404).json({ error: 'Preview page not found.' });
     return;
   }
   res.setHeader('Content-Type', 'image/jpeg');
-  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.setHeader('Cache-Control', 'private, no-store');
   res.sendFile(filePath);
 });

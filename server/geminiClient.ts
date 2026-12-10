@@ -6,7 +6,7 @@ export function getGeminiClient(): GoogleGenAI {
   const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in Settings -> Secrets to enable AI PDF editing.'
+      'GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in Settings -> Secrets to enable AI document auto-detection.'
     );
   }
   return new GoogleGenAI({

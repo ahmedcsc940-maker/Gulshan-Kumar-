@@ -1,5 +1,6 @@
 import path from 'path';
 import multer from 'multer';
+import { Type } from '@google/genai';
 import { Router, type Response } from 'express';
 import { checkpointDatabase, db } from '../db.ts';
 import {
@@ -13,6 +14,7 @@ import {
   requireRole,
   type AuthedRequest,
 } from '../auth.ts';
+import { DEFAULT_GEMINI_MODEL, extractGeminiErrorDetails, getGeminiClient } from '../geminiClient.ts';
 
 function workOrderScopeSql(req: AuthedRequest, contractCol: string): { clause: string; params: unknown[] } {
   const params: unknown[] = [];
@@ -37,8 +39,16 @@ import {
 
 export const workerBankAccountsRouter = Router();
 
-const ALLOWED_PROOF_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png']);
-const ALLOWED_PROOF_MIMES = new Set(['application/pdf', 'image/jpeg', 'image/jpg', 'image/png', 'application/octet-stream', '']);
+const ALLOWED_PROOF_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp']);
+const ALLOWED_PROOF_MIMES = new Set([
+  'application/pdf',
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'application/octet-stream',
+  '',
+]);
 
 function isValidProofFile(buf: Buffer | undefined, ext: string): boolean {
   if (!buf || buf.length < 4) return false;
@@ -51,13 +61,27 @@ function isValidProofFile(buf: Buffer | undefined, ext: string): boolean {
   if (ext === '.png') {
     return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
   }
+  if (ext === '.webp') {
+    return (
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
   return false;
+}
+
+function proofMimeForExt(ext: string): string {
+  if (ext === '.pdf') return 'application/pdf';
+  if (ext === '.png') return 'image/png';
+  if (ext === '.webp') return 'image/webp';
+  return 'image/jpeg';
 }
 
 const bankProofUpload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 10 * 1024 * 1024, // 10 MB max for Passbook / Cancelled Cheque
+    fileSize: 15 * 1024 * 1024, // 15 MB max for Passbook / Cancelled Cheque
     files: 1,
   },
 });
@@ -1792,5 +1816,296 @@ workerBankAccountsRouter.post(
       bank_account: sanitizeBankResponse(savedRow),
       message: 'Bank account change request submitted. It will remain Pending until verified by an Administrator.',
     });
+  }
+);
+
+// ================= AI AUTO-DETECT FROM BANK PASSBOOK / CANCELLED CHEQUE =================
+
+function normalizeExtractedIfsc(raw: unknown): string {
+  const cleaned = normalizeIfscCode(String(raw || ''));
+  // Classic OCR confusion: 5th character of Indian IFSC is ALWAYS digit '0', often misread as letter 'O'
+  if (cleaned.length === 11 && cleaned[4] === 'O') {
+    const fixed = `${cleaned.slice(0, 4)}0${cleaned.slice(5)}`;
+    if (isValidIfscCode(fixed)) return fixed;
+  }
+  return cleaned;
+}
+
+function normalizeNameTokens(name: string): string[] {
+  return name
+    .toLowerCase()
+    .replace(/\b(mr|mrs|ms|shri|smt|kumari|md|mohd|s\/o|d\/o|w\/o|c\/o|late)\b\.?/g, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+}
+
+workerBankAccountsRouter.post(
+  '/worker-bank-accounts/ai-extract-passbook',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  bankProofUpload.single('passbook_file'),
+  async (req: AuthedRequest, res: Response) => {
+    const user = req.user!;
+    if (isSupervisorUser(user)) {
+      res.status(403).json({ error: 'Access denied: Supervisors cannot access Bank Account Details auto-detect.' });
+      return;
+    }
+
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: 'Please upload a Bank Passbook or Cancelled Cheque (PDF, JPG, PNG, or WebP).' });
+      return;
+    }
+
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const mime = String(file.mimetype || '').toLowerCase();
+    if (!ALLOWED_PROOF_EXTS.has(ext) || !ALLOWED_PROOF_MIMES.has(mime) || !isValidProofFile(file.buffer, ext)) {
+      res.status(400).json({ error: 'Invalid file format. Please upload a valid PDF, JPG, PNG, or WebP image.' });
+      return;
+    }
+
+    const requestedWorkerId = req.body?.worker_id ? Number(req.body.worker_id) : null;
+    if (requestedWorkerId) {
+      const workerRow = db
+        .prepare(`SELECT id, contract_id FROM workers WHERE id = ? AND COALESCE(is_deleted, 0) = 0`)
+        .get(requestedWorkerId) as { id: number; contract_id: number | null } | undefined;
+      if (!workerRow) {
+        res.status(404).json({ error: 'Selected worker not found.' });
+        return;
+      }
+      if (!canAccessWorkerRow(user, workerRow)) {
+        res.status(403).json({ error: 'Not authorized to access this worker.' });
+        return;
+      }
+    }
+
+    try {
+      const ai = getGeminiClient();
+      const prompt = `You are an expert Indian Banking & HR Payroll document reader for M/s Gulshan Kumar.
+Carefully inspect this uploaded Bank Passbook page, Cancelled Cheque, or Bank Account proof image/PDF.
+Extract all clearly visible bank account details into strict JSON matching the schema.
+
+STRICT RULES:
+1. Never guess or fabricate missing digits. Leave any unreadable or absent field as "".
+2. bank_name: Full official Indian bank name (e.g. "State Bank of India", "Punjab National Bank", "Bank of Baroda", "HDFC Bank", "ICICI Bank", "Canara Bank", "Union Bank of India", "Assam Gramin Vikash Bank", etc.).
+3. account_holder_name: Exact full name of the account holder printed on the passbook/cheque (remove prefixes like "Mr.", "Shri", "Name:" unless part of the name).
+4. account_number: Digits ONLY (9 to 18 digits). Do not include spaces, dashes, or CIF/Customer ID numbers — make sure you pick the Account Number (A/c No / Account No), NOT the CIF number or MICR number.
+5. ifsc_code: Exact 11-character uppercase Indian IFSC code (4 letters + digit 0 + 6 alphanumeric characters, e.g. SBIN0001234).
+6. branch_name: Branch name / city printed on the passbook or cheque (e.g. "Noonmati Refinery", "Guwahati Main", "Bongaigaon").
+7. upi_id: Only if a UPI ID / VPA (like name@oksbi) is explicitly printed.
+8. document_type: Classify into one of "Bank Passbook", "Cancelled Cheque", "Bank Statement", or "Other".
+9. confidence: "high", "medium", or "low" based on clarity.
+10. warnings: Short helpful warnings if photo is blurry, cropped, handwritten, joint account, or if IFSC/Account Number is partially obscured.`;
+
+      const response = await ai.models.generateContent({
+        model: DEFAULT_GEMINI_MODEL,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                inlineData: {
+                  mimeType: proofMimeForExt(ext),
+                  data: file.buffer.toString('base64'),
+                },
+              },
+              { text: prompt },
+            ],
+          },
+        ],
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              document_type: { type: Type.STRING },
+              bank_name: { type: Type.STRING },
+              account_holder_name: { type: Type.STRING },
+              account_number: { type: Type.STRING },
+              ifsc_code: { type: Type.STRING },
+              branch_name: { type: Type.STRING },
+              upi_id: { type: Type.STRING },
+              micr_code: { type: Type.STRING },
+              cif_number: { type: Type.STRING },
+              confidence: { type: Type.STRING },
+              warnings: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+            required: ['document_type', 'bank_name', 'account_holder_name', 'account_number', 'ifsc_code', 'branch_name'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse(response.text || '{}') as Record<string, unknown>;
+      const warnings: string[] = Array.isArray(parsed.warnings)
+        ? parsed.warnings.map((w) => String(w || '').trim()).filter(Boolean)
+        : [];
+
+      const docType = String(parsed.document_type || 'Bank Passbook').trim() || 'Bank Passbook';
+      const bankName = String(parsed.bank_name || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      const accountHolderName = String(parsed.account_holder_name || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      const accountNumber = normalizeAccountNumber(String(parsed.account_number || ''));
+      const ifscCode = normalizeExtractedIfsc(parsed.ifsc_code);
+      const branchName = String(parsed.branch_name || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      const upiId = normalizeUpiId(String(parsed.upi_id || ''));
+      const micrCode = String(parsed.micr_code || '').replace(/\D/g, '').slice(0, 9);
+      const cifNumber = String(parsed.cif_number || '').replace(/\s+/g, '').trim().slice(0, 30);
+      const confidence: 'high' | 'medium' | 'low' =
+        parsed.confidence === 'high' || parsed.confidence === 'medium' || parsed.confidence === 'low'
+          ? parsed.confidence
+          : 'medium';
+
+      if (accountNumber && !isValidAccountNumber(accountNumber)) {
+        warnings.push(
+          `Detected account number has ${accountNumber.length} digits (expected 9–18 digits) — please verify against the passbook.`
+        );
+      }
+      if (ifscCode && !isValidIfscCode(ifscCode)) {
+        warnings.push(
+          `Detected IFSC "${ifscCode}" does not match standard 11-character RBI IFSC format — please verify.`
+        );
+      }
+
+      // Duplicate account check across workers
+      let duplicateAccount: { worker_id: number; worker_name: string; staff_code: string } | null = null;
+      if (accountNumber && accountNumber.length >= 6) {
+        const acctHash = hashBankAccountNumber(accountNumber);
+        const dup = db
+          .prepare(
+            `SELECT wba.worker_id, w.name as worker_name, COALESCE(NULLIF(w.staff_code, ''), 'W-' || w.id) as staff_code
+             FROM worker_bank_accounts wba
+             JOIN workers w ON w.id = wba.worker_id
+             WHERE wba.account_number_hash = ?
+               AND COALESCE(wba.is_deleted, 0) = 0
+               AND (? IS NULL OR wba.worker_id != ?)
+             LIMIT 1`
+          )
+          .get(acctHash, requestedWorkerId, requestedWorkerId) as
+          | { worker_id: number; worker_name: string; staff_code: string }
+          | undefined;
+        if (dup) {
+          duplicateAccount = dup;
+          warnings.push(
+            `This account number is already linked to ${dup.worker_name} (${dup.staff_code}).`
+          );
+        }
+      }
+
+      // Smart worker suggestion matching inside user's Work Order scope (helpful when uploading directly in Bank Account Details)
+      const suggestedWorkers: Array<{
+        worker_id: number;
+        staff_code: string;
+        worker_name: string;
+        location_name: string;
+        has_bank_account: boolean;
+        match_reason: string;
+        score: number;
+      }> = [];
+
+      if (accountHolderName || duplicateAccount) {
+        const scope = workOrderScopeSql(req, 'w.contract_id');
+        const accessibleWorkers = db
+          .prepare(
+            `SELECT w.id as worker_id,
+                    COALESCE(NULLIF(w.staff_code, ''), 'W-' || w.id) as staff_code,
+                    w.name as worker_name,
+                    l.name as location_name,
+                    CASE WHEN wba.id IS NOT NULL THEN 1 ELSE 0 END as has_bank_account
+             FROM workers w
+             JOIN locations l ON l.id = w.location_id
+             LEFT JOIN worker_bank_accounts wba ON wba.worker_id = w.id AND COALESCE(wba.is_deleted, 0) = 0
+             WHERE COALESCE(w.is_deleted, 0) = 0
+               AND ${scope.clause}`
+          )
+          .all(...scope.params) as Array<{
+          worker_id: number;
+          staff_code: string;
+          worker_name: string;
+          location_name: string;
+          has_bank_account: number;
+        }>;
+
+        const targetTokens = normalizeNameTokens(accountHolderName);
+        const targetLower = accountHolderName.toLowerCase().replace(/\s+/g, ' ').trim();
+
+        for (const w of accessibleWorkers) {
+          let score = 0;
+          let matchReason = '';
+
+          if (duplicateAccount && duplicateAccount.worker_id === w.worker_id) {
+            score = 100;
+            matchReason = 'Exact Bank Account Number match';
+          } else if (targetLower) {
+            const wLower = w.worker_name.toLowerCase().replace(/\s+/g, ' ').trim();
+            if (wLower === targetLower) {
+              score = 95;
+              matchReason = 'Exact Name match';
+            } else if (wLower.includes(targetLower) || targetLower.includes(wLower)) {
+              score = 80;
+              matchReason = 'Strong Name match';
+            } else if (targetTokens.length > 0) {
+              const wTokens = normalizeNameTokens(w.worker_name);
+              const shared = targetTokens.filter((t) => wTokens.includes(t));
+              if (shared.length > 0) {
+                const ratio = shared.length / Math.max(targetTokens.length, wTokens.length);
+                if (ratio >= 0.45 || shared.length >= 2) {
+                  score = Math.round(50 + ratio * 35);
+                  matchReason = `Matched name (${shared.join(', ')})`;
+                }
+              }
+            }
+          }
+
+          if (score > 0) {
+            suggestedWorkers.push({
+              worker_id: w.worker_id,
+              staff_code: w.staff_code,
+              worker_name: w.worker_name,
+              location_name: w.location_name,
+              has_bank_account: w.has_bank_account === 1,
+              match_reason: matchReason,
+              score,
+            });
+          }
+        }
+        suggestedWorkers.sort((a, b) => b.score - a.score);
+      }
+
+      logActivity(
+        user,
+        'BANK_PASSBOOK_AI_SCANNED',
+        'Worker Bank Accounts',
+        requestedWorkerId ?? undefined,
+        `AI scanned ${docType} (${file.originalname})${bankName ? ` — ${bankName}` : ''}${
+          accountNumber ? ` (${maskAccountNumber(accountNumber)})` : ''
+        }`
+      );
+
+      res.json({
+        ok: true,
+        extracted: {
+          document_type: docType,
+          bank_name: bankName,
+          account_holder_name: accountHolderName,
+          account_number: accountNumber,
+          account_number_masked: accountNumber ? maskAccountNumber(accountNumber) : '',
+          ifsc_code: ifscCode,
+          branch_name: branchName,
+          upi_id: upiId && isValidUpiId(upiId) ? upiId : '',
+          micr_code: micrCode,
+          cif_number: cifNumber,
+          confidence,
+        },
+        duplicate_account: duplicateAccount,
+        suggested_workers: suggestedWorkers.slice(0, 5),
+        warnings,
+      });
+    } catch (err: unknown) {
+      const details = extractGeminiErrorDetails(err);
+      res.status(details.status).json({ error: details.message });
+    }
   }
 );

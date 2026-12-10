@@ -3,6 +3,12 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import {
+  GK_CMS_APP_FINGERPRINT,
+  decryptBackupBuffer,
+  getBackupEncryptionKeyInfo,
+  isEncryptedBackupBuffer,
+} from './backupEncryption.ts';
 
 const CONFIGURED_DATA_DIR = String(process.env.SQLITE_DATA_DIR || '').trim();
 export const DATA_DIR = CONFIGURED_DATA_DIR ? path.resolve(CONFIGURED_DATA_DIR) : path.resolve(process.cwd(), 'data');
@@ -23,7 +29,7 @@ db.pragma('synchronous = FULL');
 db.pragma('busy_timeout = 8000');
 db.pragma('foreign_keys = ON');
 
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 16;
 
 export interface BackupConfig {
   enabled: boolean;
@@ -483,6 +489,12 @@ export const EXTENDED_LOCAL_RESTORE_TABLES = [
   'kitchen_stock_transactions',
   'lpg_cylinders',
   'lpg_cylinder_logs',
+  'accommodation_persons',
+  'accommodation_room_persons',
+  'accommodation_person_transfers',
+  'room_inventory_items',
+  'room_inventory_history',
+  'android_app_download_config',
 ];
 
 export function getDatabaseVerificationSummary(targetDb: Database.Database = db) {
@@ -792,13 +804,22 @@ export async function importAndRestoreSqliteBackupBuffer(
   if (!buffer || buffer.length < 100) {
     throw new Error('Uploaded file is empty or too small to be a valid SQLite database.');
   }
-  const magic = buffer.subarray(0, 16).toString('ascii');
+
+  let effectiveBuffer = buffer;
+  let effectiveName = originalFilename || 'backup.db';
+  if (isEncryptedBackupBuffer(buffer)) {
+    const decrypted = decryptBackupBuffer(buffer);
+    effectiveBuffer = decrypted.plainBuffer;
+    effectiveName = decrypted.header.filename || effectiveName.replace(/\.gkenc$/i, '');
+  }
+
+  const magic = effectiveBuffer.subarray(0, 16).toString('ascii');
   if (magic !== 'SQLite format 3\0') {
-    throw new Error('Invalid file format. Please upload a valid M/s Gulshan Kumar SQLite (.db) backup file.');
+    throw new Error('Invalid file format. Please upload a valid M/s Gulshan Kumar SQLite (.db) or encrypted (.db.gkenc) backup file.');
   }
 
   const baseStem = path
-    .basename(originalFilename || 'backup.db', '.db')
+    .basename(effectiveName.replace(/\.gkenc$/i, ''), '.db')
     .replace(/[^a-zA-Z0-9_-]/g, '-')
     .slice(0, 32) || 'uploaded';
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -809,7 +830,7 @@ export async function importAndRestoreSqliteBackupBuffer(
     throw new Error('Invalid backup storage path.');
   }
 
-  fs.writeFileSync(destPath, buffer, { mode: 0o600 });
+  fs.writeFileSync(destPath, effectiveBuffer, { mode: 0o600 });
 
   // Validate integrity & SiteLedger core schema before touching live DB
   let verifyDb: Database.Database | null = null;
@@ -1155,8 +1176,8 @@ export function testRestoreSqliteBackupDryRun(filename: string): {
 function safeDeleteStaleBackup(filename: string): void {
   try {
     const allDb = fs.readdirSync(BACKUPS_DIR).filter((f) => f.endsWith('.db'));
-    // Absolute protection: NEVER delete the last remaining SQLite backup on disk
-    if (allDb.length <= 1) return;
+    // Absolute protection: NEVER delete when 2 or fewer verified SQLite backups remain on disk
+    if (allDb.length <= 2) return;
     const clean = path.basename(filename);
     const full = path.resolve(BACKUPS_DIR, clean);
     if (full.startsWith(BACKUPS_DIR + path.sep) && fs.existsSync(full)) {
@@ -4123,6 +4144,166 @@ export function initDatabase(): void {
     );
     CREATE INDEX IF NOT EXISTS idx_admin_otp_user_purpose ON admin_login_otp_challenges(user_id, purpose, consumed);
     CREATE INDEX IF NOT EXISTS idx_admin_otp_expires ON admin_login_otp_challenges(expires_at);
+
+    CREATE TABLE IF NOT EXISTS admin_mfa_configs (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      totp_secret_enc TEXT NOT NULL DEFAULT '',
+      pending_secret_enc TEXT NOT NULL DEFAULT '',
+      is_enabled INTEGER NOT NULL DEFAULT 0,
+      recovery_codes_json TEXT NOT NULL DEFAULT '[]',
+      enrolled_at TEXT,
+      last_verified_at TEXT,
+      failed_attempts INTEGER NOT NULL DEFAULT 0,
+      locked_until TEXT,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_mfa_challenges (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      challenge_hash TEXT NOT NULL UNIQUE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      consumed INTEGER NOT NULL DEFAULT 0,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_admin_mfa_challenges_expires ON admin_mfa_challenges(expires_at);
+
+    CREATE TABLE IF NOT EXISTS auth_login_attempts (
+      bucket_key TEXT PRIMARY KEY,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      last_failed_at TEXT NOT NULL DEFAULT (datetime('now')),
+      locked_until TEXT
+    );
+
+    -- =========================================================================
+    -- ROOM-WISE LABOUR & PERSON MANAGEMENT (Manual / Non-Registered Persons)
+    -- Allows Owner, Owner Staff, Kitchen Staff, Helper, Labour & Other without Worker ID
+    -- =========================================================================
+    CREATE TABLE IF NOT EXISTS accommodation_persons (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      client_record_id TEXT UNIQUE,
+      name TEXT NOT NULL,
+      mobile TEXT NOT NULL DEFAULT '',
+      worker_id_ref TEXT NOT NULL DEFAULT '',
+      linked_worker_id INTEGER REFERENCES workers(id) ON DELETE SET NULL,
+      person_type TEXT NOT NULL DEFAULT 'Labour' CHECK (person_type IN ('Labour', 'Owner', 'Owner Staff', 'Kitchen Staff', 'Helper', 'Other')),
+      role_title TEXT NOT NULL DEFAULT '',
+      daily_wage REAL CHECK (daily_wage IS NULL OR daily_wage >= 0),
+      joining_date TEXT NOT NULL DEFAULT '',
+      remarks TEXT NOT NULL DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      row_version INTEGER NOT NULL DEFAULT 1,
+      created_by INTEGER,
+      created_by_name TEXT NOT NULL DEFAULT '',
+      updated_by INTEGER,
+      updated_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_acc_persons_active ON accommodation_persons(is_deleted, person_type, name);
+
+    CREATE TABLE IF NOT EXISTS accommodation_room_persons (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      client_record_id TEXT UNIQUE,
+      room_id INTEGER NOT NULL REFERENCES accommodation_rooms(id),
+      person_id INTEGER NOT NULL REFERENCES accommodation_persons(id),
+      bed_label TEXT NOT NULL DEFAULT '',
+      assigned_date TEXT NOT NULL DEFAULT (date('now')),
+      vacated_date TEXT NOT NULL DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      remarks TEXT NOT NULL DEFAULT '',
+      assigned_by INTEGER,
+      assigned_by_name TEXT NOT NULL DEFAULT '',
+      updated_by INTEGER,
+      updated_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_acc_person_single_active ON accommodation_room_persons(person_id) WHERE is_active = 1;
+    CREATE INDEX IF NOT EXISTS idx_acc_room_persons_room ON accommodation_room_persons(room_id, is_active);
+
+    CREATE TABLE IF NOT EXISTS accommodation_person_transfers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      person_id INTEGER NOT NULL REFERENCES accommodation_persons(id),
+      from_room_id INTEGER REFERENCES accommodation_rooms(id),
+      to_room_id INTEGER REFERENCES accommodation_rooms(id),
+      transfer_type TEXT NOT NULL DEFAULT 'Assigned' CHECK (transfer_type IN ('Assigned', 'Transfer', 'Removed')),
+      transfer_date TEXT NOT NULL DEFAULT (date('now')),
+      reason TEXT NOT NULL DEFAULT '',
+      transferred_by INTEGER,
+      transferred_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_acc_person_transfers_person ON accommodation_person_transfers(person_id, created_at DESC);
+
+    -- =========================================================================
+    -- ROOM-WISE LPG CYLINDER & KITCHEN INVENTORY (Per-Room Stock & Issue/Return)
+    -- =========================================================================
+    CREATE TABLE IF NOT EXISTS room_inventory_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      client_record_id TEXT UNIQUE,
+      room_id INTEGER NOT NULL REFERENCES accommodation_rooms(id),
+      location_id INTEGER NOT NULL REFERENCES locations(id),
+      contract_id INTEGER REFERENCES contracts(id),
+      item_name TEXT NOT NULL,
+      item_type TEXT NOT NULL DEFAULT 'LPG Cylinder' CHECK (item_type IN ('LPG Cylinder', 'Gas Stove', 'Utensils', 'Plates', 'Buckets', 'Bedding', 'Custom Item')),
+      total_stock REAL NOT NULL DEFAULT 0 CHECK (total_stock >= 0),
+      issued_qty REAL NOT NULL DEFAULT 0 CHECK (issued_qty >= 0),
+      returned_qty REAL NOT NULL DEFAULT 0 CHECK (returned_qty >= 0),
+      available_stock REAL NOT NULL DEFAULT 0 CHECK (available_stock >= 0),
+      unit TEXT NOT NULL DEFAULT 'Nos',
+      issue_date TEXT NOT NULL DEFAULT '',
+      return_date TEXT NOT NULL DEFAULT '',
+      condition TEXT NOT NULL DEFAULT 'Good',
+      remarks TEXT NOT NULL DEFAULT '',
+      row_version INTEGER NOT NULL DEFAULT 1,
+      created_by INTEGER,
+      created_by_name TEXT NOT NULL DEFAULT '',
+      updated_by INTEGER,
+      updated_by_name TEXT NOT NULL DEFAULT '',
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_room_inv_room ON room_inventory_items(room_id, is_deleted);
+    CREATE INDEX IF NOT EXISTS idx_room_inv_loc ON room_inventory_items(location_id, is_deleted);
+
+    CREATE TABLE IF NOT EXISTS room_inventory_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      client_record_id TEXT UNIQUE,
+      inventory_item_id INTEGER NOT NULL REFERENCES room_inventory_items(id),
+      room_id INTEGER NOT NULL REFERENCES accommodation_rooms(id),
+      location_id INTEGER NOT NULL REFERENCES locations(id),
+      action_type TEXT NOT NULL CHECK (action_type IN ('Initial Entry', 'Issue', 'Return', 'Restock', 'Edit Adjustment')),
+      quantity REAL NOT NULL DEFAULT 0,
+      action_date TEXT NOT NULL DEFAULT (date('now')),
+      condition TEXT NOT NULL DEFAULT '',
+      remarks TEXT NOT NULL DEFAULT '',
+      total_after REAL NOT NULL DEFAULT 0,
+      issued_after REAL NOT NULL DEFAULT 0,
+      returned_after REAL NOT NULL DEFAULT 0,
+      available_after REAL NOT NULL DEFAULT 0,
+      created_by INTEGER,
+      created_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_room_inv_hist_item ON room_inventory_history(inventory_item_id, action_date DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_room_inv_hist_room ON room_inventory_history(room_id, action_date DESC, id DESC);
+
+    -- =========================================================================
+    -- ADMIN-CONFIGURABLE EXTERNAL APK DOWNLOAD URL (Optional alongside uploaded APK)
+    -- =========================================================================
+    CREATE TABLE IF NOT EXISTS android_app_download_config (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      external_apk_url TEXT NOT NULL DEFAULT '',
+      version_name TEXT NOT NULL DEFAULT '',
+      package_name TEXT NOT NULL DEFAULT '',
+      release_notes TEXT NOT NULL DEFAULT '',
+      updated_by TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
   // Backward-compatible columns on users for Admin Mobile OTP Secure Authentication
@@ -4136,10 +4317,210 @@ export function initDatabase(): void {
     db.exec(`ALTER TABLE users ADD COLUMN mobile_verified INTEGER NOT NULL DEFAULT 0`);
   }
 
+  // =========================================================================
+  // VERSIONED IDEMPOTENT MIGRATIONS LEDGER & DRIVE FILE MAPPING (SCHEMA v15)
+  // =========================================================================
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      checksum TEXT NOT NULL,
+      applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS drive_file_mappings (
+      file_id TEXT PRIMARY KEY,
+      drive_file_id TEXT NOT NULL,
+      drive_folder_path TEXT NOT NULL DEFAULT '',
+      sha256 TEXT NOT NULL DEFAULT '',
+      md5 TEXT NOT NULL DEFAULT '',
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      verified INTEGER NOT NULL DEFAULT 1,
+      synced_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_drive_file_mappings_drive_id ON drive_file_mappings(drive_file_id);
+  `);
+
+  // Additive tamper-evident audit columns on activity_logs (preserves 100% of existing rows)
+  safeAddColumn('activity_logs', `severity TEXT NOT NULL DEFAULT 'info'`);
+  safeAddColumn('activity_logs', `prev_hash TEXT NOT NULL DEFAULT ''`);
+  safeAddColumn('activity_logs', `entry_hash TEXT NOT NULL DEFAULT ''`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_activity_logs_severity ON activity_logs(severity, created_at DESC)`);
+
+  // Additive encryption & app-fingerprint metadata columns on backup_manifest
+  safeAddColumn('backup_manifest', `is_encrypted INTEGER NOT NULL DEFAULT 0`);
+  safeAddColumn('backup_manifest', `encryption_algo TEXT NOT NULL DEFAULT ''`);
+  safeAddColumn('backup_manifest', `app_fingerprint TEXT NOT NULL DEFAULT ''`);
+  safeAddColumn('backup_manifest', `files_included INTEGER NOT NULL DEFAULT 0`);
+
+  // =========================================================================
+  // ONLINE EXCEL & WORD DOCUMENT WORKSPACE (SCHEMA v16 — ADDITIVE ONLY)
+  // =========================================================================
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS office_folders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      parent_id INTEGER REFERENCES office_folders(id),
+      location_id INTEGER REFERENCES locations(id),
+      contract_id INTEGER REFERENCES contracts(id),
+      allowed_roles TEXT NOT NULL DEFAULT 'admin,hr,accounts,manager',
+      description TEXT NOT NULL DEFAULT '',
+      is_default INTEGER NOT NULL DEFAULT 0,
+      created_by INTEGER REFERENCES users(id),
+      updated_by INTEGER REFERENCES users(id),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      deleted_by INTEGER REFERENCES users(id),
+      deleted_at TEXT,
+      delete_reason TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_office_folders_parent ON office_folders(parent_id, is_deleted);
+
+    CREATE TABLE IF NOT EXISTS office_documents (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      folder_id INTEGER NOT NULL REFERENCES office_folders(id),
+      file_id TEXT NOT NULL REFERENCES files(id),
+      display_name TEXT NOT NULL,
+      doc_type TEXT NOT NULL CHECK(doc_type IN ('excel','word')),
+      file_ext TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'General',
+      description TEXT NOT NULL DEFAULT '',
+      location_id INTEGER REFERENCES locations(id),
+      contract_id INTEGER REFERENCES contracts(id),
+      current_version INTEGER NOT NULL DEFAULT 1,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      last_edited_by INTEGER REFERENCES users(id),
+      last_edited_at TEXT NOT NULL DEFAULT (datetime('now')),
+      last_expense_import_at TEXT,
+      last_expense_import_version INTEGER,
+      last_expense_import_count INTEGER NOT NULL DEFAULT 0,
+      compatibility_warnings_json TEXT NOT NULL DEFAULT '[]',
+      created_by INTEGER REFERENCES users(id),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      deleted_by INTEGER REFERENCES users(id),
+      deleted_at TEXT,
+      delete_reason TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_office_documents_folder ON office_documents(folder_id, is_deleted);
+    CREATE INDEX IF NOT EXISTS idx_office_documents_file ON office_documents(file_id);
+    CREATE INDEX IF NOT EXISTS idx_office_documents_type ON office_documents(doc_type, is_deleted);
+
+    CREATE TABLE IF NOT EXISTS office_document_versions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      document_id INTEGER NOT NULL REFERENCES office_documents(id),
+      version_number INTEGER NOT NULL,
+      file_id TEXT NOT NULL REFERENCES files(id),
+      file_ext TEXT NOT NULL DEFAULT '',
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      change_note TEXT NOT NULL DEFAULT '',
+      created_by INTEGER REFERENCES users(id),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(document_id, version_number)
+    );
+    CREATE INDEX IF NOT EXISTS idx_office_doc_versions_doc ON office_document_versions(document_id, version_number DESC);
+  `);
+
+  runSchemaMigrations();
+
   db.pragma(`user_version = ${SCHEMA_VERSION}`);
 
   // Flush WAL into main siteledger.db immediately after startup migrations
   checkpointDatabase();
+}
+
+export interface SchemaMigrationRecord {
+  version: string;
+  name: string;
+  checksum: string;
+  applied_at: string;
+}
+
+const VERSIONED_MIGRATIONS: Array<{ version: string; name: string; run: () => void }> = [
+  {
+    version: '001_initial_baseline_schema',
+    name: 'Core GK CMS transactional tables, work orders, payroll, finance & documents',
+    run: () => {
+      // Baseline tables ensured above via CREATE TABLE IF NOT EXISTS
+    },
+  },
+  {
+    version: '002_admin_mfa_and_lockout_hardening',
+    name: 'Admin TOTP MFA tables, persistent brute-force login throttle & recovery codes',
+    run: () => {
+      // Ensures security hardening tables exist without touching any existing user records
+    },
+  },
+  {
+    version: '003_encrypted_drive_backups_and_file_mapping',
+    name: 'Google Drive file ID mapping table and AES-256-GCM encrypted backup metadata',
+    run: () => {
+      // Ensure backup encryption key is initialized outside backups directory
+      getBackupEncryptionKeyInfo();
+      db.prepare(`UPDATE backup_manifest SET app_fingerprint = ? WHERE COALESCE(app_fingerprint, '') = ''`).run(
+        GK_CMS_APP_FINGERPRINT
+      );
+    },
+  },
+  {
+    version: '004_audit_integrity_chain_and_security_events',
+    name: 'Tamper-evident SHA-256 audit log chain and severity indexing',
+    run: () => {
+      // Existing activity_logs rows remain completely untouched; new entries are hash-chained
+    },
+  },
+  {
+    version: '005_online_office_document_workspace',
+    name: 'Online Excel & Word Document Library, version history, and expense workbook integration',
+    run: () => {
+      const existingCount = db.prepare(`SELECT COUNT(*) as c FROM office_folders`).get() as { c: number };
+      if ((existingCount?.c || 0) === 0) {
+        const defaults = [
+          { name: 'Site Expense Workbooks', allowed_roles: 'admin,hr,accounts,manager', description: 'Editable site expense Excel registers linked with Smart Site Expense Automation' },
+          { name: 'HR & Payroll Sheets', allowed_roles: 'admin,hr', description: 'Muster rolls, Aadhaar/PAN/UAN registers, salary sheets, and HR letters' },
+          { name: 'Contracts & Work Orders', allowed_roles: 'admin,hr,accounts,manager', description: 'IOCL work order letters, scope sheets, and official correspondence' },
+          { name: 'Measurement & Billing Sheets', allowed_roles: 'admin,accounts,manager', description: 'Measurement books, RA bill working sheets, and reconciliation registers' },
+          { name: 'Company Templates & Letters', allowed_roles: 'admin,hr,accounts,manager', description: 'Standardized Word templates, letters, and operational forms' },
+          { name: 'Admin Confidential', allowed_roles: 'admin', description: 'Restricted Admin-only financial and compliance workbooks' },
+        ];
+        const stmt = db.prepare(
+          `INSERT INTO office_folders (name, allowed_roles, description, is_default) VALUES (?, ?, ?, 1)`
+        );
+        for (const f of defaults) {
+          stmt.run(f.name, f.allowed_roles, f.description);
+        }
+      }
+    },
+  },
+];
+
+export function runSchemaMigrations(): SchemaMigrationRecord[] {
+  const checkStmt = db.prepare(`SELECT version FROM schema_migrations WHERE version = ?`);
+  const insertStmt = db.prepare(
+    `INSERT OR IGNORE INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, datetime('now'))`
+  );
+
+  for (const mig of VERSIONED_MIGRATIONS) {
+    const already = checkStmt.get(mig.version) as { version?: string } | undefined;
+    if (already?.version) continue;
+    mig.run();
+    const checksum = crypto.createHash('sha256').update(`${mig.version}:${mig.name}`).digest('hex').slice(0, 16);
+    insertStmt.run(mig.version, mig.name, checksum);
+  }
+  return listSchemaMigrations();
+}
+
+export function listSchemaMigrations(): SchemaMigrationRecord[] {
+  try {
+    return db
+      .prepare(`SELECT version, name, checksum, applied_at FROM schema_migrations ORDER BY version ASC`)
+      .all() as SchemaMigrationRecord[];
+  } catch {
+    return [];
+  }
 }
 
 export function getServerSyncState(): { revision: string; last_synced_at: string; source: string } {

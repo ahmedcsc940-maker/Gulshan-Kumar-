@@ -6,6 +6,7 @@ import Database from 'better-sqlite3';
 import {
   BACKUPS_DIR,
   MANIFEST_FILE_PATH,
+  SCHEMA_VERSION,
   UPLOADS_BACKUP_DIR,
   UPLOADS_DIR,
   db,
@@ -16,6 +17,12 @@ import {
   updateBackupManifestRemoteStatus,
   writeSanitizedBackupManifestFile,
 } from './db.ts';
+import {
+  GK_CMS_APP_FINGERPRINT,
+  decryptBackupBuffer,
+  encryptBackupBuffer,
+  isEncryptedBackupBuffer,
+} from './backupEncryption.ts';
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
@@ -103,6 +110,7 @@ export interface GoogleDriveBackupItem {
   size_bytes: number;
   md5_checksum: string;
   sha256?: string;
+  encrypted?: boolean;
   schema_version?: number | null;
   created_at: string;
   modified_at: string;
@@ -828,13 +836,14 @@ export async function listGoogleDriveBackups(
   });
 
   const files: GoogleDriveBackupItem[] = (res.files || [])
-    .filter((f) => f.name.endsWith('.db'))
+    .filter((f) => f.name.endsWith('.db') || f.name.endsWith('.db.gkenc'))
     .map((f) => ({
       drive_file_id: f.id,
       name: f.name,
       size_bytes: Number(f.size || 0),
       md5_checksum: f.md5Checksum || '',
-      sha256: f.appProperties?.sha256 || undefined,
+      sha256: f.appProperties?.plain_sha256 || f.appProperties?.sha256 || undefined,
+      encrypted: f.name.endsWith('.gkenc') || f.appProperties?.encrypted === 'aes-256-gcm',
       schema_version: f.appProperties?.schema_version ? Number(f.appProperties.schema_version) : null,
       created_at: f.createdTime || '',
       modified_at: f.modifiedTime || '',
@@ -901,24 +910,38 @@ export async function uploadLocalBackupToGoogleDrive(
     throw new Error('Google Drive is not connected. Click "Sign in with Google · Connect Drive Backup" first.');
   }
 
-  const buf = fs.readFileSync(fullPath);
-  const localMd5 = crypto.createHash('md5').update(buf).digest('hex');
-  const localSha256 = crypto.createHash('sha256').update(buf).digest('hex');
+  const plainBuf = fs.readFileSync(fullPath);
+  const plainSha256 = crypto.createHash('sha256').update(plainBuf).digest('hex');
+  const manifestRow = db
+    .prepare(`SELECT schema_version FROM backup_manifest WHERE filename = ? LIMIT 1`)
+    .get(clean) as { schema_version?: number } | undefined;
+  const schemaVer = Number(manifestRow?.schema_version || SCHEMA_VERSION);
+
+  // Encrypt database backup at rest with AES-256-GCM before uploading to Google Drive
+  // (encryption key is strictly stored separately on server and never inside Drive)
+  const { encryptedBuffer, encryptedSha256 } = encryptBackupBuffer(plainBuf, {
+    filename: clean,
+    schemaVersion: schemaVer,
+  });
+  const driveFileName = `${clean}.gkenc`;
+  const uploadMd5 = crypto.createHash('md5').update(encryptedBuffer).digest('hex');
 
   try {
     const folders = await ensureDriveBackupFolders(auth.accessToken);
     const dbFolderId = folders.db_backups_folder_id!;
 
-    // Duplicate-upload protection: if an identical verified file (same filename + MD5) already exists in Drive, do not create duplicates
-    const dupQuery = `'${escapeDriveQueryValue(dbFolderId)}' in parents and name = '${escapeDriveQueryValue(clean)}' and trashed = false`;
+    // Duplicate-upload protection: check if a verified copy of this exact plaintext SHA-256 already exists in Drive
+    const dupQuery = `'${escapeDriveQueryValue(dbFolderId)}' in parents and (name = '${escapeDriveQueryValue(driveFileName)}' or name = '${escapeDriveQueryValue(clean)}') and trashed = false`;
     const existingRes = await driveJson<{
-      files?: Array<{ id: string; md5Checksum?: string; size?: string }>;
+      files?: Array<{ id: string; md5Checksum?: string; size?: string; appProperties?: Record<string, string> }>;
     }>(
       auth.accessToken,
-      `${DRIVE_API_BASE}/files?q=${encodeURIComponent(dupQuery)}&fields=files(id,md5Checksum,size)&pageSize=5`
+      `${DRIVE_API_BASE}/files?q=${encodeURIComponent(dupQuery)}&fields=files(id,md5Checksum,size,appProperties)&pageSize=5`
     );
     const exactDuplicate = (existingRes.files || []).find(
-      (f) => f.md5Checksum && f.md5Checksum.toLowerCase() === localMd5.toLowerCase()
+      (f) =>
+        (f.appProperties?.plain_sha256 && f.appProperties.plain_sha256 === plainSha256) ||
+        (f.appProperties?.sha256 && f.appProperties.sha256 === plainSha256)
     );
     if (exactDuplicate) {
       updateBackupManifestRemoteStatus(clean, {
@@ -926,7 +949,7 @@ export async function uploadLocalBackupToGoogleDrive(
         remote_provider: 'google_drive',
         remote_file_id: exactDuplicate.id,
         remote_folder_id: dbFolderId,
-        remote_md5: exactDuplicate.md5Checksum || localMd5,
+        remote_md5: exactDuplicate.md5Checksum || uploadMd5,
         remote_uploaded_at: new Date().toISOString(),
         remote_error: '',
       });
@@ -936,33 +959,33 @@ export async function uploadLocalBackupToGoogleDrive(
         folder_id: dbFolderId,
         checksum_verified: true,
         already_uploaded: true,
-        size_bytes: buf.length,
-        md5_checksum: exactDuplicate.md5Checksum || localMd5,
+        size_bytes: Number(exactDuplicate.size || encryptedBuffer.length),
+        md5_checksum: exactDuplicate.md5Checksum || uploadMd5,
       };
     }
-
-    const manifestRow = db
-      .prepare(`SELECT schema_version FROM backup_manifest WHERE filename = ? LIMIT 1`)
-      .get(clean) as { schema_version?: number } | undefined;
 
     const uploaded = await uploadBufferToDrive({
       accessToken: auth.accessToken,
       folderId: dbFolderId,
-      fileName: clean,
-      mimeType: 'application/x-sqlite3',
-      buffer: buf,
+      fileName: driveFileName,
+      mimeType: 'application/octet-stream',
+      buffer: encryptedBuffer,
       appProperties: {
-        sha256: localSha256,
-        schema_version: String(manifestRow?.schema_version || 13),
-        source: 'siteledger_verified_backup',
+        plain_sha256: plainSha256,
+        enc_sha256: encryptedSha256,
+        sha256: plainSha256,
+        encrypted: 'aes-256-gcm',
+        app_id: GK_CMS_APP_FINGERPRINT,
+        schema_version: String(schemaVer),
+        source: 'siteledger_verified_encrypted_backup',
       },
     });
 
-    const sizeMatches = uploaded.size === buf.length;
-    const md5Matches = Boolean(uploaded.md5Checksum) && uploaded.md5Checksum.toLowerCase() === localMd5.toLowerCase();
+    const sizeMatches = uploaded.size === encryptedBuffer.length;
+    const md5Matches = Boolean(uploaded.md5Checksum) && uploaded.md5Checksum.toLowerCase() === uploadMd5.toLowerCase();
     if (!sizeMatches || (uploaded.md5Checksum && !md5Matches)) {
       throw new Error(
-        `Uploaded Drive file verification mismatch (size ${uploaded.size}/${buf.length}, md5 match=${md5Matches})`
+        `Uploaded encrypted Drive backup verification mismatch (size ${uploaded.size}/${encryptedBuffer.length}, md5 match=${md5Matches})`
       );
     }
 
@@ -971,10 +994,17 @@ export async function uploadLocalBackupToGoogleDrive(
       remote_provider: 'google_drive',
       remote_file_id: uploaded.id,
       remote_folder_id: dbFolderId,
-      remote_md5: uploaded.md5Checksum || localMd5,
+      remote_md5: uploaded.md5Checksum || uploadMd5,
       remote_uploaded_at: new Date().toISOString(),
       remote_error: '',
     });
+    try {
+      db.prepare(
+        `UPDATE backup_manifest SET is_encrypted = 1, encryption_algo = 'aes-256-gcm', app_fingerprint = ? WHERE filename = ?`
+      ).run(GK_CMS_APP_FINGERPRINT, clean);
+    } catch {
+      // non-fatal
+    }
 
     await uploadSanitizedManifestToDrive(auth.accessToken, folders.manifests_folder_id!);
 
@@ -983,8 +1013,8 @@ export async function uploadLocalBackupToGoogleDrive(
       folder_id: dbFolderId,
       checksum_verified: md5Matches || sizeMatches,
       already_uploaded: false,
-      size_bytes: buf.length,
-      md5_checksum: uploaded.md5Checksum || localMd5,
+      size_bytes: encryptedBuffer.length,
+      md5_checksum: uploaded.md5Checksum || uploadMd5,
     };
   } catch (err) {
     if (err instanceof DriveApiHttpError && err.status === 401 && auth.adminUserId) {
@@ -1036,18 +1066,23 @@ export async function syncUploadedDocumentsToGoogleDrive(
 
   const rows = db
     .prepare(
-      `SELECT id, original_name, storage_name, mime_type, drive_file_id, drive_md5
-       FROM files
-       WHERE COALESCE(is_deleted, 0) = 0
-       ORDER BY uploaded_at DESC`
+      `SELECT f.id, f.original_name, f.storage_name, f.mime_type, f.module,
+              f.drive_file_id, f.drive_md5,
+              COALESCE(l.name, 'Head Office') as location_name
+       FROM files f
+       LEFT JOIN locations l ON l.id = f.location_id
+       WHERE COALESCE(f.is_deleted, 0) = 0
+       ORDER BY f.uploaded_at DESC`
     )
     .all() as Array<{
     id: string;
     original_name: string;
     storage_name: string;
     mime_type: string;
+    module: string;
     drive_file_id: string;
     drive_md5: string;
+    location_name: string;
   }>;
 
   let alreadySynced = 0;
@@ -1058,6 +1093,39 @@ export async function syncUploadedDocumentsToGoogleDrive(
   const updateStmt = db.prepare(
     `UPDATE files SET drive_file_id = ?, drive_md5 = ?, drive_synced_at = ?, drive_sync_status = ? WHERE id = ?`
   );
+  const upsertMappingStmt = db.prepare(
+    `INSERT INTO drive_file_mappings (file_id, drive_file_id, drive_folder_path, sha256, md5, size_bytes, verified, synced_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+     ON CONFLICT(file_id) DO UPDATE SET
+       drive_file_id = excluded.drive_file_id,
+       drive_folder_path = excluded.drive_folder_path,
+       sha256 = excluded.sha256,
+       md5 = excluded.md5,
+       size_bytes = excluded.size_bytes,
+       verified = 1,
+       synced_at = excluded.synced_at,
+       updated_at = excluded.updated_at`
+  );
+
+  // Cache organized folder IDs: Uploaded Documents / <Location> / <Category>
+  const folderCache = new Map<string, string>();
+  const resolveOrganizedFolder = async (locationName: string, moduleName: string): Promise<{ folderId: string; folderPath: string }> => {
+    const cleanLoc = (locationName || 'Head Office').replace(/[/\\:*?"<>|]/g, '_').trim().slice(0, 60) || 'Head Office';
+    const cleanCat = (moduleName || 'general').replace(/[/\\:*?"<>|]/g, '_').trim().slice(0, 48) || 'general';
+    const cacheKey = `${cleanLoc}::${cleanCat}`;
+    const existing = folderCache.get(cacheKey);
+    if (existing) {
+      return { folderId: existing, folderPath: `${DRIVE_SUBFOLDER_DOCS}/${cleanLoc}/${cleanCat}` };
+    }
+    let locFolderId = folderCache.get(`LOC::${cleanLoc}`);
+    if (!locFolderId) {
+      locFolderId = await findOrCreateFolder(auth.accessToken, cleanLoc, docsFolderId);
+      folderCache.set(`LOC::${cleanLoc}`, locFolderId);
+    }
+    const catFolderId = await findOrCreateFolder(auth.accessToken, cleanCat, locFolderId);
+    folderCache.set(cacheKey, catFolderId);
+    return { folderId: catFolderId, folderPath: `${DRIVE_SUBFOLDER_DOCS}/${cleanLoc}/${cleanCat}` };
+  };
 
   for (const row of rows) {
     const cleanStorage = path.basename(row.storage_name || '');
@@ -1080,26 +1148,54 @@ export async function syncUploadedDocumentsToGoogleDrive(
 
     const buf = fs.readFileSync(diskPath);
     const md5 = crypto.createHash('md5').update(buf).digest('hex');
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
 
     if (row.drive_file_id && row.drive_md5 && row.drive_md5.toLowerCase() === md5.toLowerCase()) {
       alreadySynced++;
+      try {
+        const nowIso = new Date().toISOString();
+        upsertMappingStmt.run(
+          row.id,
+          row.drive_file_id,
+          `${DRIVE_SUBFOLDER_DOCS}/${row.location_name || 'Head Office'}/${row.module || 'general'}`,
+          sha256,
+          md5,
+          buf.length,
+          nowIso,
+          nowIso
+        );
+      } catch {
+        // non-fatal
+      }
       continue;
     }
 
     try {
+      const { folderId: targetFolderId, folderPath } = await resolveOrganizedFolder(row.location_name, row.module);
       const safeName = `${row.id.slice(0, 8)}_${row.original_name.replace(/[^\w.\- ()]/g, '_')}`;
       const uploaded = await uploadBufferToDrive({
         accessToken: auth.accessToken,
-        folderId: docsFolderId,
+        folderId: targetFolderId,
         fileName: safeName,
         mimeType: row.mime_type || 'application/octet-stream',
         buffer: buf,
         appProperties: {
           siteledger_file_id: row.id,
+          app_id: GK_CMS_APP_FINGERPRINT,
+          sha256,
           original_name: row.original_name.slice(0, 100),
         },
       });
-      updateStmt.run(uploaded.id, uploaded.md5Checksum || md5, new Date().toISOString(), 'synced', row.id);
+      // Verify upload size & checksum before recording verified mapping (never mark verified blindly)
+      if (uploaded.size > 0 && uploaded.size !== buf.length) {
+        throw new Error(`Drive upload size mismatch (${uploaded.size}/${buf.length} bytes)`);
+      }
+      if (uploaded.md5Checksum && uploaded.md5Checksum.toLowerCase() !== md5.toLowerCase()) {
+        throw new Error('Drive upload MD5 checksum mismatch');
+      }
+      const nowIso = new Date().toISOString();
+      updateStmt.run(uploaded.id, uploaded.md5Checksum || md5, nowIso, 'synced', row.id);
+      upsertMappingStmt.run(row.id, uploaded.id, folderPath, sha256, uploaded.md5Checksum || md5, buf.length, nowIso, nowIso);
       newlyUploaded++;
     } catch (err) {
       failed++;
@@ -1163,12 +1259,17 @@ export async function testRestoreFromGoogleDrive(
   if (!auth) {
     throw new Error('Google Drive is not connected');
   }
-  const { name, buffer } = await downloadDriveFileBuffer(auth.accessToken, driveFileId);
-  const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+  const { name, buffer: rawBuffer } = await downloadDriveFileBuffer(auth.accessToken, driveFileId);
+  let plainBuffer = rawBuffer;
+  if (isEncryptedBackupBuffer(rawBuffer)) {
+    const decrypted = decryptBackupBuffer(rawBuffer);
+    plainBuffer = decrypted.plainBuffer;
+  }
+  const sha256 = crypto.createHash('sha256').update(plainBuffer).digest('hex');
   const tmpPath = path.join(os.tmpdir(), `siteledger_drive_test_${crypto.randomBytes(8).toString('hex')}.db`);
 
   try {
-    fs.writeFileSync(tmpPath, buffer);
+    fs.writeFileSync(tmpPath, plainBuffer);
     const warnings: string[] = [];
     const testDb = new Database(tmpPath, { readonly: true });
     let integrity = 'error';
@@ -1217,7 +1318,7 @@ export async function testRestoreFromGoogleDrive(
     try {
       db.prepare(
         `UPDATE backup_manifest SET last_restore_tested_at = ?, last_restore_test_status = ? WHERE filename = ? OR remote_file_id = ?`
-      ).run(testedAt, passed ? 'passed' : 'warning', name, driveFileId);
+      ).run(testedAt, passed ? 'passed' : 'warning', name.replace(/\.gkenc$/i, ''), driveFileId);
     } catch {
       // non-fatal
     }
@@ -1227,7 +1328,7 @@ export async function testRestoreFromGoogleDrive(
       passed,
       integrity,
       sha256,
-      size_bytes: buffer.length,
+      size_bytes: plainBuffer.length,
       active_admin_count: activeAdminCount,
       table_count: tableCount,
       total_rows: totalRows,
@@ -1253,5 +1354,6 @@ export async function safeRestoreFromGoogleDrive(
     throw new Error('Google Drive is not connected');
   }
   const { name, buffer } = await downloadDriveFileBuffer(auth.accessToken, driveFileId);
-  return importAndRestoreSqliteBackupBuffer(buffer, name.endsWith('.db') ? name : `${name}.db`);
+  const normalizedName = name.endsWith('.db') || name.endsWith('.gkenc') ? name : `${name}.db`;
+  return importAndRestoreSqliteBackupBuffer(buffer, normalizedName);
 }
