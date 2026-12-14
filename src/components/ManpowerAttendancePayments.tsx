@@ -1,9 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Plus, Pencil, Check, Upload, MessageSquare, Send, ShieldCheck, ArrowRight, AlertTriangle, Clock, CheckCircle2, Landmark, Copy, Trash2, ScanText, Fingerprint, FileCheck2 } from 'lucide-react';
+import { Plus, Pencil, Check, Upload, MessageSquare, Send, ShieldCheck, ArrowRight, ArrowLeftRight, AlertTriangle, Clock, CheckCircle2, Landmark, Copy, Trash2, ScanText, Fingerprint, GitMerge, History, Loader2 } from 'lucide-react';
 import { apiFetch, computeClearFields, isSupervisorUser, type AuthUser } from '../lib/api';
 import { useActiveWorkOrder } from '../lib/workOrderContext';
 import { WorkerBankDetailsPanel } from './WorkerBankAccountsModule';
-import { WorkerGatePassPanel } from './WorkerGatePassPanel';
 import { WorkerDocumentAiModal } from './WorkerDocumentAiModal';
 import {
   PunchingMachineWorkersPanel,
@@ -81,6 +80,63 @@ interface WorkerRow {
   doc_count: number;
 }
 
+interface DuplicateMatchInfo {
+  worker_id: number;
+  staff_code: string;
+  name: string;
+  father_name: string;
+  date_of_birth: string;
+  mobile: string;
+  designation?: string;
+  location_name: string;
+  work_order_number: string | null;
+  match_type: 'POSSIBLE_DUPLICATE' | 'VERIFY_WORKER_DETAILS';
+  warning_label: string;
+  reason: string;
+}
+
+interface DuplicateWorkerBriefUI {
+  id: number;
+  staff_code: string;
+  name: string;
+  father_name: string;
+  date_of_birth: string;
+  mobile: string;
+  designation?: string;
+  location_name: string;
+  work_order_number: string | null;
+  is_active: number;
+  attendance_count?: number;
+  payment_count?: number;
+  document_count?: number;
+  has_bank_account?: boolean;
+}
+
+interface DuplicateScanPair {
+  pair_key: string;
+  worker_a: DuplicateWorkerBriefUI;
+  worker_b: DuplicateWorkerBriefUI;
+  match_type: 'POSSIBLE_DUPLICATE' | 'VERIFY_WORKER_DETAILS';
+  warning_label: string;
+  reason: string;
+  status: 'Pending' | 'Approved' | 'Ignored';
+  review_status: 'Pending' | 'Approved' | 'Ignored' | 'Confirmed Same Person' | 'Confirmed Different People';
+  review_notes: string;
+  reviewed_by_name: string;
+  reviewed_at: string | null;
+}
+
+interface DuplicateNameGroupUI {
+  normalized_name: string;
+  display_name: string;
+  workers: DuplicateWorkerBriefUI[];
+  pairs: DuplicateScanPair[];
+  pending_pair_count: number;
+  approved_pair_count: number;
+  ignored_pair_count: number;
+  recommended_master_id: number;
+}
+
 interface BulkPreviewRow {
   row_number: number;
   name: string;
@@ -103,8 +159,21 @@ interface BulkPreviewRow {
   gate_pass_company: string;
   gate_pass_expiry: string;
   is_duplicate: boolean;
+  duplicate_status?: 'NONE' | 'POSSIBLE_DUPLICATE' | 'VERIFY_WORKER_DETAILS';
+  warning_label?: string | null;
   duplicate_reason: string;
+  matched_workers?: Array<{
+    worker_id: number;
+    staff_code: string;
+    name: string;
+    date_of_birth: string;
+    mobile: string;
+    location_name: string;
+  }>;
   existing_worker_id: number | null;
+  existing_dob?: string;
+  existing_mobile?: string;
+  confirm_save_new?: boolean;
 }
 
 interface WorkerCorrectionRow {
@@ -136,12 +205,231 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
   const [removeTarget, setRemoveTarget] = useState<WorkerRow | null>(null);
   const [removeReason, setRemoveReason] = useState('');
   const [removingWorker, setRemovingWorker] = useState(false);
-  const [profileTab, setProfileTab] = useState<'profile' | 'bank' | 'gatepass'>('profile');
+  const [profileTab, setProfileTab] = useState<'profile' | 'bank'>('profile');
   const [aiDocOpen, setAiDocOpen] = useState(false);
   const [aiPreselectedWorker, setAiPreselectedWorker] = useState<{ id: number; staff_code?: string; name: string } | null>(null);
   const [machineWorkersOpen, setMachineWorkersOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<QuickRenameTarget | null>(null);
   const canAccessBankDetails = !isSupervisorUser(user) && (user.role === 'admin' || user.role === 'manager');
+
+  const canReviewDuplicates =
+    user.role === 'admin' || (user.role === 'manager' && /\bhr\b/i.test(user.sub_role || ''));
+  const canManageDuplicates = user.role === 'admin';
+  const [dupWarning, setDupWarning] = useState<{
+    status: string;
+    warning_label: string;
+    message: string;
+    matches: DuplicateMatchInfo[];
+  } | null>(null);
+  const [liveDupMatches, setLiveDupMatches] = useState<DuplicateMatchInfo[]>([]);
+  const [liveDupChecking, setLiveDupChecking] = useState(false);
+  const [savingWorker, setSavingWorker] = useState(false);
+
+  // Duplicate Management modal state (Pending / Ignored / Merged)
+  const [dupReviewOpen, setDupReviewOpen] = useState(false);
+  const [dupScanLoading, setDupScanLoading] = useState(false);
+  const [dupScanPairs, setDupScanPairs] = useState<DuplicateScanPair[]>([]);
+  const [dupScanGroups, setDupScanGroups] = useState<DuplicateNameGroupUI[]>([]);
+  const [groupMasterChoice, setGroupMasterChoice] = useState<Record<string, number>>({});
+  const [groupMergeSelected, setGroupMergeSelected] = useState<Record<string, number[]>>({});
+  const [dupSummary, setDupSummary] = useState({
+    total_pairs: 0,
+    total_groups: 0,
+    possible_duplicates: 0,
+    verify_details: 0,
+    pending_review: 0,
+    approved_pairs: 0,
+    ignored_pairs: 0,
+    merged_records: 0,
+  });
+  const [dupNotes, setDupNotes] = useState<Record<string, string>>({});
+  const [dupActionBusy, setDupActionBusy] = useState<string | null>(null);
+  const [dupModalTab, setDupModalTab] = useState<'pending' | 'approved' | 'ignored' | 'merged'>('pending');
+  const [recoveringMergeId, setRecoveringMergeId] = useState<number | null>(null);
+  const [mergeHistory, setMergeHistory] = useState<
+    Array<{
+      id: number;
+      primary_worker_id: number;
+      primary_staff_code: string;
+      primary_name: string;
+      duplicate_worker_id: number;
+      duplicate_staff_code: string;
+      duplicate_name: string;
+      match_type: string;
+      verification_notes: string;
+      filled_fields_json: string;
+      transfer_summary_json: string;
+      pre_merge_backup_filename?: string;
+      merge_batch_id?: string;
+      merged_by_name: string;
+      merged_at: string;
+      recovered_at?: string | null;
+      recovered_by_name?: string;
+    }>
+  >([]);
+  const [mergeHistoryLoading, setMergeHistoryLoading] = useState(false);
+
+  // Two-Step Verify & Merge Modal State (supports 1 or multiple duplicate records into chosen Master Worker ID)
+  const [mergeOpen, setMergeOpen] = useState(false);
+  const [mergeLoading, setMergeLoading] = useState(false);
+  const [mergeExecuting, setMergeExecuting] = useState(false);
+  const [mergeError, setMergeError] = useState('');
+  const [mergeVerifiedChecked, setMergeVerifiedChecked] = useState(false);
+  const [mergeNotes, setMergeNotes] = useState('');
+  const [mergePreview, setMergePreview] = useState<{
+    primary_worker: {
+      id: number;
+      staff_code: string;
+      name: string;
+      father_name: string;
+      date_of_birth: string;
+      mobile: string;
+      designation: string;
+      daily_wage: number;
+      location_name: string;
+      work_order_number: string | null;
+      aadhaar_masked: string;
+      pan_number: string;
+      uan_number: string;
+      esic_ip_number: string;
+      is_active: number;
+      bank_account: {
+        id: number;
+        record_code: string;
+        bank_name: string;
+        ifsc_code: string;
+        branch_name: string;
+        account_number_masked: string;
+        verification_status: string;
+      } | null;
+      counts: {
+        attendance: number;
+        labour_payments: number;
+        labour_payments_total: number;
+        advances?: number;
+        advances_total?: number;
+        documents: number;
+        leaves: number;
+        gate_passes: number;
+        payroll_items: number;
+        deductions: number;
+        biometric_mappings: number;
+        selfie_punches: number;
+        files: number;
+        total_linked: number;
+      };
+    };
+    duplicate_worker: {
+      id: number;
+      staff_code: string;
+      name: string;
+      father_name: string;
+      date_of_birth: string;
+      mobile: string;
+      designation: string;
+      daily_wage: number;
+      location_name: string;
+      work_order_number: string | null;
+      aadhaar_masked: string;
+      pan_number: string;
+      uan_number: string;
+      esic_ip_number: string;
+      is_active: number;
+      bank_account: {
+        id: number;
+        record_code: string;
+        bank_name: string;
+        ifsc_code: string;
+        branch_name: string;
+        account_number_masked: string;
+        verification_status: string;
+      } | null;
+      counts: {
+        attendance: number;
+        labour_payments: number;
+        labour_payments_total: number;
+        advances?: number;
+        advances_total?: number;
+        documents: number;
+        leaves: number;
+        gate_passes: number;
+        payroll_items: number;
+        deductions: number;
+        biometric_mappings: number;
+        selfie_punches: number;
+        files: number;
+        total_linked: number;
+      };
+    };
+    duplicate_workers?: Array<{
+      id: number;
+      staff_code: string;
+      name: string;
+      father_name: string;
+      date_of_birth: string;
+      mobile: string;
+      designation: string;
+      daily_wage: number;
+      location_name: string;
+      work_order_number: string | null;
+      aadhaar_masked: string;
+      pan_number: string;
+      uan_number: string;
+      esic_ip_number: string;
+      is_active: number;
+      bank_account: {
+        id: number;
+        record_code: string;
+        bank_name: string;
+        ifsc_code: string;
+        branch_name: string;
+        account_number_masked: string;
+        verification_status: string;
+      } | null;
+      counts: {
+        attendance: number;
+        labour_payments: number;
+        labour_payments_total: number;
+        advances?: number;
+        advances_total?: number;
+        documents: number;
+        leaves: number;
+        gate_passes: number;
+        payroll_items: number;
+        deductions: number;
+        biometric_mappings: number;
+        selfie_punches: number;
+        files: number;
+        total_linked: number;
+      };
+    }>;
+    recommended_primary_id: number;
+    match_type: string;
+    warning_label: string;
+    match_reason: string;
+    matched_fields: string[];
+    differing_fields: string[];
+    fields_to_backfill: Array<{ field: string; label: string; value: string; source_staff_code?: string }>;
+    transfer_plan: {
+      attendance_to_move: number;
+      attendance_date_conflicts: number;
+      labour_payments_to_move: number;
+      labour_payments_duplicate_excluded?: number;
+      advances_to_move?: number;
+      documents_to_move: number;
+      leaves_to_move: number;
+      gate_passes_to_move: number;
+      payroll_items_to_move: number;
+      payroll_run_conflicts: number;
+      deductions_to_move: number;
+      biometric_mappings_to_move: number;
+      selfie_punches_to_move: number;
+      files_to_move: number;
+      bank_account_action: string;
+      bank_account_note: string;
+    };
+    warnings: string[];
+  } | null>(null);
 
   // Bulk Excel/CSV worker master import state
   const [bulkOpen, setBulkOpen] = useState(false);
@@ -154,7 +442,14 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
     filename: string;
     validRows: BulkPreviewRow[];
     errorRows: Array<{ row_number: number; name: string; mobile: string; errors: string[] }>;
-    stats: { total_parsed: number; new_workers: number; duplicate_workers: number; invalid_rows: number };
+    stats: {
+      total_parsed: number;
+      new_workers: number;
+      duplicate_workers: number;
+      possible_duplicates?: number;
+      verify_details?: number;
+      invalid_rows: number;
+    };
   } | null>(null);
 
   // Worker Correction Requests modal state
@@ -187,10 +482,6 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
     pmsby_enrolled: false,
     pf_applicable: true,
     esi_applicable: true,
-    gate_pass_number: '',
-    gate_pass_company: '',
-    gate_pass_expiry: '',
-    gate_pass_status: 'Pending',
     is_active: true,
   });
 
@@ -221,13 +512,283 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
     }
   }
 
+  async function loadDuplicateScan() {
+    setDupScanLoading(true);
+    try {
+      const res = await apiFetch<{
+        pairs: DuplicateScanPair[];
+        groups: DuplicateNameGroupUI[];
+        summary: {
+          total_pairs: number;
+          total_groups: number;
+          possible_duplicates: number;
+          verify_details: number;
+          pending_review: number;
+          approved_pairs?: number;
+          ignored_pairs: number;
+          merged_records: number;
+        };
+      }>('/api/workers/duplicate-scan');
+      const pairs = res.pairs || [];
+      const groups = res.groups || [];
+      setDupScanPairs(pairs);
+      setDupScanGroups(groups);
+      setGroupMasterChoice((prev) => {
+        const next = { ...prev };
+        for (const g of groups) {
+          const validIds = new Set(g.workers.map((w) => w.id));
+          if (!next[g.normalized_name] || !validIds.has(next[g.normalized_name])) {
+            next[g.normalized_name] = g.recommended_master_id;
+          }
+        }
+        return next;
+      });
+      setGroupMergeSelected((prev) => {
+        const next = { ...prev };
+        for (const g of groups) {
+          const masterId = groupMasterChoice[g.normalized_name] && g.workers.some((w) => w.id === groupMasterChoice[g.normalized_name])
+            ? groupMasterChoice[g.normalized_name]
+            : g.recommended_master_id;
+          const validIds = new Set(g.workers.map((w) => w.id).filter((id) => id !== masterId));
+          const existing = (prev[g.normalized_name] || []).filter((id) => validIds.has(id));
+          next[g.normalized_name] = existing.length > 0 ? existing : Array.from(validIds);
+        }
+        return next;
+      });
+      setDupSummary(
+        res.summary
+          ? { ...res.summary, approved_pairs: res.summary.approved_pairs ?? 0 }
+          : {
+              total_pairs: 0,
+              total_groups: 0,
+              possible_duplicates: 0,
+              verify_details: 0,
+              pending_review: 0,
+              approved_pairs: 0,
+              ignored_pairs: 0,
+              merged_records: 0,
+            }
+      );
+    } catch {
+      // Ignore if restricted
+    } finally {
+      setDupScanLoading(false);
+    }
+  }
+
+  async function handleSaveDuplicateDecision(
+    pair: DuplicateScanPair,
+    reviewStatus: 'Approved' | 'Ignored' | 'Pending'
+  ) {
+    if (!canManageDuplicates) {
+      setError('Only an authorized Admin can Approve, Ignore, or reverse duplicate manpower decisions.');
+      return;
+    }
+    setDupActionBusy(pair.pair_key);
+    setError('');
+    try {
+      await apiFetch('/api/workers/duplicate-reviews', {
+        method: 'POST',
+        body: {
+          worker_a_id: pair.worker_a.id,
+          worker_b_id: pair.worker_b.id,
+          review_status: reviewStatus,
+          review_notes: dupNotes[pair.pair_key] ?? pair.review_notes ?? '',
+        },
+      });
+      setSuccess(
+        reviewStatus === 'Approved'
+          ? `Approved duplicate-name pair ${pair.worker_a.staff_code} & ${pair.worker_b.staff_code} as separate valid workers. Both unique Worker IDs remain active and unchanged.`
+          : reviewStatus === 'Ignored'
+          ? `Ignored duplicate warning for pair ${pair.worker_a.staff_code} & ${pair.worker_b.staff_code}. Both records remain completely separate and unchanged.`
+          : `Reversed decision for pair ${pair.worker_a.staff_code} & ${pair.worker_b.staff_code} — pair returned to Pending Admin review.`
+      );
+      await loadDuplicateScan();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to save duplicate decision');
+    } finally {
+      setDupActionBusy(null);
+    }
+  }
+
+  async function loadMergeHistory() {
+    if (!canReviewDuplicates) return;
+    setMergeHistoryLoading(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        history: typeof mergeHistory;
+      }>('/api/workers/merge-history');
+      setMergeHistory(Array.isArray(res.history) ? res.history : []);
+    } catch {
+      setMergeHistory([]);
+    } finally {
+      setMergeHistoryLoading(false);
+    }
+  }
+
+  async function openVerifyMergeModal(
+    masterId: number,
+    duplicateIds: number | number[],
+    initialNotes = ''
+  ) {
+    if (!canManageDuplicates) {
+      setError('Only an authorized Admin can merge duplicate manpower records.');
+      return;
+    }
+    const dupIdList = Array.isArray(duplicateIds) ? duplicateIds : [duplicateIds];
+    if (dupIdList.length === 0) {
+      setError('Select at least one duplicate worker record to merge into the Master Worker ID.');
+      return;
+    }
+    setMergeOpen(true);
+    setMergeError('');
+    setMergeVerifiedChecked(false);
+    setMergeNotes(initialNotes);
+    setMergeLoading(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; preview: NonNullable<typeof mergePreview> }>(
+        '/api/workers/merge-preview',
+        {
+          method: 'POST',
+          body: { primary_worker_id: masterId, duplicate_worker_ids: dupIdList },
+        }
+      );
+      setMergePreview(res.preview);
+    } catch (err: unknown) {
+      setMergeError(err instanceof Error ? err.message : 'Unable to load merge summary preview');
+      setMergePreview(null);
+    } finally {
+      setMergeLoading(false);
+    }
+  }
+
+  async function handleSelectMasterInPreview(newMasterId: number) {
+    if (!mergePreview) return;
+    const allIds = [
+      mergePreview.primary_worker.id,
+      ...(mergePreview.duplicate_workers || [mergePreview.duplicate_worker]).map((d) => d.id),
+    ];
+    const nextDupIds = allIds.filter((id) => id !== newMasterId);
+    if (nextDupIds.length === 0) return;
+    setMergeLoading(true);
+    setMergeError('');
+    setMergeVerifiedChecked(false);
+    try {
+      const res = await apiFetch<{ ok: boolean; preview: NonNullable<typeof mergePreview> }>(
+        '/api/workers/merge-preview',
+        {
+          method: 'POST',
+          body: {
+            primary_worker_id: newMasterId,
+            duplicate_worker_ids: nextDupIds,
+          },
+        }
+      );
+      setMergePreview(res.preview);
+    } catch (err: unknown) {
+      setMergeError(err instanceof Error ? err.message : 'Unable to change Master Worker ID');
+    } finally {
+      setMergeLoading(false);
+    }
+  }
+
+  async function handleExecuteVerifiedMerge() {
+    if (!mergePreview) return;
+    if (!mergeVerifiedChecked) {
+      setMergeError('Please check the final confirmation box before executing the merge.');
+      return;
+    }
+    const dupList = mergePreview.duplicate_workers || [mergePreview.duplicate_worker];
+    setMergeExecuting(true);
+    setMergeError('');
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string }>('/api/workers/merge', {
+        method: 'POST',
+        body: {
+          primary_worker_id: mergePreview.primary_worker.id,
+          duplicate_worker_ids: dupList.map((d) => d.id),
+          verified_same_person: true,
+          verification_notes: mergeNotes.trim(),
+        },
+      });
+      setSuccess(res.message || 'Merged selected duplicate record(s) into Master Worker ID safely.');
+      setMergeOpen(false);
+      setMergePreview(null);
+      setMergeVerifiedChecked(false);
+      await Promise.all([loadAll(), loadDuplicateScan(), loadMergeHistory()]);
+    } catch (err: unknown) {
+      setMergeError(err instanceof Error ? err.message : 'Merge failed safely — no records were modified.');
+    } finally {
+      setMergeExecuting(false);
+    }
+  }
+
+  async function handleRecoverMergedRecord(mergeId: number, dupLabel: string) {
+    if (!canManageDuplicates) return;
+    setRecoveringMergeId(mergeId);
+    setError('');
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string }>(
+        `/api/workers/merge-history/${mergeId}/recover`,
+        { method: 'POST', body: {} }
+      );
+      setSuccess(res.message || `Recovered ${dupLabel} back to active manpower.`);
+      await Promise.all([loadAll(), loadDuplicateScan(), loadMergeHistory()]);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to recover merged worker record');
+    } finally {
+      setRecoveringMergeId(null);
+    }
+  }
+
+  // Live Name-Only Duplicate Check while entering/editing a worker name in manual entry form
+  useEffect(() => {
+    if (!modalOpen || profileTab !== 'profile') {
+      setLiveDupMatches([]);
+      return;
+    }
+    const trimmed = form.name.trim();
+    if (trimmed.length < 2) {
+      setLiveDupMatches([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setLiveDupChecking(true);
+      try {
+        const res = await apiFetch<{ status: string; matches: DuplicateMatchInfo[] }>('/api/workers/check-duplicate', {
+          method: 'POST',
+          body: {
+            name: trimmed,
+            exclude_worker_id: editing ? editing.id : null,
+          },
+        });
+        if (!cancelled) {
+          setLiveDupMatches(Array.isArray(res.matches) ? res.matches : []);
+        }
+      } catch {
+        if (!cancelled) setLiveDupMatches([]);
+      } finally {
+        if (!cancelled) setLiveDupChecking(false);
+      }
+    }, 350);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [modalOpen, profileTab, form.name, editing]);
+
   useEffect(() => {
     loadAll();
     loadCorrections();
+    loadDuplicateScan();
   }, [filterLoc]);
 
   function openCreate() {
     setEditing(null);
+    setDupWarning(null);
+    setLiveDupMatches([]);
     setProfileTab('profile');
     setForm({
       name: '',
@@ -260,17 +821,15 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
       pmsby_enrolled: false,
       pf_applicable: true,
       esi_applicable: true,
-      gate_pass_number: '',
-      gate_pass_company: '',
-      gate_pass_expiry: '',
-      gate_pass_status: 'Pending',
       is_active: true,
     });
     setModalOpen(true);
   }
 
-  function openEdit(w: WorkerRow, initialTab: 'profile' | 'bank' | 'gatepass' = 'profile') {
+  function openEdit(w: WorkerRow, initialTab: 'profile' | 'bank' = 'profile') {
     setEditing(w);
+    setDupWarning(null);
+    setLiveDupMatches([]);
     setProfileTab(canAccessBankDetails ? initialTab : 'profile');
     setForm({
       name: w.name,
@@ -297,10 +856,6 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
       pmsby_enrolled: Boolean(w.pmsby_enrolled),
       pf_applicable: w.pf_applicable !== 0,
       esi_applicable: w.esi_applicable !== 0,
-      gate_pass_number: w.gate_pass_number || '',
-      gate_pass_company: w.gate_pass_company || '',
-      gate_pass_expiry: w.gate_pass_expiry || '',
-      gate_pass_status: w.gate_pass_status || 'Pending',
       is_active: Boolean(w.is_active),
     });
     setModalOpen(true);
@@ -340,25 +895,30 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
     setBulkCommitting(true);
     setError('');
     try {
-      const res = await apiFetch<{ inserted: number; updated: number; skippedDuplicates: number }>(
-        '/api/workers/bulk-commit',
-        {
-          method: 'POST',
-          body: {
-            location_id: Number(bulkLocId),
-            contract_id: bulkConId ? Number(bulkConId) : null,
-            rows: bulkPreview.validRows,
-            allow_update_existing: allowUpdateExisting,
-          },
-        }
-      );
+      const res = await apiFetch<{
+        inserted: number;
+        updated: number;
+        skippedDuplicates: number;
+        flaggedDuplicateNames?: number;
+      }>('/api/workers/bulk-commit', {
+        method: 'POST',
+        body: {
+          location_id: Number(bulkLocId),
+          contract_id: bulkConId ? Number(bulkConId) : null,
+          rows: bulkPreview.validRows,
+          allow_update_existing: false,
+        },
+      });
+      const flagged = res.flaggedDuplicateNames || 0;
       setSuccess(
-        `Worker Master bulk import complete: ${res.inserted} new inserted, ${res.updated} updated, ${res.skippedDuplicates} duplicate(s) preserved untouched.`
+        flagged > 0
+          ? `Excel import complete: ${res.inserted} worker(s) added (${flagged} flagged with ⚠ Duplicate Name Found in Duplicate Management for Admin Merge/Ignore review). Existing records untouched.`
+          : `Excel import complete: ${res.inserted} new worker(s) inserted. Existing records preserved untouched.`
       );
       setBulkOpen(false);
       setBulkPreview(null);
       setAllowUpdateExisting(false);
-      await loadAll();
+      await Promise.all([loadAll(), loadDuplicateScan()]);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to commit bulk workers');
     } finally {
@@ -380,9 +940,13 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
     }
   }
 
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
+  async function submitWorkerRecord(
+    confirmDuplicateReview = false,
+    ignoreMatchWorkerIds: number[] = [],
+    approveMatchWorkerIds: number[] = []
+  ) {
     setError('');
+    setSavingWorker(true);
     try {
       const nextContractId = form.contract_id ? Number(form.contract_id) : null;
       const clear_fields = editing
@@ -397,8 +961,6 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
               'bank_ifsc',
               'uan_number',
               'esic_number',
-              'gate_pass_number',
-              'gate_pass_expiry',
               'emergency_contact',
               'address',
               'dob',
@@ -412,19 +974,58 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
         location_id: Number(form.location_id),
         contract_id: nextContractId,
         clear_fields,
+        confirm_duplicate_review: confirmDuplicateReview,
+        ignore_duplicate_worker_ids: ignoreMatchWorkerIds,
+        approve_duplicate_worker_ids: approveMatchWorkerIds,
       };
       if (editing) {
         await apiFetch(`/api/workers/${editing.id}`, { method: 'PUT', body: payload });
         setSuccess(`Updated worker profile for ${form.name}`);
       } else {
         await apiFetch('/api/workers', { method: 'POST', body: payload });
-        setSuccess(`Registered worker ${form.name} with unique Worker ID`);
+        setSuccess(
+          approveMatchWorkerIds.length > 0
+            ? `Admin approved & saved ${form.name} as a separate valid worker with its own unique Worker ID.`
+            : ignoreMatchWorkerIds.length > 0
+            ? `Saved ${form.name} as a separate Worker ID and marked the selected duplicate warning as Ignored.`
+            : confirmDuplicateReview
+            ? `Saved ${form.name} as a separate Worker ID. Flagged as Pending in Duplicate Management for Admin Approve / Merge / Ignore review.`
+            : `Registered worker ${form.name} with unique Worker ID`
+        );
       }
+      setDupWarning(null);
+      setLiveDupMatches([]);
       setModalOpen(false);
-      await loadAll();
+      await Promise.all([loadAll(), loadDuplicateScan()]);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to save worker');
+      const errWithPayload = err as Error & {
+        payload?: {
+          requires_confirmation?: boolean;
+          duplicate_status?: string;
+          warning_label?: string;
+          duplicate_matches?: DuplicateMatchInfo[];
+        };
+      };
+      if (errWithPayload?.payload?.requires_confirmation && Array.isArray(errWithPayload.payload.duplicate_matches)) {
+        setDupWarning({
+          status: errWithPayload.payload.duplicate_status || 'DUPLICATE_NAME_FOUND',
+          warning_label: errWithPayload.payload.warning_label || '⚠ Duplicate Name Found',
+          message:
+            errWithPayload.message ||
+            '⚠ Duplicate Name Found — an existing worker already has this exact name. Admin must choose Merge or Ignore.',
+          matches: errWithPayload.payload.duplicate_matches,
+        });
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to save worker');
+      }
+    } finally {
+      setSavingWorker(false);
     }
+  }
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    await submitWorkerRecord(false);
   }
 
   async function confirmRemoveWorker(e: React.FormEvent) {
@@ -458,7 +1059,7 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
     <div className="space-y-5">
       <SectionHeader
         title="Manpower & Worker Registry"
-        subtitle="Manage workers with auto-generated Worker IDs, daily wages (INR), masked Aadhaar status, Gate Pass validity, and assigned site/contract."
+        subtitle="Manage workers with auto-generated Worker IDs, daily wages (INR), masked Aadhaar status, KYC compliance, and assigned site/contract."
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <select
@@ -499,7 +1100,6 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                     'UAN',
                     'ESIC IP',
                     'PAN',
-                    'Gate Pass',
                     'Status',
                   ],
                   rows: workers.map((w) => [
@@ -516,7 +1116,6 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                     w.uan_number || '',
                     w.esic_ip_number || '',
                     w.pan_number || '',
-                    w.gate_pass_number || '',
                     w.is_active ? 'Active' : 'Inactive',
                   ]),
                   pdfColumns: ['Worker ID', 'Name', 'Designation', 'Skill', 'Mobile', 'Location', 'Daily Wage', 'UAN', 'Status'],
@@ -547,6 +1146,24 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
             >
               <Upload className="w-4 h-4" />
               Bulk Excel Import
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDupModalTab('pending');
+                void loadDuplicateScan();
+                void loadMergeHistory();
+                setDupReviewOpen(true);
+              }}
+              className={`inline-flex items-center justify-center gap-2 px-3.5 py-2 text-sm font-medium rounded-md border transition-colors ${
+                dupSummary.pending_review > 0
+                  ? 'text-amber-900 bg-amber-50 hover:bg-amber-100 border-amber-300'
+                  : 'text-slate-700 bg-white hover:bg-slate-50 border-slate-300'
+              }`}
+              title="Duplicate Management — Review Pending, Ignored, and Merged same-name manpower records"
+            >
+              <AlertTriangle className="w-4 h-4" />
+              Duplicate Management ({dupSummary.pending_review})
             </button>
             <button
               type="button"
@@ -597,7 +1214,7 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
       ) : workers.length === 0 ? (
         <EmptyState
           title="No workers registered yet"
-          description="Register painters, scaffolders, helpers, and manpower personnel to track Worker IDs, Gate Passes, attendance, wages, and KYC documents."
+          description="Register painters, scaffolders, helpers, and manpower personnel to track Worker IDs, attendance, wages, and KYC documents."
           actionLabel="Register First Worker"
           onAction={openCreate}
         />
@@ -609,7 +1226,7 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                 <th className="py-3 px-4">Worker ID &amp; Worker</th>
                 <th className="py-3 px-4">Mobile</th>
                 <th className="py-3 px-4">Location &amp; WO</th>
-                <th className="py-3 px-4">Aadhaar / Gate Pass</th>
+                <th className="py-3 px-4">Aadhaar Verification</th>
                 <th className="py-3 px-4">KYC &amp; Statutory (UAN/ESIC)</th>
                 <th className="py-3 px-4 text-right">Daily Wage</th>
                 <th className="py-3 px-4">Status</th>
@@ -642,10 +1259,6 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                     <div className="font-mono text-slate-700">
                       {w.aadhaar_masked || 'Aadhaar not set'} ({w.aadhaar_status || 'Pending'})
                     </div>
-                    <div className="text-slate-500">
-                      GP: {w.gate_pass_number || '—'}
-                      {w.gate_pass_expiry ? ` · Exp ${w.gate_pass_expiry}` : ''} ({w.gate_pass_status || 'Pending'})
-                    </div>
                   </td>
                   <td className="py-3 px-4 text-xs">
                     <div className="font-mono text-slate-700">
@@ -667,26 +1280,15 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                   <td className="py-3 px-4 text-right whitespace-nowrap">
                     <div className="inline-flex items-center justify-end gap-3">
                       {canAccessBankDetails && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => openEdit(w, 'gatepass')}
-                            className="inline-flex items-center gap-1 text-xs font-medium text-[#0B4EA2] hover:underline"
-                            title="Generate IOCL Gate Pass / Character & Antecedent Verification Form"
-                          >
-                            <FileCheck2 className="w-3.5 h-3.5" />
-                            Gate Pass
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openEdit(w, 'bank')}
-                            className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:underline"
-                            title="Manage encrypted Bank Account Details"
-                          >
-                            <Landmark className="w-3.5 h-3.5" />
-                            Bank
-                          </button>
-                        </>
+                        <button
+                          type="button"
+                          onClick={() => openEdit(w, 'bank')}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:underline"
+                          title="Manage encrypted Bank Account Details"
+                        >
+                          <Landmark className="w-3.5 h-3.5" />
+                          Bank
+                        </button>
                       )}
                       <button
                         type="button"
@@ -695,7 +1297,7 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                           setAiDocOpen(true);
                         }}
                         className="inline-flex items-center gap-1 text-xs font-medium text-indigo-700 hover:underline"
-                        title="Scan & attach KYC/Gate Pass/Passbook documents with AI"
+                        title="Scan & attach KYC / Passbook documents with AI"
                       >
                         <ScanText className="w-3.5 h-3.5" />
                         Scan Docs
@@ -754,7 +1356,7 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
         open={modalOpen}
         title={editing ? `Worker Profile — ${editing.name} (${editing.staff_code || `W-${editing.id}`})` : 'Register New Worker'}
         onClose={() => setModalOpen(false)}
-        maxWidth={profileTab === 'gatepass' ? 'max-w-5xl' : 'max-w-3xl'}
+        maxWidth="max-w-3xl"
       >
         {editing && canAccessBankDetails && (
           <div className="flex flex-wrap items-center gap-1 p-1 mb-4 bg-slate-100 rounded-md w-fit">
@@ -777,25 +1379,112 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
               <Landmark className="w-3.5 h-3.5" />
               Bank Details
             </button>
-            <button
-              type="button"
-              onClick={() => setProfileTab('gatepass')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded ${
-                profileTab === 'gatepass' ? 'bg-white text-[#0B4EA2] shadow-sm' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <FileCheck2 className="w-3.5 h-3.5" />
-              Gate Pass / Character Verification
-            </button>
           </div>
         )}
 
         {editing && canAccessBankDetails && profileTab === 'bank' ? (
           <WorkerBankDetailsPanel workerId={editing.id} user={user} onSaved={loadAll} />
-        ) : editing && canAccessBankDetails && profileTab === 'gatepass' ? (
-          <WorkerGatePassPanel workerId={editing.id} user={user} onSaved={loadAll} />
         ) : (
         <form onSubmit={handleSubmit} className="space-y-4">
+          {(dupWarning || liveDupMatches.length > 0) && (
+            <div className="p-4 rounded-md border bg-amber-50 border-amber-300 text-amber-950 space-y-3 text-xs">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2 font-bold text-sm text-amber-950">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700" />
+                  <span>⚠ Duplicate Name Found</span>
+                  {liveDupChecking && <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-700" />}
+                </div>
+                {dupWarning && (
+                  <button
+                    type="button"
+                    onClick={() => setDupWarning(null)}
+                    className="text-xs underline opacity-80 hover:opacity-100"
+                  >
+                    Dismiss
+                  </button>
+                )}
+              </div>
+              <p className="leading-relaxed">
+                {dupWarning?.message ||
+                  `⚠ Duplicate Name Found: ${(dupWarning?.matches || liveDupMatches).length} existing manpower record(s) already have this name (name-only check — shown even if DOB or mobile differs).`}
+              </p>
+              <div className="border border-amber-200 rounded bg-white overflow-x-auto">
+                <table className="w-full text-left border-collapse text-[11px]">
+                  <thead className="bg-amber-100/60 text-amber-950 border-b border-amber-200">
+                    <tr>
+                      <th className="py-1.5 px-2.5">Worker ID</th>
+                      <th className="py-1.5 px-2.5">Name</th>
+                      <th className="py-1.5 px-2.5">DOB</th>
+                      <th className="py-1.5 px-2.5">Mobile Number</th>
+                      <th className="py-1.5 px-2.5">Location</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-slate-800">
+                    {(dupWarning?.matches || liveDupMatches).map((m) => (
+                      <tr key={m.worker_id}>
+                        <td className="py-1.5 px-2.5 font-mono font-semibold text-[#0B4EA2]">
+                          {m.staff_code || `W-${m.worker_id}`}
+                        </td>
+                        <td className="py-1.5 px-2.5 font-semibold text-slate-900">{m.name}</td>
+                        <td className="py-1.5 px-2.5 font-mono">{m.date_of_birth || 'Not set'}</td>
+                        <td className="py-1.5 px-2.5 font-mono">{m.mobile || 'Not set'}</td>
+                        <td className="py-1.5 px-2.5">
+                          {m.location_name}
+                          {m.work_order_number ? ` (${m.work_order_number})` : ''}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {dupWarning && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-amber-200">
+                  <span className="text-[11px] text-amber-900">
+                    No automatic merging or deletion. Different mobile numbers or DOBs are not treated as proof of same person — Admin decides Approve Duplicate, Merge, or Ignore.
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {canManageDuplicates && !editing && dupWarning.matches.length >= 1 && (
+                      <button
+                        type="button"
+                        disabled={savingWorker}
+                        onClick={() =>
+                          submitWorkerRecord(
+                            true,
+                            [],
+                            dupWarning.matches.map((m) => m.worker_id)
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md disabled:opacity-50"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        Approve Duplicate &amp; Save Separate
+                      </button>
+                    )}
+                    {canManageDuplicates && !editing && dupWarning.matches.length === 1 && (
+                      <button
+                        type="button"
+                        disabled={savingWorker}
+                        onClick={() => submitWorkerRecord(true, [dupWarning.matches[0].worker_id], [])}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-md disabled:opacity-50"
+                      >
+                        Ignore Warning &amp; Save Separate
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={savingWorker}
+                      onClick={() => submitWorkerRecord(true, [], [])}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-md disabled:opacity-50"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      {savingWorker ? 'Saving...' : 'Save Separate (Flag for Admin Review)'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label className={labelCls}>Worker Full Name</label>
@@ -803,7 +1492,10 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                 type="text"
                 required
                 value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
+                onChange={(e) => {
+                  setForm({ ...form, name: e.target.value });
+                  if (dupWarning) setDupWarning(null);
+                }}
                 className={inputCls}
               />
             </div>
@@ -813,7 +1505,10 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                 type="tel"
                 required
                 value={form.mobile}
-                onChange={(e) => setForm({ ...form, mobile: e.target.value })}
+                onChange={(e) => {
+                  setForm({ ...form, mobile: e.target.value });
+                  if (dupWarning) setDupWarning(null);
+                }}
                 placeholder="+91 98XXXXXXXX"
                 className={inputCls}
               />
@@ -823,7 +1518,10 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
               <input
                 type="date"
                 value={form.date_of_birth}
-                onChange={(e) => setForm({ ...form, date_of_birth: e.target.value })}
+                onChange={(e) => {
+                  setForm({ ...form, date_of_birth: e.target.value });
+                  if (dupWarning) setDupWarning(null);
+                }}
                 className={inputCls}
               />
             </div>
@@ -963,9 +1661,9 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
             </div>
           </div>
 
-          {/* Aadhaar (Masked) & Gate Pass Section */}
+          {/* Aadhaar (Masked) Verification Section */}
           <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-md space-y-3">
-            <div className="text-xs font-semibold text-slate-800">Aadhaar (Masked) &amp; Gate Pass Verification</div>
+            <div className="text-xs font-semibold text-slate-800">Aadhaar (Masked) Verification</div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className={labelCls}>
@@ -992,48 +1690,6 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                   <option value="Rejected">Rejected</option>
                 </select>
               </div>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div>
-                <label className={labelCls}>Gate Pass #</label>
-                <input
-                  type="text"
-                  value={form.gate_pass_number}
-                  onChange={(e) => setForm({ ...form, gate_pass_number: e.target.value })}
-                  className={`${inputCls} font-mono`}
-                />
-              </div>
-              <div>
-                <label className={labelCls}>Issuing Company</label>
-                <input
-                  type="text"
-                  value={form.gate_pass_company}
-                  onChange={(e) => setForm({ ...form, gate_pass_company: e.target.value })}
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label className={labelCls}>Gate Pass Expiry</label>
-                <input
-                  type="date"
-                  value={form.gate_pass_expiry}
-                  onChange={(e) => setForm({ ...form, gate_pass_expiry: e.target.value })}
-                  className={inputCls}
-                />
-              </div>
-            </div>
-            <div>
-              <label className={labelCls}>Gate Pass Status</label>
-              <select
-                value={form.gate_pass_status}
-                onChange={(e) => setForm({ ...form, gate_pass_status: e.target.value })}
-                className={inputCls}
-              >
-                <option value="Pending">Pending</option>
-                <option value="Verified">Verified</option>
-                <option value="Expired">Expired</option>
-                <option value="Rejected">Rejected</option>
-              </select>
             </div>
           </div>
 
@@ -1161,8 +1817,8 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
             <button type="button" onClick={() => setModalOpen(false)} className={secondaryBtnCls}>
               Cancel
             </button>
-            <button type="submit" className={primaryBtnCls}>
-              {editing ? 'Update Worker' : 'Register Worker'}
+            <button type="submit" disabled={savingWorker} className={primaryBtnCls}>
+              {savingWorker ? 'Checking & Saving...' : editing ? 'Update Worker' : 'Register Worker'}
             </button>
           </div>
         </form>
@@ -1341,13 +1997,15 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                   <div className="text-emerald-700">New Workers Ready</div>
                   <div className="text-base font-mono font-semibold text-emerald-900">{bulkPreview.stats.new_workers}</div>
                 </div>
-                <div className="border border-amber-200 rounded p-2.5 bg-amber-50/50">
-                  <div className="text-amber-800">Duplicate Matches</div>
-                  <div className="text-base font-mono font-semibold text-amber-900">{bulkPreview.stats.duplicate_workers}</div>
+                <div className="border border-amber-300 rounded p-2.5 bg-amber-50/60">
+                  <div className="text-amber-900 font-medium">⚠ Duplicate Name Found</div>
+                  <div className="text-base font-mono font-semibold text-amber-950">
+                    {bulkPreview.stats.duplicate_workers}
+                  </div>
                 </div>
-                <div className="border border-red-200 rounded p-2.5 bg-red-50/50">
-                  <div className="text-red-700">Invalid Rows (Skipped)</div>
-                  <div className="text-base font-mono font-semibold text-red-900">{bulkPreview.stats.invalid_rows}</div>
+                <div className="border border-slate-200 rounded p-2.5 bg-slate-50">
+                  <div className="text-slate-600">Invalid Rows (Skipped)</div>
+                  <div className="text-base font-mono font-semibold text-slate-900">{bulkPreview.stats.invalid_rows}</div>
                 </div>
               </div>
 
@@ -1356,26 +2014,26 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                   <div className="font-semibold text-red-900">Invalid Rows Error Report (will not be imported):</div>
                   {bulkPreview.errorRows.map((er, i) => (
                     <div key={i} className="text-red-800 font-mono">
-                      Row #{er.row_number} ({er.name || 'Unnamed'} / {er.mobile || 'No mobile'}): {er.errors.join('; ')}
+                      Row #{er.row_number} ({er.name || 'Unnamed'} / {er.mobile || 'No mobile'}): {(er.errors || []).join('; ')}
                     </div>
                   ))}
                 </div>
               )}
 
-              <div className="border border-slate-200 rounded-md overflow-x-auto max-h-72 overflow-y-auto">
+              <div className="border border-slate-200 rounded-md overflow-x-auto max-h-80 overflow-y-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500">
                     <tr>
                       <th className="py-2 px-3">Row</th>
                       <th className="py-2 px-3">Worker &amp; Father</th>
-                      <th className="py-2 px-3">Mobile / UAN</th>
+                      <th className="py-2 px-3">DOB &amp; Mobile</th>
                       <th className="py-2 px-3">Designation &amp; Skill</th>
                       <th className="py-2 px-3 text-right">Daily Wage</th>
-                      <th className="py-2 px-3">Match Status</th>
+                      <th className="py-2 px-3">Duplicate Check (Name Only)</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {bulkPreview.validRows.map((r) => (
+                    {bulkPreview.validRows.map((r, idx) => (
                       <tr key={r.row_number} className={r.is_duplicate ? 'bg-amber-50/60' : ''}>
                         <td className="py-2 px-3 font-mono text-slate-500">#{r.row_number}</td>
                         <td className="py-2 px-3">
@@ -1383,18 +2041,60 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                           {r.father_name && <div className="text-slate-500">S/o {r.father_name}</div>}
                         </td>
                         <td className="py-2 px-3 font-mono">
-                          <div>{r.mobile}</div>
-                          {r.uan_number && <div className="text-slate-500">UAN {r.uan_number}</div>}
+                          <div>{r.date_of_birth || 'DOB —'}</div>
+                          <div className="text-slate-600">{r.mobile || 'Mobile —'}</div>
+                          {r.uan_number && <div className="text-slate-400">UAN {r.uan_number}</div>}
                         </td>
                         <td className="py-2 px-3">
                           {r.designation || r.work_type} · {r.skill_category}
                         </td>
                         <td className="py-2 px-3 text-right font-mono">{formatINR(r.daily_wage)}</td>
-                        <td className="py-2 px-3">
+                        <td className="py-2 px-3 space-y-1.5">
                           {r.is_duplicate ? (
-                            <span className="text-amber-800 font-medium">{r.duplicate_reason}</span>
+                            <>
+                              <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold text-[11px] bg-amber-100 text-amber-950 border border-amber-300">
+                                <AlertTriangle className="w-3 h-3" />
+                                ⚠ Duplicate Name Found
+                              </div>
+                              {Array.isArray(r.matched_workers) && r.matched_workers.length > 0 ? (
+                                <div className="space-y-1">
+                                  {r.matched_workers.map((mw) => (
+                                    <div
+                                      key={mw.worker_id}
+                                      className="text-[11px] bg-white border border-amber-200 rounded px-2 py-1 font-mono text-slate-700"
+                                    >
+                                      <strong className="text-[#0B4EA2]">{mw.staff_code}</strong> · {mw.name} · DOB:{' '}
+                                      {mw.date_of_birth || '—'} · Mob: {mw.mobile || '—'} · {mw.location_name}
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <div className="text-[11px] text-slate-700">{r.duplicate_reason}</div>
+                              )}
+                              <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-800 cursor-pointer pt-0.5">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(r.confirm_save_new)}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    setBulkPreview((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            validRows: prev.validRows.map((rowItem, i) =>
+                                              i === idx ? { ...rowItem, confirm_save_new: checked } : rowItem
+                                            ),
+                                          }
+                                        : prev
+                                    );
+                                  }}
+                                  className="rounded border-slate-400"
+                                />
+                                Save as separate worker (Pending Admin Merge/Ignore)
+                              </label>
+                            </>
                           ) : (
-                            <span className="text-emerald-700 font-medium">New Worker</span>
+                            <span className="text-emerald-700 font-medium">New Worker (Unique Name)</span>
                           )}
                         </td>
                       </tr>
@@ -1404,18 +2104,9 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
               </div>
 
               {bulkPreview.stats.duplicate_workers > 0 && (
-                <label className="flex items-start gap-2 p-3 bg-amber-50 border border-amber-200 rounded-md text-xs text-amber-900 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={allowUpdateExisting}
-                    onChange={(e) => setAllowUpdateExisting(e.target.checked)}
-                    className="mt-0.5 rounded border-amber-400"
-                  />
-                  <span>
-                    <strong>Allow updating non-empty blank fields on existing matching workers</strong> (unchecked by
-                    default — when unchecked, duplicate rows are strictly skipped so existing worker records are never modified).
-                  </span>
-                </label>
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-md text-xs text-amber-900">
+                  <strong>Strict Data Protection:</strong> Existing worker records are never overwritten or auto-merged during Excel import. Duplicate-name rows remain skipped unless checked above to import as separate Worker IDs for Admin Merge or Ignore review.
+                </div>
               )}
 
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
@@ -1506,6 +2197,882 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
             ))
           )}
         </div>
+      </Modal>
+
+      {/* Duplicate Management Modal — Pending / Ignored / Merged (Name-Only Detection) */}
+      <Modal
+        open={dupReviewOpen}
+        title="Duplicate Manpower Management (Name-Only Detection)"
+        subtitle="SAME NAME = SHOW DUPLICATE. Admin manually chooses Merge (with Master Worker ID selection & automatic pre-merge backup) or Ignore (saved per specific pair). No automatic merging ever occurs."
+        onClose={() => setDupReviewOpen(false)}
+        maxWidth="max-w-5xl"
+      >
+        <div className="space-y-4">
+          {/* Summary KPI Bar */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="border border-amber-200 rounded p-2.5 bg-amber-50/70">
+              <div className="text-amber-900 font-medium">Pending Duplicate Pairs</div>
+              <div className="text-base font-mono font-semibold text-amber-950">{dupSummary.pending_review}</div>
+            </div>
+            <div className="border border-emerald-200 rounded p-2.5 bg-emerald-50/60">
+              <div className="text-emerald-800 font-medium">Admin Approved Separate</div>
+              <div className="text-base font-mono font-semibold text-emerald-950">{dupSummary.approved_pairs}</div>
+            </div>
+            <div className="border border-slate-200 rounded p-2.5 bg-slate-50">
+              <div className="text-slate-700 font-medium">Ignored Warnings</div>
+              <div className="text-base font-mono font-semibold text-slate-900">{dupSummary.ignored_pairs}</div>
+            </div>
+            <div className="border border-blue-200 rounded p-2.5 bg-blue-50/50">
+              <div className="text-[#0B4EA2] font-medium">Merged Records</div>
+              <div className="text-base font-mono font-semibold text-[#0B4EA2]">{dupSummary.merged_records}</div>
+            </div>
+          </div>
+
+          {/* Tabs: Pending / Approved / Ignored / Merged */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setDupModalTab('pending')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                  dupModalTab === 'pending'
+                    ? 'bg-[#0B4EA2] text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                Pending ({dupSummary.pending_review})
+              </button>
+              <button
+                type="button"
+                onClick={() => setDupModalTab('approved')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                  dupModalTab === 'approved'
+                    ? 'bg-emerald-700 text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Approved ({dupSummary.approved_pairs})
+              </button>
+              <button
+                type="button"
+                onClick={() => setDupModalTab('ignored')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                  dupModalTab === 'ignored'
+                    ? 'bg-[#0B4EA2] text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                Ignored ({dupSummary.ignored_pairs})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDupModalTab('merged');
+                  void loadMergeHistory();
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                  dupModalTab === 'merged'
+                    ? 'bg-[#0B4EA2] text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                <History className="w-3.5 h-3.5" />
+                Merged ({dupSummary.merged_records})
+              </button>
+            </div>
+            {!canManageDuplicates && (
+              <span className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded">
+                View-Only: Approve Duplicate, Merge &amp; Ignore actions are restricted to authorized Admin
+              </span>
+            )}
+          </div>
+
+          {dupModalTab === 'merged' ? (
+            <div className="max-h-[60vh] overflow-y-auto space-y-2.5">
+              {mergeHistoryLoading ? (
+                <div className="p-8 text-center text-sm text-slate-500">Loading merge audit history...</div>
+              ) : mergeHistory.length === 0 ? (
+                <div className="p-8 text-center text-sm text-slate-500 bg-slate-50 border border-slate-200 rounded-md">
+                  No manpower records have been merged yet.
+                </div>
+              ) : (
+                mergeHistory.map((h) => {
+                  let filled: string[] = [];
+                  let movedTotal = 0;
+                  try {
+                    filled = JSON.parse(h.filled_fields_json || '[]');
+                  } catch {
+                    filled = [];
+                  }
+                  try {
+                    const ts = JSON.parse(h.transfer_summary_json || '{}');
+                    const obj = (ts.transferred || {}) as Record<string, number>;
+                    movedTotal = Object.values(obj).reduce((a, b) => a + Number(b || 0), 0);
+                  } catch {
+                    movedTotal = 0;
+                  }
+                  const isRecovered = Boolean(h.recovered_at);
+                  return (
+                    <div
+                      key={h.id}
+                      className={`border rounded-md p-3.5 text-xs space-y-1.5 ${
+                        isRecovered ? 'border-slate-200 bg-slate-50/70' : 'border-emerald-200 bg-white'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="font-semibold text-slate-900 flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-amber-800 line-through">
+                            {h.duplicate_name} ({h.duplicate_staff_code})
+                          </span>
+                          <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+                          <span className="font-mono text-emerald-800">
+                            Master: {h.primary_name} ({h.primary_staff_code})
+                          </span>
+                          {isRecovered ? (
+                            <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-900 text-[10px] font-bold">
+                              RECOVERED
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 text-[10px] font-bold">
+                              MERGED (ORIGINAL ID ARCHIVED)
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] text-slate-500 font-mono">{h.merged_at}</span>
+                      </div>
+                      <div className="text-slate-600">
+                        Merged by <strong>{h.merged_by_name}</strong> · {movedTotal} linked record(s) transferred
+                        {filled.length > 0 ? ` · Backfilled: ${filled.join(', ')}` : ''}
+                      </div>
+                      {h.pre_merge_backup_filename && (
+                        <div className="text-[11px] font-mono text-slate-500">
+                          Pre-Merge DB Backup: {h.pre_merge_backup_filename}
+                        </div>
+                      )}
+                      {h.verification_notes && (
+                        <div className="text-[11px] text-slate-600">Admin Notes: {h.verification_notes}</div>
+                      )}
+                      {isRecovered ? (
+                        <div className="text-[11px] text-blue-800">
+                          Recovered by <strong>{h.recovered_by_name}</strong> on {h.recovered_at}
+                        </div>
+                      ) : canManageDuplicates ? (
+                        <div className="pt-1.5 flex justify-end">
+                          <button
+                            type="button"
+                            disabled={recoveringMergeId === h.id}
+                            onClick={() =>
+                              void handleRecoverMergedRecord(h.id, `${h.duplicate_name} (${h.duplicate_staff_code})`)
+                            }
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-[#0B4EA2] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded disabled:opacity-50"
+                          >
+                            {recoveringMergeId === h.id ? 'Recovering...' : 'Recover Original Worker Record'}
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          ) : dupModalTab === 'approved' ? (
+            <div className="max-h-[60vh] overflow-y-auto space-y-3">
+              {dupScanLoading ? (
+                <div className="p-8 text-center text-sm text-slate-500">Loading approved duplicate pairs...</div>
+              ) : dupScanPairs.filter((p) => p.status === 'Approved').length === 0 ? (
+                <div className="p-8 text-center text-sm text-slate-500 bg-slate-50 border border-slate-200 rounded-md">
+                  No duplicate-name pairs have been explicitly approved as separate valid workers yet.
+                </div>
+              ) : (
+                dupScanPairs
+                  .filter((p) => p.status === 'Approved')
+                  .map((pair) => {
+                    const busy = dupActionBusy === pair.pair_key;
+                    return (
+                      <div key={pair.pair_key} className="border border-emerald-200 rounded-md p-4 bg-white space-y-3 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-bold text-[11px]">
+                              ADMIN APPROVED SEPARATE
+                            </span>
+                            <span className="font-semibold text-slate-900">
+                              {pair.worker_a.name} ({pair.worker_a.staff_code} &amp; {pair.worker_b.staff_code})
+                            </span>
+                          </div>
+                          {canManageDuplicates && (
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  void openVerifyMergeModal(
+                                    pair.worker_a.id,
+                                    [pair.worker_b.id],
+                                    pair.review_notes || ''
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#0B4EA2] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded disabled:opacity-50"
+                              >
+                                <GitMerge className="w-3 h-3" />
+                                Merge Instead
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleSaveDuplicateDecision(pair, 'Pending')}
+                                className="px-2.5 py-1 text-[11px] font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded disabled:opacity-50"
+                              >
+                                {busy ? 'Reversing...' : 'Return to Pending'}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                          {[pair.worker_a, pair.worker_b].map((w) => (
+                            <div key={w.id} className="bg-emerald-50/40 border border-emerald-200 rounded p-2.5 space-y-0.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-slate-900">{w.name}</span>
+                                <span className="font-mono font-bold text-[#0B4EA2]">{w.staff_code}</span>
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-700">
+                                DOB: <strong>{w.date_of_birth || 'Not set'}</strong> · Mobile:{' '}
+                                <strong>{w.mobile || 'Not set'}</strong>
+                              </div>
+                              <div className="text-[11px] text-slate-500">
+                                Location: {w.location_name}
+                                {w.work_order_number ? ` · WO ${w.work_order_number}` : ''}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="text-[11px] text-slate-600">
+                          Approved as separate valid workers by <strong>{pair.reviewed_by_name || 'Admin'}</strong>
+                          {pair.reviewed_at ? ` on ${pair.reviewed_at}` : ''}
+                          {pair.review_notes ? ` — "${pair.review_notes}"` : ''} · Both unique Worker IDs remain active and independent.
+                        </div>
+                      </div>
+                    );
+                  })
+              )}
+            </div>
+          ) : dupModalTab === 'ignored' ? (
+            <div className="max-h-[60vh] overflow-y-auto space-y-3">
+              {dupScanLoading ? (
+                <div className="p-8 text-center text-sm text-slate-500">Loading ignored pairs...</div>
+              ) : dupScanPairs.filter((p) => p.status === 'Ignored').length === 0 ? (
+                <div className="p-8 text-center text-sm text-slate-500 bg-slate-50 border border-slate-200 rounded-md">
+                  No duplicate name pairs have been ignored.
+                </div>
+              ) : (
+                dupScanPairs
+                  .filter((p) => p.status === 'Ignored')
+                  .map((pair) => {
+                    const busy = dupActionBusy === pair.pair_key;
+                    return (
+                      <div key={pair.pair_key} className="border border-slate-200 rounded-md p-4 bg-white space-y-3 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="px-2 py-0.5 rounded bg-slate-200 text-slate-800 font-bold text-[11px]">
+                              IGNORED PAIR
+                            </span>
+                            <span className="font-semibold text-slate-900">
+                              {pair.worker_a.name} ({pair.worker_a.staff_code} &amp; {pair.worker_b.staff_code})
+                            </span>
+                          </div>
+                          {canManageDuplicates && (
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  void openVerifyMergeModal(
+                                    pair.worker_a.id,
+                                    [pair.worker_b.id],
+                                    pair.review_notes || ''
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#0B4EA2] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded disabled:opacity-50"
+                              >
+                                <GitMerge className="w-3 h-3" />
+                                Merge Instead
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleSaveDuplicateDecision(pair, 'Pending')}
+                                className="px-2.5 py-1 text-[11px] font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded disabled:opacity-50"
+                              >
+                                {busy ? 'Reversing...' : 'Reverse Ignore'}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                          {[pair.worker_a, pair.worker_b].map((w) => (
+                            <div key={w.id} className="bg-slate-50 border border-slate-200 rounded p-2.5 space-y-0.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-slate-900">{w.name}</span>
+                                <span className="font-mono font-bold text-[#0B4EA2]">{w.staff_code}</span>
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-700">
+                                DOB: <strong>{w.date_of_birth || 'Not set'}</strong> · Mobile:{' '}
+                                <strong>{w.mobile || 'Not set'}</strong>
+                              </div>
+                              <div className="text-[11px] text-slate-500">
+                                Location: {w.location_name}
+                                {w.work_order_number ? ` · WO ${w.work_order_number}` : ''}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          Ignored by <strong>{pair.reviewed_by_name || 'Admin'}</strong>
+                          {pair.reviewed_at ? ` on ${pair.reviewed_at}` : ''}
+                          {pair.review_notes ? ` — "${pair.review_notes}"` : ''} · Only this specific pair is ignored.
+                        </div>
+                      </div>
+                    );
+                  })
+              )}
+            </div>
+          ) : (
+            /* PENDING TAB — Grouped by Same Worker Name so Admin can Merge 2 or more records or Ignore specific pairs */
+            <div className="max-h-[60vh] overflow-y-auto space-y-4">
+              {dupScanLoading ? (
+                <div className="p-8 text-center text-sm text-slate-500">Scanning all existing manpower records by name...</div>
+              ) : dupScanGroups.filter((g) => g.pending_pair_count > 0).length === 0 ? (
+                <div className="p-8 text-center text-sm text-slate-600 bg-emerald-50/50 border border-emerald-200 rounded-md">
+                  <CheckCircle2 className="w-6 h-6 text-emerald-600 mx-auto mb-2" />
+                  No pending duplicate worker names detected in active manpower records.
+                </div>
+              ) : (
+                dupScanGroups
+                  .filter((g) => g.pending_pair_count > 0)
+                  .map((group) => {
+                    const selectedMasterId =
+                      groupMasterChoice[group.normalized_name] || group.recommended_master_id;
+                    const selectedMergeIds = (groupMergeSelected[group.normalized_name] || []).filter(
+                      (id) => id !== selectedMasterId
+                    );
+                    const pendingPairs = group.pairs.filter((p) => p.status === 'Pending');
+
+                    return (
+                      <div
+                        key={group.normalized_name}
+                        className="border border-amber-300 rounded-lg p-4 bg-amber-50/30 space-y-3 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded font-bold text-[11px] bg-amber-100 text-amber-950 border border-amber-300">
+                              <AlertTriangle className="w-3.5 h-3.5" />
+                              ⚠ Duplicate Name Found
+                            </span>
+                            <span className="text-sm font-bold text-slate-900">{group.display_name}</span>
+                            <span className="text-[11px] text-slate-600">
+                              ({group.workers.length} matching records · {group.pending_pair_count} pending pair
+                              {group.pending_pair_count === 1 ? '' : 's'})
+                            </span>
+                          </div>
+                          {canManageDuplicates && (
+                            <button
+                              type="button"
+                              disabled={selectedMergeIds.length === 0}
+                              onClick={() => void openVerifyMergeModal(selectedMasterId, selectedMergeIds)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#0B4EA2] hover:bg-[#083B7D] rounded-md disabled:opacity-50"
+                            >
+                              <GitMerge className="w-3.5 h-3.5" />
+                              Merge {selectedMergeIds.length > 1 ? `${selectedMergeIds.length} Selected` : 'Selected'} into Master
+                            </button>
+                          )}
+                        </div>
+
+                        {/* All matching records table — Admin selects Master Worker ID and which records to merge */}
+                        <div className="bg-white border border-slate-200 rounded-md overflow-x-auto">
+                          <table className="w-full text-left border-collapse text-xs">
+                            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 text-[11px]">
+                              <tr>
+                                {canManageDuplicates && <th className="py-2 px-2.5">Master ID</th>}
+                                {canManageDuplicates && <th className="py-2 px-2.5">Merge</th>}
+                                <th className="py-2 px-2.5">Worker ID</th>
+                                <th className="py-2 px-2.5">Name</th>
+                                <th className="py-2 px-2.5">DOB</th>
+                                <th className="py-2 px-2.5">Mobile Number</th>
+                                <th className="py-2 px-2.5">Location</th>
+                                <th className="py-2 px-2.5">Linked Data</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {group.workers.map((w) => {
+                                const isMaster = w.id === selectedMasterId;
+                                const isCheckedForMerge = !isMaster && selectedMergeIds.includes(w.id);
+                                return (
+                                  <tr
+                                    key={w.id}
+                                    className={
+                                      isMaster
+                                        ? 'bg-emerald-50/50'
+                                        : isCheckedForMerge
+                                        ? 'bg-blue-50/30'
+                                        : ''
+                                    }
+                                  >
+                                    {canManageDuplicates && (
+                                      <td className="py-2 px-2.5">
+                                        <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold text-emerald-800">
+                                          <input
+                                            type="radio"
+                                            name={`master-${group.normalized_name}`}
+                                            checked={isMaster}
+                                            onChange={() => {
+                                              setGroupMasterChoice((prev) => ({
+                                                ...prev,
+                                                [group.normalized_name]: w.id,
+                                              }));
+                                              setGroupMergeSelected((prev) => {
+                                                const cur = prev[group.normalized_name] || [];
+                                                const withoutNewMaster = cur.filter((id) => id !== w.id);
+                                                return {
+                                                  ...prev,
+                                                  [group.normalized_name]:
+                                                    withoutNewMaster.length > 0
+                                                      ? withoutNewMaster
+                                                      : group.workers.map((x) => x.id).filter((id) => id !== w.id),
+                                                };
+                                              });
+                                            }}
+                                          />
+                                          {isMaster ? 'Master' : ''}
+                                        </label>
+                                      </td>
+                                    )}
+                                    {canManageDuplicates && (
+                                      <td className="py-2 px-2.5">
+                                        {isMaster ? (
+                                          <span className="text-[11px] font-semibold text-emerald-700">Active Master</span>
+                                        ) : (
+                                          <input
+                                            type="checkbox"
+                                            checked={isCheckedForMerge}
+                                            onChange={(e) => {
+                                              const checked = e.target.checked;
+                                              setGroupMergeSelected((prev) => {
+                                                const cur = prev[group.normalized_name] || [];
+                                                const next = checked
+                                                  ? Array.from(new Set([...cur, w.id]))
+                                                  : cur.filter((id) => id !== w.id);
+                                                return { ...prev, [group.normalized_name]: next };
+                                              });
+                                            }}
+                                            aria-label={`Select ${w.staff_code} to merge`}
+                                          />
+                                        )}
+                                      </td>
+                                    )}
+                                    <td className="py-2 px-2.5 font-mono font-bold text-[#0B4EA2]">{w.staff_code}</td>
+                                    <td className="py-2 px-2.5">
+                                      <div className="font-semibold text-slate-900">{w.name}</div>
+                                      {w.father_name && (
+                                        <div className="text-[11px] text-slate-500">S/o {w.father_name}</div>
+                                      )}
+                                    </td>
+                                    <td className="py-2 px-2.5 font-mono">{w.date_of_birth || 'Not set'}</td>
+                                    <td className="py-2 px-2.5 font-mono">{w.mobile || 'Not set'}</td>
+                                    <td className="py-2 px-2.5">
+                                      <div>{w.location_name}</div>
+                                      {w.work_order_number && (
+                                        <div className="text-[11px] text-slate-500 font-mono">
+                                          WO {w.work_order_number}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="py-2 px-2.5 text-[11px] text-slate-600 font-mono">
+                                      Att: {w.attendance_count ?? 0} · Pay: {w.payment_count ?? 0} · Docs:{' '}
+                                      {w.document_count ?? 0}
+                                      {w.has_bank_account ? ' · Bank ✓' : ''}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+
+                        {/* Pairwise Admin Controls: Approve Duplicate, Merge Records, or Ignore Warning */}
+                        {canManageDuplicates && (
+                          <div className="space-y-2 pt-1">
+                            <div className="text-[11px] font-semibold text-slate-700">
+                              Pairwise Admin Decision (Approve Duplicate keeps both unique Worker IDs; Merge combines into Master; Ignore keeps unchanged):
+                            </div>
+                            {pendingPairs.map((pair) => {
+                              const busy = dupActionBusy === pair.pair_key;
+                              return (
+                                <div
+                                  key={pair.pair_key}
+                                  className="flex flex-col sm:flex-row sm:items-center gap-2 p-2.5 rounded bg-white border border-slate-200"
+                                >
+                                  <div className="text-[11px] font-mono font-semibold text-slate-800 whitespace-nowrap">
+                                    {pair.worker_a.staff_code} ↔ {pair.worker_b.staff_code}
+                                  </div>
+                                  <input
+                                    type="text"
+                                    value={dupNotes[pair.pair_key] ?? pair.review_notes ?? ''}
+                                    onChange={(e) =>
+                                      setDupNotes((prev) => ({ ...prev, [pair.pair_key]: e.target.value }))
+                                    }
+                                    placeholder="Optional Admin note (e.g. verified two separate workers / same person confirmed)..."
+                                    className={`${inputCls} flex-1 py-1 text-xs`}
+                                  />
+                                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => void handleSaveDuplicateDecision(pair, 'Approved')}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded disabled:opacity-50"
+                                    >
+                                      <ShieldCheck className="w-3.5 h-3.5" />
+                                      {busy ? 'Saving...' : 'Approve Duplicate'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        void openVerifyMergeModal(
+                                          pair.worker_a.id,
+                                          [pair.worker_b.id],
+                                          dupNotes[pair.pair_key] ?? pair.review_notes ?? ''
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-[#0B4EA2] hover:bg-[#083B7D] rounded disabled:opacity-50"
+                                    >
+                                      <GitMerge className="w-3.5 h-3.5" />
+                                      Merge Records
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => void handleSaveDuplicateDecision(pair, 'Ignored')}
+                                      className="px-2.5 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded disabled:opacity-50"
+                                    >
+                                      {busy ? 'Saving...' : 'Ignore Warning'}
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+              )}
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      {/* Merge Summary & Final Admin Confirmation Modal (Supports 1 or Multiple Duplicates into Master Worker ID) */}
+      <Modal
+        open={mergeOpen}
+        onClose={() => {
+          if (!mergeExecuting) {
+            setMergeOpen(false);
+            setMergePreview(null);
+            setMergeError('');
+          }
+        }}
+        title="Merge Summary & Final Admin Confirmation"
+        subtitle="Zero-Overwrite Guarantee: Master worker's populated details are never overwritten (only blank fields are backfilled). Review both records and all linked attendance, payments, bank details, and documents before confirming."
+        maxWidth="max-w-5xl"
+      >
+        {mergeLoading ? (
+          <div className="py-12 flex items-center justify-center gap-2 text-sm text-slate-500">
+            <Loader2 className="w-4 h-4 animate-spin text-[#0B4EA2]" />
+            Preparing merge summary and verifying linked records...
+          </div>
+        ) : !mergePreview ? (
+          <div className="space-y-3">
+            {mergeError && <InlineAlert type="error" message={mergeError} />}
+            <div className="flex justify-end">
+              <button type="button" onClick={() => setMergeOpen(false)} className={secondaryBtnCls}>
+                Close
+              </button>
+            </div>
+          </div>
+        ) : (() => {
+          const dupList = mergePreview.duplicate_workers || [mergePreview.duplicate_worker];
+          const allWorkersInMerge = [mergePreview.primary_worker, ...dupList];
+          return (
+            <div className="space-y-4 text-xs">
+              {mergeError && <InlineAlert type="error" message={mergeError} onDismiss={() => setMergeError('')} />}
+
+              {/* Master Worker ID Selector Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-md bg-slate-50 border border-slate-200">
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-slate-900 flex flex-wrap items-center gap-2">
+                    <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-950 border border-amber-300 text-[11px] font-bold">
+                      ⚠ Duplicate Name Found
+                    </span>
+                    <span>{mergePreview.match_reason}</span>
+                  </div>
+                  <div className="text-[11px] text-slate-600">
+                    Original Worker IDs are archived safely (never permanently deleted) with a pre-merge SQLite backup &amp; full audit log.
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="text-[11px] font-semibold text-slate-700 whitespace-nowrap">
+                    Master Worker ID:
+                  </label>
+                  <select
+                    value={mergePreview.primary_worker.id}
+                    disabled={mergeLoading || mergeExecuting}
+                    onChange={(e) => void handleSelectMasterInPreview(Number(e.target.value))}
+                    className={`${inputCls} py-1 text-xs font-mono w-auto`}
+                  >
+                    {allWorkersInMerge.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.staff_code} — {w.name} ({w.location_name})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Master & Selected Duplicate Worker Cards */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {[
+                  {
+                    role: 'MASTER',
+                    label: 'KEEP ACTIVE AS MASTER WORKER ID',
+                    w: mergePreview.primary_worker,
+                    border: 'border-emerald-300 bg-emerald-50/25',
+                    badge: 'bg-emerald-700 text-white',
+                  },
+                  ...dupList.map((dw, idx) => ({
+                    role: `DUP-${dw.id}`,
+                    label: dupList.length > 1 ? `MERGE & ARCHIVE #${idx + 1} (ORIGINAL ID KEPT)` : 'MERGE & ARCHIVE (ORIGINAL ID KEPT)',
+                    w: dw,
+                    border: 'border-amber-300 bg-amber-50/25',
+                    badge: 'bg-amber-700 text-white',
+                  })),
+                ].map(({ role, label, w, border, badge }) => (
+                  <div key={role} className={`border-2 rounded-lg p-3.5 space-y-2.5 ${border}`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold tracking-wide ${badge}`}>
+                        {label}
+                      </span>
+                      <span className="font-mono font-bold text-[#0B4EA2] text-sm">{w.staff_code}</span>
+                    </div>
+
+                    <div>
+                      <div className="text-sm font-bold text-slate-900">{w.name}</div>
+                      <div className="text-[11px] text-slate-600">
+                        {w.designation || 'Worker'} · {w.location_name}
+                        {w.work_order_number ? ` · WO ${w.work_order_number}` : ''} · Daily Wage: ₹{w.daily_wage}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 bg-white border border-slate-200 rounded p-2.5 text-[11px]">
+                      <div>
+                        <span className="text-slate-500">DOB:</span>{' '}
+                        <strong className="font-mono text-slate-900">{w.date_of_birth || '—'}</strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Mobile:</span>{' '}
+                        <strong className="font-mono text-slate-900">{w.mobile || '—'}</strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Father/Husband:</span>{' '}
+                        <strong className="text-slate-900">{w.father_name || '—'}</strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Aadhaar:</span>{' '}
+                        <strong className="font-mono text-slate-900">{w.aadhaar_masked || '—'}</strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">PAN / UAN:</span>{' '}
+                        <strong className="font-mono text-slate-900">
+                          {[w.pan_number, w.uan_number].filter(Boolean).join(' / ') || '—'}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">ESIC:</span>{' '}
+                        <strong className="font-mono text-slate-900">{w.esic_ip_number || '—'}</strong>
+                      </div>
+                    </div>
+
+                    <div className="bg-white border border-slate-200 rounded p-2.5 text-[11px] space-y-1">
+                      <div className="font-semibold text-slate-800">Bank Account:</div>
+                      {w.bank_account ? (
+                        <div className="font-mono text-slate-700">
+                          {w.bank_account.record_code} · {w.bank_account.bank_name} · {w.bank_account.account_number_masked} ·{' '}
+                          {w.bank_account.ifsc_code} ({w.bank_account.verification_status})
+                        </div>
+                      ) : (
+                        <div className="text-slate-400">No saved bank account</div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-4 gap-1.5 text-[11px]">
+                      <div className="bg-white border border-slate-200 rounded px-2 py-1">
+                        <div className="text-slate-500">Attendance</div>
+                        <div className="font-mono font-bold text-slate-900">{w.counts.attendance}</div>
+                      </div>
+                      <div className="bg-white border border-slate-200 rounded px-2 py-1">
+                        <div className="text-slate-500">Payments</div>
+                        <div className="font-mono font-bold text-slate-900">
+                          {w.counts.labour_payments} ({formatINR(w.counts.labour_payments_total)})
+                        </div>
+                      </div>
+                      <div className="bg-white border border-slate-200 rounded px-2 py-1">
+                        <div className="text-slate-500">Salary Runs</div>
+                        <div className="font-mono font-bold text-slate-900">{w.counts.payroll_items}</div>
+                      </div>
+                      <div className="bg-white border border-slate-200 rounded px-2 py-1">
+                        <div className="text-slate-500">Docs / Leaves</div>
+                        <div className="font-mono font-bold text-slate-900">
+                          {w.counts.documents} / {w.counts.leaves}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Merge Summary & Anti-Double-Counting Plan */}
+              <div className="border border-slate-200 rounded-lg p-3.5 bg-white space-y-2.5">
+                <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-[#0B4EA2]" />
+                  Summary of Data to Be Merged (Zero Data Loss · Zero Double-Counting)
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                  <div className="p-2 rounded bg-slate-50 border border-slate-200">
+                    <div className="text-slate-500">Attendance Merging</div>
+                    <div className="font-mono font-bold text-slate-900">
+                      {mergePreview.transfer_plan.attendance_to_move}
+                      {mergePreview.transfer_plan.attendance_date_conflicts > 0
+                        ? ` (${mergePreview.transfer_plan.attendance_date_conflicts} overlap skipped)`
+                        : ''}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-slate-50 border border-slate-200">
+                    <div className="text-slate-500">Payments &amp; Advances</div>
+                    <div className="font-mono font-bold text-slate-900">
+                      {mergePreview.transfer_plan.labour_payments_to_move}
+                      {(mergePreview.transfer_plan.advances_to_move || 0) > 0
+                        ? ` (${mergePreview.transfer_plan.advances_to_move} adv.)`
+                        : ''}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-slate-50 border border-slate-200">
+                    <div className="text-slate-500">Salary / Payroll Items</div>
+                    <div className="font-mono font-bold text-slate-900">
+                      {mergePreview.transfer_plan.payroll_items_to_move}
+                      {mergePreview.transfer_plan.payroll_run_conflicts > 0
+                        ? ` (${mergePreview.transfer_plan.payroll_run_conflicts} overlap kept archived)`
+                        : ''}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-slate-50 border border-slate-200">
+                    <div className="text-slate-500">Docs / Leaves</div>
+                    <div className="font-mono font-bold text-slate-900">
+                      {mergePreview.transfer_plan.documents_to_move} / {mergePreview.transfer_plan.leaves_to_move}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="text-[11px] text-slate-700 bg-blue-50/70 border border-blue-200 rounded px-2.5 py-2">
+                  <strong>Bank Account Handling:</strong> {mergePreview.transfer_plan.bank_account_note}
+                </div>
+
+                {mergePreview.fields_to_backfill.length > 0 && (
+                  <div className="text-[11px] text-emerald-900 bg-emerald-50 border border-emerald-200 rounded px-2.5 py-2">
+                    <strong>Blank Profile Fields Auto-Filled on Master:</strong>{' '}
+                    {mergePreview.fields_to_backfill.map((f) => `${f.label} (${f.value})`).join(' · ')}
+                  </div>
+                )}
+
+                {mergePreview.warnings.length > 0 && (
+                  <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-2.5 py-2 space-y-1">
+                    <div className="font-semibold">Admin Review Notes:</div>
+                    <ul className="list-disc pl-4 space-y-0.5">
+                      {mergePreview.warnings.map((w, idx) => (
+                        <li key={idx}>{w}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+
+              {/* Final Admin Confirmation */}
+              <div className="border border-blue-200 rounded-lg p-3.5 bg-blue-50/40 space-y-3">
+                <div>
+                  <label className={labelCls}>Admin Audit Notes (Saved in Merge History)</label>
+                  <input
+                    type="text"
+                    value={mergeNotes}
+                    onChange={(e) => setMergeNotes(e.target.value)}
+                    placeholder="e.g., Confirmed same worker across sites — merging into Master Worker ID"
+                    className={inputCls}
+                  />
+                </div>
+
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={mergeVerifiedChecked}
+                    onChange={(e) => setMergeVerifiedChecked(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span className="text-xs font-semibold text-slate-900">
+                    Final Admin Confirmation: Back up the database and merge{' '}
+                    <span className="text-[#0B4EA2]">
+                      {dupList.map((d) => `${d.name} (${d.staff_code})`).join(', ')}
+                    </span>{' '}
+                    into Master Worker ID{' '}
+                    <span className="text-emerald-800">
+                      {mergePreview.primary_worker.name} ({mergePreview.primary_worker.staff_code})
+                    </span>
+                    . Original Worker IDs will be archived (never permanently deleted) with full audit history.
+                  </span>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  disabled={mergeExecuting}
+                  onClick={() => {
+                    setMergeOpen(false);
+                    setMergePreview(null);
+                  }}
+                  className={secondaryBtnCls}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!mergeVerifiedChecked || mergeExecuting}
+                  onClick={() => void handleExecuteVerifiedMerge()}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md disabled:opacity-50 shadow-xs"
+                >
+                  {mergeExecuting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      Backing Up &amp; Merging...
+                    </>
+                  ) : (
+                    <>
+                      <GitMerge className="w-4 h-4" />
+                      Confirm &amp; Execute Merge
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </Modal>
     </div>
   );

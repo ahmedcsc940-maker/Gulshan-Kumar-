@@ -26,6 +26,7 @@ import {
   primaryBtnCls,
   secondaryBtnCls,
 } from './ui';
+import { useActiveWorkOrder } from '../lib/workOrderContext';
 
 export interface MaterialStockRow {
   id: number;
@@ -61,6 +62,8 @@ interface StockOverviewResponse {
     low_stock_count: number;
     out_of_stock_count: number;
     negative_stock_count: number;
+    outstanding_returnable_count?: number;
+    overdue_return_count?: number;
   };
   site_breakdown: Array<{
     location_id: number;
@@ -102,15 +105,11 @@ interface LedgerEntry {
 
 const UNIT_OPTIONS = ['Litre', 'KG', 'Piece', 'Nos', 'Drum', 'Bag', 'Box', 'Set', 'Metre', 'Sqm', 'MT', 'Roll'];
 const CATEGORY_OPTIONS = [
-  'Paints & Primers',
-  'Thinner & Solvents',
-  'Blasting & Abrasives',
-  'Abrasives & Grit',
-  'Scaffolding',
-  'PPE & Safety',
-  'Tools & Consumables',
-  'Hardware',
-  'General',
+  'PAINTING MATERIAL',
+  'SCAFFOLDING MATERIAL',
+  'SAFETY ITEMS',
+  'SURFACE PREPARATION ITEMS',
+  'OTHER MATERIALS',
 ];
 
 function formatUnitBreakdown(map: Record<string, number> | undefined): string {
@@ -154,9 +153,10 @@ export function MaterialStockOverview({
   refreshKey?: number;
   onChanged?: () => void;
 }) {
+  const { contracts: sharedContracts } = useActiveWorkOrder();
   const [data, setData] = useState<StockOverviewResponse | null>(null);
   const [locations, setLocations] = useState<Array<{ id: number; name: string }>>([]);
-  const [contracts, setContracts] = useState<Array<{ id: number; location_id: number; work_order_number: string }>>([]);
+  const contracts = sharedContracts;
   const [locationFilter, setLocationFilter] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('All');
   const [statusFilter, setStatusFilter] = useState('');
@@ -173,7 +173,7 @@ export function MaterialStockOverview({
   const [itemModalOpen, setItemModalOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [newCode, setNewCode] = useState('');
-  const [newCategory, setNewCategory] = useState('Paints & Primers');
+  const [newCategory, setNewCategory] = useState('PAINTING MATERIAL');
   const [newLocationId, setNewLocationId] = useState('');
   const [newContractId, setNewContractId] = useState('');
   const [newOpeningStock, setNewOpeningStock] = useState('0');
@@ -184,7 +184,7 @@ export function MaterialStockOverview({
   // Edit Material Master Modal
   const [editItem, setEditItem] = useState<MaterialStockRow | null>(null);
   const [editName, setEditName] = useState('');
-  const [editCategory, setEditCategory] = useState('General');
+  const [editCategory, setEditCategory] = useState('OTHER MATERIALS');
   const [editMinLevel, setEditMinLevel] = useState('0');
   const [editUnit, setEditUnit] = useState('Nos');
   const [editRemarks, setEditRemarks] = useState('');
@@ -234,18 +234,17 @@ export function MaterialStockOverview({
       if (dateFrom) qs.set('date_from', dateFrom);
       if (dateTo) qs.set('date_to', dateTo);
 
-      const [ov, locRes, conRes] = await Promise.all([
+      const [ov, locRes] = await Promise.all([
         apiFetch<StockOverviewResponse>(`/api/material-stock/overview?${qs.toString()}`),
-        apiFetch<{ locations: Array<{ id: number; name: string }> }>('/api/locations'),
-        apiFetch<{ contracts: Array<{ id: number; location_id: number; work_order_number: string }> }>('/api/contracts'),
+        locations.length > 0
+          ? Promise.resolve({ locations })
+          : apiFetch<{ locations: Array<{ id: number; name: string }> }>('/api/locations'),
       ]);
       setData(ov);
-      setLocations(locRes.locations || []);
-      const cons = conRes.contracts || [];
-      setContracts(cons);
-      if (!newContractId && user.role !== 'admin' && cons[0]) {
-        setNewContractId(String(cons[0].id));
-        setNewLocationId(String(cons[0].location_id));
+      if (locRes.locations) setLocations(locRes.locations);
+      if (!newContractId && user.role !== 'admin' && contracts[0]) {
+        setNewContractId(String(contracts[0].id));
+        setNewLocationId(String(contracts[0].location_id));
       } else if (!newLocationId && locRes.locations?.[0]) {
         setNewLocationId(String(locRes.locations[0].id));
       }
@@ -694,16 +693,16 @@ export function MaterialStockOverview({
         </div>
       )}
 
-      {/* Quick Trade Filter Bar: Painting, Blasting & Scaffolding */}
+      {/* Quick Category Filter Bar */}
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mr-1">Trade Focus:</span>
+        <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mr-1">Categories:</span>
         {[
           { label: 'All Materials', cat: 'All' },
-          { label: 'Painting (Paints & Primers)', cat: 'Paints & Primers' },
-          { label: 'Thinner & Solvents', cat: 'Thinner & Solvents' },
-          { label: 'Blasting & Abrasives', cat: 'Blasting & Abrasives' },
-          { label: 'Scaffolding', cat: 'Scaffolding' },
-          { label: 'PPE & Safety', cat: 'PPE & Safety' },
+          { label: 'Painting Material', cat: 'PAINTING MATERIAL' },
+          { label: 'Scaffolding Material', cat: 'SCAFFOLDING MATERIAL' },
+          { label: 'Safety Items', cat: 'SAFETY ITEMS' },
+          { label: 'Surface Preparation Items', cat: 'SURFACE PREPARATION ITEMS' },
+          { label: 'Other Materials', cat: 'OTHER MATERIALS' },
         ].map((chip) => {
           const active = categoryFilter === chip.cat;
           return (
@@ -935,7 +934,7 @@ export function MaterialStockOverview({
             <div>
               <label className={labelCls}>Category *</label>
               <select value={newCategory} onChange={(e) => setNewCategory(e.target.value)} className={inputCls}>
-                {CATEGORY_OPTIONS.map((c) => (
+                {Array.from(new Set([...CATEGORY_OPTIONS, ...(data?.categories || [])])).map((c) => (
                   <option key={c} value={c}>
                     {c}
                   </option>
@@ -1065,7 +1064,7 @@ export function MaterialStockOverview({
             <div>
               <label className={labelCls}>Category *</label>
               <select value={editCategory} onChange={(e) => setEditCategory(e.target.value)} className={inputCls}>
-                {Array.from(new Set([...CATEGORY_OPTIONS, editCategory])).map((c) => (
+                {Array.from(new Set([...CATEGORY_OPTIONS, ...(data?.categories || []), editCategory])).map((c) => (
                   <option key={c} value={c}>
                     {c}
                   </option>

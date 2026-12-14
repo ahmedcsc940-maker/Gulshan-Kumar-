@@ -78,23 +78,33 @@ function countBusinessRecords(counts: Record<string, number> | undefined): numbe
     .reduce((acc, [, v]) => acc + Number(v || 0), 0);
 }
 
+function buildSyncHeaders(cmdToken?: string | null, extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra || {}) };
+  if (cmdToken) {
+    headers['Authorization'] = `Bearer ${cmdToken}`;
+  }
+  return headers;
+}
+
 /**
  * Saves a verified full snapshot of the live SQLite database into Browser IndexedDB.
  * Guarded against overwriting a richer vault snapshot with a freshly-wiped container.
  */
 export async function saveLocalVaultSnapshot(
-  cmdToken: string,
+  cmdToken?: string | null,
   opts?: { revision?: string; includeFiles?: boolean; force?: boolean }
 ): Promise<LocalVaultSnapshot | null> {
-  if (!cmdToken) return null;
   try {
+    const authHeaders = buildSyncHeaders(cmdToken);
     const [expRes, statusRes] = await Promise.all([
       fetch('/api/sync/export', {
-        headers: { Authorization: `Bearer ${cmdToken}` },
+        headers: authHeaders,
+        credentials: 'include',
         cache: 'no-store',
       }),
       fetch('/api/sync/status', {
-        headers: { Authorization: `Bearer ${cmdToken}` },
+        headers: authHeaders,
+        credentials: 'include',
         cache: 'no-store',
       }),
     ]);
@@ -129,7 +139,8 @@ export async function saveLocalVaultSnapshot(
     if (opts?.includeFiles || files.length === 0) {
       try {
         const filesRes = await fetch('/api/sync/files-export', {
-          headers: { Authorization: `Bearer ${cmdToken}` },
+          headers: authHeaders,
+          credentials: 'include',
           cache: 'no-store',
         });
         if (filesRes.ok) {
@@ -174,12 +185,11 @@ export async function saveLocalVaultSnapshot(
  * Browser IndexedDB Vault, and if so automatically restores missing/newer records
  * non-destructively into SQLite.
  */
-export async function autoRecoverFromLocalVaultIfNeeded(cmdToken: string): Promise<{
+export async function autoRecoverFromLocalVaultIfNeeded(cmdToken?: string | null): Promise<{
   recovered: boolean;
   mergedCount: number;
   restoredFilesCount: number;
 }> {
-  if (!cmdToken) return { recovered: false, mergedCount: 0, restoredFilesCount: 0 };
   const vault = await loadLocalVaultSnapshot();
   if (!vault || vault.records.length === 0) {
     return { recovered: false, mergedCount: 0, restoredFilesCount: 0 };
@@ -187,7 +197,8 @@ export async function autoRecoverFromLocalVaultIfNeeded(cmdToken: string): Promi
 
   try {
     const statusRes = await fetch('/api/sync/status', {
-      headers: { Authorization: `Bearer ${cmdToken}` },
+      headers: buildSyncHeaders(cmdToken),
+      credentials: 'include',
       cache: 'no-store',
     });
     if (!statusRes.ok) {
@@ -213,10 +224,8 @@ export async function autoRecoverFromLocalVaultIfNeeded(cmdToken: string): Promi
 
     const hydRes = await fetch('/api/sync/hydrate', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${cmdToken}`,
-      },
+      headers: buildSyncHeaders(cmdToken, { 'Content-Type': 'application/json' }),
+      credentials: 'include',
       body: JSON.stringify({
         records: vault.records,
         files: vault.files || [],

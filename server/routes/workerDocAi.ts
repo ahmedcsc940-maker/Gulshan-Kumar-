@@ -35,6 +35,10 @@ import {
   normalizeUpiId,
 } from '../bankCrypto.ts';
 import { savePrivateFile } from '../fileStorage.ts';
+import {
+  evaluateWorkerDuplicateAgainstDb,
+  upsertWorkerDuplicateReview,
+} from '../workerDuplicateDetector.ts';
 
 export const workerDocAiRouter = Router();
 
@@ -314,25 +318,23 @@ function findDuplicateWorkers(
     for (const r of rows) addMatch(r, 'Bank Account Number already linked to a worker', 'exact');
   }
 
-  const cleanMobile = normalizeIndianMobile(criteria.mobile);
-  if (cleanMobile && /^\d{10}$/.test(cleanMobile)) {
-    const rows = db
-      .prepare(
-        `${baseSelect} WHERE w.is_deleted = 0 AND (REPLACE(TRIM(w.mobile), ' ', '') = ? OR SUBSTR(REPLACE(TRIM(w.mobile), ' ', ''), -10) = ?)`
-      )
-      .all(cleanMobile, cleanMobile) as WorkerMatchRow[];
-    for (const r of rows) addMatch(r, `Mobile (${cleanMobile}) already registered`, 'strong');
-  }
-
-  const cleanName = String(criteria.name || '').replace(/\s+/g, ' ').trim().toLowerCase();
-  const cleanDob = normalizeIsoDate(criteria.date_of_birth);
-  if (cleanName && cleanName.length >= 3 && cleanDob) {
-    const rows = db
-      .prepare(
-        `${baseSelect} WHERE w.is_deleted = 0 AND LOWER(TRIM(w.name)) = ? AND TRIM(w.date_of_birth) = ?`
-      )
-      .all(cleanName, cleanDob) as WorkerMatchRow[];
-    for (const r of rows) addMatch(r, 'Same Full Name & Date of Birth', 'possible');
+  // Smart Name + DOB + Mobile duplicate detection (same name with different DOB & mobile is allowed without warning)
+  const smartDup = evaluateWorkerDuplicateAgainstDb({
+    name: criteria.name,
+    date_of_birth: criteria.date_of_birth,
+    mobile: criteria.mobile,
+    exclude_worker_id: criteria.exclude_worker_id ?? null,
+  });
+  for (const m of smartDup.matches) {
+    const row = db
+      .prepare(`${baseSelect} WHERE w.id = ? AND w.is_deleted = 0`)
+      .get(m.worker_id) as WorkerMatchRow | undefined;
+    if (!row) continue;
+    addMatch(
+      row,
+      `${m.warning_label}: ${m.reason}`,
+      m.match_type === 'POSSIBLE_DUPLICATE' ? 'strong' : 'possible'
+    );
   }
 
   return Array.from(matches.values())
@@ -799,7 +801,7 @@ workerDocAiRouter.post(
     const mode = body.mode === 'update_existing' ? 'update_existing' : 'create_new';
     const existingWorkerId = body.existing_worker_id ? Number(body.existing_worker_id) : null;
     const overwriteNonEmpty = Boolean(body.overwrite_non_empty);
-    const allowSameMobile = Boolean(body.allow_same_mobile);
+    const allowSameMobile = Boolean(body.allow_same_mobile) || Boolean(body.confirm_duplicate_review);
 
     const profile = (body.profile ?? {}) as Record<string, unknown>;
     const incomingDocs = Array.isArray(body.documents)
@@ -1282,10 +1284,19 @@ workerDocAiRouter.post(
       return;
     }
 
-    const strongDups = dupCheck.filter((d) => d.severity === 'strong');
-    if (strongDups.length > 0 && !allowSameMobile) {
+    const smartDupEval = evaluateWorkerDuplicateAgainstDb({
+      name: cleanName,
+      date_of_birth: cleanDob,
+      mobile: cleanMobile,
+    });
+    if (smartDupEval.status !== 'NONE' && !allowSameMobile) {
+      const top = smartDupEval.matches[0];
       res.status(409).json({
-        error: `Possible duplicate worker detected: ${strongDups[0].match_reasons.join(', ')} (${strongDups[0].name} ${strongDups[0].staff_code}). Attach documents to the existing worker or explicitly confirm if this is a different person sharing a mobile number.`,
+        error: `${smartDupEval.warning_label}: ${top?.reason || 'Matching worker details found'} (${top?.name} ${top?.staff_code || `#${top?.worker_id}`}). Review details before saving.`,
+        duplicate_status: smartDupEval.status,
+        warning_label: smartDupEval.warning_label,
+        duplicate_matches: smartDupEval.matches,
+        requires_confirmation: true,
         duplicates: dupCheck,
         allow_mobile_override: true,
       });
@@ -1346,6 +1357,19 @@ workerDocAiRouter.post(
         );
 
       const newWorkerId = Number(info.lastInsertRowid);
+      if (smartDupEval.status !== 'NONE' && smartDupEval.matches.length > 0) {
+        for (const m of smartDupEval.matches) {
+          upsertWorkerDuplicateReview({
+            worker_a_id: newWorkerId,
+            worker_b_id: m.worker_id,
+            match_type: m.match_type,
+            match_reason: m.reason,
+            review_status: 'Pending',
+            review_notes: `Created via AI Document Auto-Fill after review confirmation (${m.reason})`,
+            reviewer: user,
+          });
+        }
+      }
       const outcome = saveDocumentsAndBank(newWorkerId, resolvedLocId, conId, cleanName, true);
       return { worker_id: newWorkerId, ...outcome };
     })();

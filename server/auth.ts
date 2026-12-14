@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { Request, Response, NextFunction } from 'express';
-import { db } from './db.ts';
+import { DATA_DIR, db } from './db.ts';
 
 export type UserRole = 'admin' | 'manager' | 'staff';
 
@@ -481,15 +481,28 @@ function loadOrCreateSessionPepper(): string {
   if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length > 0) {
     return process.env.SESSION_SECRET.trim();
   }
-  const secretPath = path.join(process.cwd(), 'data', '.session_secret');
+  const primaryPath = path.join(DATA_DIR, '.session_secret');
+  const legacyPath = path.join(process.cwd(), 'data', '.session_secret');
   try {
-    if (fs.existsSync(secretPath)) {
-      const existing = fs.readFileSync(secretPath, 'utf8').trim();
+    if (fs.existsSync(primaryPath)) {
+      const existing = fs.readFileSync(primaryPath, 'utf8').trim();
       if (existing.length >= 32) return existing;
     }
-    fs.mkdirSync(path.dirname(secretPath), { recursive: true });
+    if (legacyPath !== primaryPath && fs.existsSync(legacyPath)) {
+      const legacy = fs.readFileSync(legacyPath, 'utf8').trim();
+      if (legacy.length >= 32) {
+        try {
+          fs.mkdirSync(path.dirname(primaryPath), { recursive: true });
+          fs.writeFileSync(primaryPath, legacy, { mode: 0o600 });
+        } catch {
+          // Keep using legacy secret if primary dir is read-only
+        }
+        return legacy;
+      }
+    }
+    fs.mkdirSync(path.dirname(primaryPath), { recursive: true });
     const generated = crypto.randomBytes(32).toString('hex');
-    fs.writeFileSync(secretPath, generated, { mode: 0o600 });
+    fs.writeFileSync(primaryPath, generated, { mode: 0o600 });
     return generated;
   } catch {
     return crypto.randomBytes(32).toString('hex');
@@ -536,14 +549,62 @@ export function hashPassword(password: string): string {
   return `scrypt$${salt}$${derived}`;
 }
 
+export function sanitizeLoginIdentifier(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .trim();
+}
+
+export function isDatabaseUnavailableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = 'code' in err ? String((err as { code?: unknown }).code || '').toUpperCase() : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    code.startsWith('SQLITE_') ||
+    /sqlite|database is locked|database is closed|unable to open database|disk i\/o error|econnrefused|etimedout/i.test(msg)
+  );
+}
+
 export function verifyPassword(password: string, storedHash: string): boolean {
-  const parts = storedHash.split('$');
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
-  const [, salt, originalHex] = parts;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const original = Buffer.from(originalHex, 'hex');
-  if (derived.length !== original.length) return false;
-  return crypto.timingSafeEqual(derived, original);
+  try {
+    if (!storedHash || typeof storedHash !== 'string' || typeof password !== 'string') return false;
+    const parts = storedHash.trim().split('$');
+    if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+    const [, salt, originalHex] = parts;
+    if (!salt || !originalHex || originalHex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(originalHex)) {
+      return false;
+    }
+    const derived = crypto.scryptSync(password, salt, 64);
+    const original = Buffer.from(originalHex, 'hex');
+    if (derived.length !== original.length) return false;
+    return crypto.timingSafeEqual(derived, original);
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+  try {
+    if (!storedHash || typeof storedHash !== 'string' || typeof password !== 'string') return false;
+    const parts = storedHash.trim().split('$');
+    if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+    const [, salt, originalHex] = parts;
+    if (!salt || !originalHex || originalHex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(originalHex)) {
+      return false;
+    }
+    const derived = await new Promise<Buffer>((resolve, reject) => {
+      crypto.scrypt(password, salt, 64, (err, derivedKey) => {
+        if (err) reject(err);
+        else resolve(derivedKey);
+      });
+    });
+    const original = Buffer.from(originalHex, 'hex');
+    if (derived.length !== original.length) return false;
+    return crypto.timingSafeEqual(derived, original);
+  } catch {
+    return false;
+  }
 }
 
 export function maskAadhaarNumber(raw: string): { masked: string; hash: string } {
@@ -576,27 +637,179 @@ export function getClientIp(req: Request): string {
 }
 
 const AUTH_MAX_FAILED_ATTEMPTS = Math.max(3, Number(process.env.AUTH_MAX_FAILED_ATTEMPTS) || 5);
+const AUTH_IP_MAX_FAILED_ATTEMPTS = Math.max(15, Number(process.env.AUTH_IP_MAX_FAILED_ATTEMPTS) || 25);
 const AUTH_LOCKOUT_MINUTES = Math.max(1, Number(process.env.AUTH_LOCKOUT_MINUTES) || 15);
 const AUTH_FAIL_WINDOW_MS = 30 * 60 * 1000;
+
+export const SESSION_COOKIE_NAME = 'gk_cms_session';
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (forwardedProto === 'https') return true;
+  const origin = String(req.headers.origin || '').trim().toLowerCase();
+  if (origin.startsWith('https://')) return true;
+  const referer = String(req.headers.referer || '').trim().toLowerCase();
+  return referer.startsWith('https://');
+}
+
+function appendSetCookie(res: Response, cookieValue: string): void {
+  const existing = res.getHeader('Set-Cookie');
+  if (!existing) {
+    res.setHeader('Set-Cookie', cookieValue);
+  } else if (Array.isArray(existing)) {
+    res.setHeader('Set-Cookie', [...existing, cookieValue]);
+  } else {
+    res.setHeader('Set-Cookie', [String(existing), cookieValue]);
+  }
+}
+
+export function setSessionCookie(req: Request, res: Response, rawToken: string, ttlHours = SESSION_TTL_HOURS): void {
+  const maxAge = Math.max(60, Math.floor(ttlHours * 3600));
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAge}`,
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) {
+    parts.push('Secure', 'Partitioned');
+  }
+  appendSetCookie(res, parts.join('; '));
+}
+
+export function clearSessionCookie(req: Request, res: Response): void {
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) {
+    parts.push('Secure', 'Partitioned');
+  }
+  appendSetCookie(res, parts.join('; '));
+}
+
+function parseCookieValue(req: Request, name: string): string | null {
+  const raw = req.headers.cookie;
+  if (!raw || typeof raw !== 'string') return null;
+  const segments = raw.split(';');
+  for (const seg of segments) {
+    const eqIdx = seg.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const k = seg.slice(0, eqIdx).trim();
+    if (k !== name) continue;
+    const v = seg.slice(eqIdx + 1).trim();
+    try {
+      return decodeURIComponent(v);
+    } catch {
+      return v;
+    }
+  }
+  return null;
+}
+
+export function extractSessionToken(req: Request): { token: string; source: 'header' | 'cookie' } | null {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const rawToken = authHeader.slice(7).trim();
+    if (rawToken) return { token: rawToken, source: 'header' };
+  }
+  const cookieToken = parseCookieValue(req, SESSION_COOKIE_NAME);
+  if (cookieToken && cookieToken.trim()) {
+    return { token: cookieToken.trim(), source: 'cookie' };
+  }
+  return null;
+}
+
+export function extractSessionTokenHash(req: Request): string | null {
+  const extracted = extractSessionToken(req);
+  return extracted ? hashSessionToken(extracted.token) : null;
+}
+
+function isOriginAllowedForCookieMutation(req: Request): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+
+  const allowedOrigins = new Set<string>();
+  const addHostOrigins = (rawHost: string) => {
+    const cleanHost = rawHost.trim().toLowerCase();
+    if (!cleanHost || /[\s/\\@]/.test(cleanHost)) return;
+    allowedOrigins.add(`http://${cleanHost}`);
+    allowedOrigins.add(`https://${cleanHost}`);
+  };
+
+  const host = String(req.get('host') || '');
+  if (host) addHostOrigins(host);
+
+  // Support Cloud Run / reverse proxy forwarded host headers for same-site cookie mutations
+  const forwardedHostRaw = String(req.headers['x-forwarded-host'] || '');
+  if (forwardedHostRaw) {
+    for (const part of forwardedHostRaw.split(',')) {
+      addHostOrigins(part);
+    }
+  }
+
+  if (process.env.APP_URL && /^https?:\/\//i.test(process.env.APP_URL.trim())) {
+    try {
+      allowedOrigins.add(new URL(process.env.APP_URL.trim()).origin.toLowerCase());
+    } catch {
+      // ignore malformed APP_URL
+    }
+  }
+  for (const raw of String(process.env.ALLOWED_ORIGINS || '').split(',')) {
+    const trimmed = raw.trim().replace(/\/+$/, '').toLowerCase();
+    if (trimmed) allowedOrigins.add(trimmed);
+  }
+
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim().replace(/\/+$/, '').toLowerCase() : '';
+  if (originHeader) {
+    return allowedOrigins.has(originHeader);
+  }
+
+  const refererHeader = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+  if (refererHeader) {
+    try {
+      const refOrigin = new URL(refererHeader).origin.toLowerCase();
+      return allowedOrigins.has(refOrigin);
+    } catch {
+      return false;
+    }
+  }
+
+  // Allow non-browser / same-origin requests with Sec-Fetch-Site: same-origin
+  const fetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (fetchSite === 'same-origin' || fetchSite === 'none') return true;
+  if (fetchSite && fetchSite !== 'same-origin') return false;
+  return true;
+}
 
 export function checkLoginThrottle(
   ip: string,
   identifier: string
-): { allowed: boolean; retryAfterSec?: number; delayMs: number } {
+): { allowed: boolean; retryAfterSec?: number; delayMs: number; hasRecords: boolean } {
   const keys = [`ip:${ip || 'unknown'}`];
   const normId = String(identifier || '').trim().toLowerCase().slice(0, 120);
   if (normId) keys.push(`id:${normId}`);
 
   const now = Date.now();
   let maxFailures = 0;
+  let hasRecords = false;
 
   try {
-    for (const key of keys) {
-      const row = db
-        .prepare(`SELECT failed_count, last_failed_at, locked_until FROM auth_login_attempts WHERE bucket_key = ?`)
-        .get(key) as { failed_count: number; last_failed_at: string; locked_until: string | null } | undefined;
-      if (!row) continue;
+    const placeholders = keys.map(() => '?').join(', ');
+    const rows = db
+      .prepare(`SELECT bucket_key, failed_count, last_failed_at, locked_until FROM auth_login_attempts WHERE bucket_key IN (${placeholders})`)
+      .all(...keys) as Array<{ bucket_key: string; failed_count: number; last_failed_at: string; locked_until: string | null }>;
 
+    for (const row of rows) {
+      hasRecords = true;
       if (row.locked_until) {
         const lockMs = new Date(row.locked_until).getTime();
         if (Number.isFinite(lockMs) && lockMs > now) {
@@ -604,13 +817,16 @@ export function checkLoginThrottle(
             allowed: false,
             retryAfterSec: Math.max(1, Math.ceil((lockMs - now) / 1000)),
             delayMs: 0,
+            hasRecords: true,
           };
         }
       }
 
       const lastMs = new Date(row.last_failed_at).getTime();
       if (Number.isFinite(lastMs) && now - lastMs <= AUTH_FAIL_WINDOW_MS) {
-        maxFailures = Math.max(maxFailures, Number(row.failed_count || 0));
+        if (row.bucket_key.startsWith('id:')) {
+          maxFailures = Math.max(maxFailures, Number(row.failed_count || 0));
+        }
       }
     }
   } catch {
@@ -618,7 +834,7 @@ export function checkLoginThrottle(
   }
 
   const delayMs = maxFailures <= 1 ? 0 : Math.min(2000, (maxFailures - 1) * 450);
-  return { allowed: true, delayMs };
+  return { allowed: true, delayMs, hasRecords };
 }
 
 export function recordFailedLogin(
@@ -632,7 +848,7 @@ export function recordFailedLogin(
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   let locked = false;
-  let highestCount = 1;
+  let highestAccountCount = 1;
 
   try {
     for (const key of keys) {
@@ -649,13 +865,16 @@ export function recordFailedLogin(
         }
       }
 
+      const threshold = key.startsWith('ip:') ? AUTH_IP_MAX_FAILED_ATTEMPTS : AUTH_MAX_FAILED_ATTEMPTS;
       let lockedUntil: string | null = null;
-      if (nextCount >= AUTH_MAX_FAILED_ATTEMPTS) {
+      if (nextCount >= threshold) {
         lockedUntil = new Date(now + AUTH_LOCKOUT_MINUTES * 60 * 1000).toISOString();
         locked = true;
       }
 
-      highestCount = Math.max(highestCount, nextCount);
+      if (key.startsWith('id:')) {
+        highestAccountCount = Math.max(highestAccountCount, nextCount);
+      }
       db.prepare(
         `INSERT INTO auth_login_attempts (bucket_key, failed_count, last_failed_at, locked_until)
          VALUES (?, ?, ?, ?)
@@ -669,7 +888,7 @@ export function recordFailedLogin(
     // Non-fatal
   }
 
-  return { locked, failedCount: highestCount, lockoutMinutes: AUTH_LOCKOUT_MINUTES };
+  return { locked, failedCount: highestAccountCount, lockoutMinutes: AUTH_LOCKOUT_MINUTES };
 }
 
 export function clearFailedLogins(ip: string, identifier: string): void {
@@ -686,26 +905,32 @@ export function clearFailedLogins(ip: string, identifier: string): void {
   }
 }
 
-export function createSession(user: AuthUser): { token: string; expiresAt: string } {
+let lastExpiredSessionPruneMs = 0;
+
+export function createSession(user: AuthUser): { token: string; expiresAt: string; ttlHours: number } {
   const rawToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = hashSessionToken(rawToken);
   const ttlHours = user.role === 'admin' ? Math.min(SESSION_TTL_HOURS, 12) : SESSION_TTL_HOURS;
-  const expiresAt = new Date(Date.now() + ttlHours * 3600 * 1000).toISOString();
+  const nowMs = Date.now();
+  const expiresAt = new Date(nowMs + ttlHours * 3600 * 1000).toISOString();
   db.prepare(
     `INSERT INTO sessions (token_hash, user_id, role, expires_at) VALUES (?, ?, ?, ?)`
   ).run(tokenHash, user.id, user.role, expiresAt);
-  try {
-    db.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).run(new Date().toISOString());
-  } catch {
-    // Non-fatal cleanup
+  if (nowMs - lastExpiredSessionPruneMs > 5 * 60 * 1000) {
+    lastExpiredSessionPruneMs = nowMs;
+    try {
+      db.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).run(new Date(nowMs).toISOString());
+    } catch {
+      // Non-fatal cleanup
+    }
   }
-  return { token: rawToken, expiresAt };
+  return { token: rawToken, expiresAt, ttlHours };
 }
 
 export function rotateSession(
   user: AuthUser,
   previousTokenHash?: string | null
-): { token: string; expiresAt: string } {
+): { token: string; expiresAt: string; ttlHours: number } {
   if (previousTokenHash) {
     revokeSession(previousTokenHash);
   }
@@ -758,25 +983,35 @@ export function buildEnrichedAuthUser(session: {
   can_view_full_bank_details?: number;
   admin_otp_enabled?: number;
   mobile_verified?: number;
+  mfa_enabled_flag?: number | null;
 }): AuthUser {
-  const supCtx = resolveSupervisorContext(session.id, session.role, session.sub_role || '');
-  const { granular, useCustom } = resolveGranularPermissions(
-    session.id,
-    session.role,
-    session.sub_role || '',
-    supCtx.permissions
-  );
-  const assignedLocs = session.role === 'admin' ? [] : getManagerLocationIds(session.id);
-  const assignedWos = session.role === 'admin' ? [] : getUserWorkOrderIds(session.id);
+  const isAdmin = session.role === 'admin';
+  const supCtx = isAdmin
+    ? { is_supervisor: false, supervisor_id: null, permissions: undefined }
+    : resolveSupervisorContext(session.id, session.role, session.sub_role || '');
+  const { granular, useCustom } = isAdmin
+    ? { granular: { ...ALL_TRUE_PERMISSIONS }, useCustom: 0 }
+    : resolveGranularPermissions(
+        session.id,
+        session.role,
+        session.sub_role || '',
+        supCtx.permissions
+      );
+  const assignedLocs = isAdmin ? [] : getManagerLocationIds(session.id);
+  const assignedWos = isAdmin ? [] : getUserWorkOrderIds(session.id);
   let mfaEnabled = false;
-  if (session.role === 'admin') {
-    try {
-      const mfaRow = db
-        .prepare(`SELECT is_enabled FROM admin_mfa_configs WHERE user_id = ?`)
-        .get(session.id) as { is_enabled?: number } | undefined;
-      mfaEnabled = Number(mfaRow?.is_enabled || 0) === 1;
-    } catch {
-      mfaEnabled = false;
+  if (isAdmin) {
+    if (session.mfa_enabled_flag !== undefined && session.mfa_enabled_flag !== null) {
+      mfaEnabled = Number(session.mfa_enabled_flag) === 1;
+    } else {
+      try {
+        const mfaRow = db
+          .prepare(`SELECT is_enabled FROM admin_mfa_configs WHERE user_id = ?`)
+          .get(session.id) as { is_enabled?: number } | undefined;
+        mfaEnabled = Number(mfaRow?.is_enabled || 0) === 1;
+      } catch {
+        mfaEnabled = false;
+      }
     }
   }
   return {
@@ -805,25 +1040,23 @@ export function buildEnrichedAuthUser(session: {
 }
 
 export function resolveUserFromAuthHeader(req: AuthedRequest): AuthUser | null {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return null;
-  }
-  const rawToken = authHeader.slice(7).trim();
-  if (!rawToken) return null;
+  const extracted = extractSessionToken(req);
+  if (!extracted) return null;
 
-  const tokenHash = hashSessionToken(rawToken);
+  const tokenHash = hashSessionToken(extracted.token);
   const session = db
     .prepare(
       `SELECT s.token_hash, s.expires_at, u.id, u.full_name, u.email, u.mobile, u.role, u.sub_role, u.is_active, u.worker_id, u.staff_code,
               COALESCE(u.can_view_full_bank_details, 0) as can_view_full_bank_details,
               COALESCE(u.admin_otp_enabled, 1) as admin_otp_enabled,
-              COALESCE(u.mobile_verified, 0) as mobile_verified
+              COALESCE(u.mobile_verified, 0) as mobile_verified,
+              COALESCE(m.is_enabled, 0) as mfa_enabled_flag
        FROM sessions s
        JOIN users u ON u.id = s.user_id
+       LEFT JOIN admin_mfa_configs m ON m.user_id = u.id
        WHERE s.token_hash = ?`
     )
-    .get(tokenHash) as (AuthUser & { token_hash: string; expires_at: string }) | undefined;
+    .get(tokenHash) as (AuthUser & { token_hash: string; expires_at: string; mfa_enabled_flag?: number }) | undefined;
 
   if (!session) return null;
   if (new Date(session.expires_at).getTime() <= Date.now()) {
@@ -842,45 +1075,62 @@ export function resolveUserFromAuthHeader(req: AuthedRequest): AuthUser | null {
 }
 
 export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Authentication required' });
+  const extracted = extractSessionToken(req);
+  if (!extracted) {
+    res.status(401).json({ error: 'Authentication required', code: 'AUTH_REQUIRED' });
     return;
   }
 
-  const rawToken = authHeader.slice(7).trim();
-  if (!rawToken) {
-    res.status(401).json({ error: 'Invalid authentication token' });
+  if (extracted.source === 'cookie' && !isOriginAllowedForCookieMutation(req)) {
+    res.status(403).json({ error: 'Cross-origin request blocked for session security', code: 'CSRF_BLOCKED' });
     return;
   }
 
-  const tokenHash = hashSessionToken(rawToken);
-  const session = db
-    .prepare(
-      `SELECT s.token_hash, s.expires_at, u.id, u.full_name, u.email, u.mobile, u.role, u.sub_role, u.is_active, u.worker_id, u.staff_code,
-              COALESCE(u.can_view_full_bank_details, 0) as can_view_full_bank_details,
-              COALESCE(u.admin_otp_enabled, 1) as admin_otp_enabled,
-              COALESCE(u.mobile_verified, 0) as mobile_verified
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ?`
-    )
-    .get(tokenHash) as (AuthUser & { token_hash: string; expires_at: string }) | undefined;
+  const tokenHash = hashSessionToken(extracted.token);
+  let session: (AuthUser & { token_hash: string; expires_at: string; mfa_enabled_flag?: number }) | undefined;
+  try {
+    session = db
+      .prepare(
+        `SELECT s.token_hash, s.expires_at, u.id, u.full_name, u.email, u.mobile, u.role, u.sub_role, u.is_active, u.worker_id, u.staff_code,
+                COALESCE(u.can_view_full_bank_details, 0) as can_view_full_bank_details,
+                COALESCE(u.admin_otp_enabled, 1) as admin_otp_enabled,
+                COALESCE(u.mobile_verified, 0) as mobile_verified,
+                COALESCE(m.is_enabled, 0) as mfa_enabled_flag
+         FROM sessions s
+         JOIN users u ON u.id = s.user_id
+         LEFT JOIN admin_mfa_configs m ON m.user_id = u.id
+         WHERE s.token_hash = ?`
+      )
+      .get(tokenHash) as (AuthUser & { token_hash: string; expires_at: string; mfa_enabled_flag?: number }) | undefined;
+  } catch (err) {
+    if (isDatabaseUnavailableError(err)) {
+      res.status(503).json({
+        error: 'Database is temporarily busy or unavailable. Please try again in a moment.',
+        code: 'DB_UNAVAILABLE',
+      });
+      return;
+    }
+    res.status(500).json({ error: 'Session verification failed due to a server error.', code: 'SERVER_ERROR' });
+    return;
+  }
 
   if (!session) {
-    res.status(401).json({ error: 'Session expired or invalid. Please log in again.' });
+    if (extracted.source === 'cookie') clearSessionCookie(req, res);
+    res.status(401).json({ error: 'Session expired or invalid. Please log in again.', code: 'SESSION_INVALID' });
     return;
   }
 
   if (new Date(session.expires_at).getTime() <= Date.now()) {
     revokeSession(tokenHash);
-    res.status(401).json({ error: 'Session expired. Please log in again.' });
+    if (extracted.source === 'cookie') clearSessionCookie(req, res);
+    res.status(401).json({ error: 'Session expired. Please log in again.', code: 'SESSION_EXPIRED' });
     return;
   }
 
   if (!session.is_active) {
     revokeSession(tokenHash);
-    res.status(403).json({ error: 'Account has been deactivated. Contact administrator.' });
+    if (extracted.source === 'cookie') clearSessionCookie(req, res);
+    res.status(403).json({ error: 'Account has been deactivated. Contact administrator.', code: 'ACCOUNT_DEACTIVATED' });
     return;
   }
 

@@ -1,6 +1,6 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { doc, getDocFromServer, getFirestore, initializeFirestore, type Firestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 interface FirebaseAppletConfigExtended {
@@ -20,7 +20,27 @@ const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 const NAMED_FIRESTORE_DB_ID =
   typedFirebaseConfig.firestoreDatabaseId ||
   'ai-studio-siteledgercontra-639718c2-cca6-46b3-a8f3-cab73915639e';
-export const firestoreDb = getFirestore(app, NAMED_FIRESTORE_DB_ID);
+
+function createFirestoreInstance(): Firestore {
+  if (typeof window !== 'undefined') {
+    try {
+      // Force long-polling in browser/iframe/WebView/proxy environments so WebChannel streams never hang 10s
+      return initializeFirestore(
+        app,
+        {
+          experimentalForceLongPolling: true,
+          experimentalLongPollingOptions: { timeoutSeconds: 20 },
+        },
+        NAMED_FIRESTORE_DB_ID
+      );
+    } catch {
+      // Already initialized (e.g., module reload) — return existing instance
+    }
+  }
+  return getFirestore(app, NAMED_FIRESTORE_DB_ID);
+}
+
+export const firestoreDb = createFirestoreInstance();
 export const firebaseAuth = getAuth(app);
 export const googleAuthProvider = new GoogleAuthProvider();
 googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
@@ -370,6 +390,9 @@ export function handleFirestoreError(
 }
 
 export async function testFirestoreConnection(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
   try {
     await getDocFromServer(doc(firestoreDb, 'test', 'connection'));
     return true;
@@ -383,7 +406,11 @@ export async function testFirestoreConnection(): Promise<boolean> {
   }
 }
 
-void testFirestoreConnection();
+if (typeof window !== 'undefined') {
+  window.setTimeout(() => {
+    void testFirestoreConnection();
+  }, 4000);
+}
 
 export async function signInWithGoogleCloud(): Promise<{
   uid: string;
@@ -395,6 +422,22 @@ export async function signInWithGoogleCloud(): Promise<{
     uid: cred.user.uid,
     email: cred.user.email || '',
     displayName: cred.user.displayName || cred.user.email || 'Admin',
+  };
+}
+
+export async function signInAdminWithGoogleToken(): Promise<{
+  uid: string;
+  email: string;
+  displayName: string;
+  idToken: string;
+}> {
+  const cred = await signInWithPopup(firebaseAuth, googleAuthProvider);
+  const idToken = await cred.user.getIdToken(true);
+  return {
+    uid: cred.user.uid,
+    email: cred.user.email || '',
+    displayName: cred.user.displayName || cred.user.email || 'Admin',
+    idToken,
   };
 }
 

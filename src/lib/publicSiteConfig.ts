@@ -131,7 +131,12 @@ export function resolvePublicPageFromPathname(pathname: string): PublicPageId | 
   }
 }
 
+export function isAdminLoginRoute(pathname: string): boolean {
+  const normalized = (pathname || '/').toLowerCase().replace(/\/+$/, '');
+  return normalized === '/gk-admin-access' || normalized === '/admin' || normalized === '/admin-login';
+}
+
 export function isLoginRoute(pathname: string): boolean {
   const normalized = (pathname || '/').toLowerCase().replace(/\/+$/, '');
-  return normalized === '/login' || normalized === '/portal-login' || normalized === '/gk-admin-access';
+  return normalized === '/login' || normalized === '/portal-login' || isAdminLoginRoute(normalized);
 }

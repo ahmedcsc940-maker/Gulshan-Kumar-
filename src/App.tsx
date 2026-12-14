@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   MapPin,
@@ -51,60 +51,174 @@ import {
   UtensilsCrossed,
   Flame,
 } from 'lucide-react';
-import { apiFetch, getAuthToken, getRoleLabel, hasGranularPermission, isHrUser, isSupervisorUser, retryLastFailedSave, setAuthToken, type AuthUser, type UserRole } from './lib/api';
+import {
+  apiFetch,
+  getAuthToken,
+  getRoleLabel,
+  hasGranularPermission,
+  isHrUser,
+  isSupervisorUser,
+  retryLastFailedSave,
+  setAuthToken,
+  subscribeSessionExpired,
+  type AuthUser,
+  type UserRole,
+} from './lib/api';
 import { clearGoogleDriveAccessToken } from './lib/firebase';
 import { flushOfflineQueue, initOfflineQueueSync } from './lib/offlineQueue';
-import { setReportCompanyHeader } from './lib/exportUtils';
+import { setReportCompanyHeader } from './lib/reportHeader';
 import {
   clearRecoveryBanner,
   getCloudSyncStatus,
   hydrateServerFromCloud,
   initCloudPersistenceObserver,
+  setCloudSyncAdminSessionActive,
   subscribeCloudSyncStatus,
   type CloudSyncStatus,
 } from './lib/cloudSync';
-import { AuthScreen } from './components/AuthScreen';
-import { DashboardReports } from './components/DashboardReports';
-import { ContractsModule, LocationsModule, UsersModule } from './components/UsersLocationsContracts';
 import { ActiveWorkOrderStrip, HeaderWorkOrderSelector } from './components/GlobalWorkOrderBar';
 import { UniversalImportExportBar } from './components/UniversalImportExportBar';
 import { WorkOrderProvider, useActiveWorkOrder } from './lib/workOrderContext';
-import { MaterialsModule, PaintingModule, ScaffoldingModule } from './components/SiteOperations';
-import { AttendanceModule, LabourPaymentsModule, ManpowerModule } from './components/ManpowerAttendancePayments';
-import { BankStatementsModule, ExpensesModule, RaBillsModule } from './components/ExpensesBankRaBills';
-import { HrDocumentsModule, MeasurementsModule, WorkerDocumentsModule } from './components/DocumentsCompliance';
-import {
-  SiteFinancialsModule,
-  StaffRegistrationsModule,
-} from './components/SiteFinancialsAndRegistrations';
-import {
-  AuditBackupModule,
-  ChangePasswordModal,
-  NotificationsModule,
-  OwnerProfileModal,
-  StaffPortalModule,
-} from './components/StaffPortalAndSystem';
-import { ArchivedFilesModule } from './components/ArchivedFilesModule';
-import { IoclFormsModule, PayrollModule } from './components/PayrollAndIoclModule';
-import { EmailSystemModule } from './components/EmailSystemModule';
-import { PdfToolsModule } from './components/PdfToolsModule';
-import { AttendanceApprovalModule } from './components/AttendanceApprovalModule';
-import { DocumentFolderManagerModule } from './components/DocumentFolderManagerModule';
-import { WorkerBankAccountsModule } from './components/WorkerBankAccountsModule';
-import { SupervisorDashboardModule, SupervisorManagementModule } from './components/SupervisorModule';
-import { SystemHealthModule } from './components/SystemHealthModule';
-import { LeaveManagementModule } from './components/LeaveManagementModule';
-import { PermissionsAssignmentsModule } from './components/PermissionsAssignmentsModule';
-import { AndroidAppApkModule } from './components/AndroidAppApkModule';
-import { BiometricAttendanceModule } from './components/BiometricAttendanceModule';
-import { WorkOrderAttendanceAssignmentModule } from './components/WorkOrderAttendanceAssignmentModule';
-import { AttendanceSuiteModule, SelfiePunchModule } from './components/AttendanceSuiteModule';
-import { AccommodationKitchenModule } from './components/AccommodationKitchenModule';
-import { OnlineDocumentWorkspaceModule } from './components/OnlineDocumentWorkspaceModule';
 import { COMPANY_BRAND, CompanyBrandLockup, CompanyLogoMark } from './components/CompanyBrand';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallBanner';
-import { PublicCompanyWebsite } from './components/PublicCompanyWebsite';
+
+const AuthScreen = lazy(() => import('./components/AuthScreen').then((m) => ({ default: m.AuthScreen })));
+const PublicCompanyWebsite = lazy(() =>
+  import('./components/PublicCompanyWebsite').then((m) => ({ default: m.PublicCompanyWebsite }))
+);
+const DashboardReports = lazy(() =>
+  import('./components/DashboardReports').then((m) => ({ default: m.DashboardReports }))
+);
+const ContractsModule = lazy(() =>
+  import('./components/UsersLocationsContracts').then((m) => ({ default: m.ContractsModule }))
+);
+const LocationsModule = lazy(() =>
+  import('./components/UsersLocationsContracts').then((m) => ({ default: m.LocationsModule }))
+);
+const UsersModule = lazy(() =>
+  import('./components/UsersLocationsContracts').then((m) => ({ default: m.UsersModule }))
+);
+const MaterialsModule = lazy(() =>
+  import('./components/SiteOperations').then((m) => ({ default: m.MaterialsModule }))
+);
+const PaintingModule = lazy(() =>
+  import('./components/SiteOperations').then((m) => ({ default: m.PaintingModule }))
+);
+const ScaffoldingModule = lazy(() =>
+  import('./components/SiteOperations').then((m) => ({ default: m.ScaffoldingModule }))
+);
+const AttendanceModule = lazy(() =>
+  import('./components/ManpowerAttendancePayments').then((m) => ({ default: m.AttendanceModule }))
+);
+const LabourPaymentsModule = lazy(() =>
+  import('./components/ManpowerAttendancePayments').then((m) => ({ default: m.LabourPaymentsModule }))
+);
+const ManpowerModule = lazy(() =>
+  import('./components/ManpowerAttendancePayments').then((m) => ({ default: m.ManpowerModule }))
+);
+const BankStatementsModule = lazy(() =>
+  import('./components/ExpensesBankRaBills').then((m) => ({ default: m.BankStatementsModule }))
+);
+const ExpensesModule = lazy(() =>
+  import('./components/ExpensesBankRaBills').then((m) => ({ default: m.ExpensesModule }))
+);
+const RaBillsModule = lazy(() =>
+  import('./components/ExpensesBankRaBills').then((m) => ({ default: m.RaBillsModule }))
+);
+const HrDocumentsModule = lazy(() =>
+  import('./components/DocumentsCompliance').then((m) => ({ default: m.HrDocumentsModule }))
+);
+const MeasurementsModule = lazy(() =>
+  import('./components/DocumentsCompliance').then((m) => ({ default: m.MeasurementsModule }))
+);
+const WorkerDocumentsModule = lazy(() =>
+  import('./components/DocumentsCompliance').then((m) => ({ default: m.WorkerDocumentsModule }))
+);
+const SiteFinancialsModule = lazy(() =>
+  import('./components/SiteFinancialsAndRegistrations').then((m) => ({ default: m.SiteFinancialsModule }))
+);
+const StaffRegistrationsModule = lazy(() =>
+  import('./components/SiteFinancialsAndRegistrations').then((m) => ({ default: m.StaffRegistrationsModule }))
+);
+const AuditBackupModule = lazy(() =>
+  import('./components/StaffPortalAndSystem').then((m) => ({ default: m.AuditBackupModule }))
+);
+const ChangePasswordModal = lazy(() =>
+  import('./components/StaffPortalAndSystem').then((m) => ({ default: m.ChangePasswordModal }))
+);
+const NotificationsModule = lazy(() =>
+  import('./components/StaffPortalAndSystem').then((m) => ({ default: m.NotificationsModule }))
+);
+const OwnerProfileModal = lazy(() =>
+  import('./components/StaffPortalAndSystem').then((m) => ({ default: m.OwnerProfileModal }))
+);
+const StaffPortalModule = lazy(() =>
+  import('./components/StaffPortalAndSystem').then((m) => ({ default: m.StaffPortalModule }))
+);
+const ArchivedFilesModule = lazy(() =>
+  import('./components/ArchivedFilesModule').then((m) => ({ default: m.ArchivedFilesModule }))
+);
+const IoclFormsModule = lazy(() =>
+  import('./components/PayrollAndIoclModule').then((m) => ({ default: m.IoclFormsModule }))
+);
+const PayrollModule = lazy(() =>
+  import('./components/PayrollAndIoclModule').then((m) => ({ default: m.PayrollModule }))
+);
+const EmailSystemModule = lazy(() =>
+  import('./components/EmailSystemModule').then((m) => ({ default: m.EmailSystemModule }))
+);
+const PdfToolsModule = lazy(() =>
+  import('./components/PdfToolsModule').then((m) => ({ default: m.PdfToolsModule }))
+);
+const AttendanceApprovalModule = lazy(() =>
+  import('./components/AttendanceApprovalModule').then((m) => ({ default: m.AttendanceApprovalModule }))
+);
+const DocumentFolderManagerModule = lazy(() =>
+  import('./components/DocumentFolderManagerModule').then((m) => ({ default: m.DocumentFolderManagerModule }))
+);
+const WorkerBankAccountsModule = lazy(() =>
+  import('./components/WorkerBankAccountsModule').then((m) => ({ default: m.WorkerBankAccountsModule }))
+);
+const SupervisorDashboardModule = lazy(() =>
+  import('./components/SupervisorModule').then((m) => ({ default: m.SupervisorDashboardModule }))
+);
+const SupervisorManagementModule = lazy(() =>
+  import('./components/SupervisorModule').then((m) => ({ default: m.SupervisorManagementModule }))
+);
+const SystemHealthModule = lazy(() =>
+  import('./components/SystemHealthModule').then((m) => ({ default: m.SystemHealthModule }))
+);
+const LeaveManagementModule = lazy(() =>
+  import('./components/LeaveManagementModule').then((m) => ({ default: m.LeaveManagementModule }))
+);
+const PermissionsAssignmentsModule = lazy(() =>
+  import('./components/PermissionsAssignmentsModule').then((m) => ({ default: m.PermissionsAssignmentsModule }))
+);
+const AndroidAppApkModule = lazy(() =>
+  import('./components/AndroidAppApkModule').then((m) => ({ default: m.AndroidAppApkModule }))
+);
+const BiometricAttendanceModule = lazy(() =>
+  import('./components/BiometricAttendanceModule').then((m) => ({ default: m.BiometricAttendanceModule }))
+);
+const WorkOrderAttendanceAssignmentModule = lazy(() =>
+  import('./components/WorkOrderAttendanceAssignmentModule').then((m) => ({
+    default: m.WorkOrderAttendanceAssignmentModule,
+  }))
+);
+const AttendanceSuiteModule = lazy(() =>
+  import('./components/AttendanceSuiteModule').then((m) => ({ default: m.AttendanceSuiteModule }))
+);
+const SelfiePunchModule = lazy(() =>
+  import('./components/AttendanceSuiteModule').then((m) => ({ default: m.SelfiePunchModule }))
+);
+const AccommodationKitchenModule = lazy(() =>
+  import('./components/AccommodationKitchenModule').then((m) => ({ default: m.AccommodationKitchenModule }))
+);
+const OnlineDocumentWorkspaceModule = lazy(() =>
+  import('./components/OnlineDocumentWorkspaceModule').then((m) => ({ default: m.OnlineDocumentWorkspaceModule }))
+);
 import {
+  isAdminLoginRoute,
   isLoginRoute,
   PUBLIC_PAGES,
   resolvePublicPageFromPathname,
@@ -203,13 +317,113 @@ const HR_ALLOWED_MODULE_IDS = new Set([
   'acc-reports',
 ]);
 
-function WorkOrderScopedView({ children }: { children: React.ReactNode }) {
+function WorkOrderScopedView({
+  refreshVersion = 0,
+  children,
+}: {
+  refreshVersion?: number;
+  children: React.ReactNode;
+}) {
   const { activeContractId } = useActiveWorkOrder();
-  return <div key={activeContractId || 'all'}>{children}</div>;
+  return <div key={`${activeContractId || 'all'}-${refreshVersion}`}>{children}</div>;
+}
+
+class PortalModuleErrorBoundary extends React.Component<
+  {
+    resetKey: string;
+    moduleLabel: string;
+    onReturnDashboard: () => void;
+    children: React.ReactNode;
+  },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: {
+    resetKey: string;
+    moduleLabel: string;
+    onReturnDashboard: () => void;
+    children: React.ReactNode;
+  }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return {
+      hasError: true,
+      message: error?.message || 'An unexpected error occurred while rendering this module.',
+    };
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false, message: '' });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="my-6 max-w-xl mx-auto bg-white border border-red-200 rounded-lg p-6 shadow-xs">
+          <div className="flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+            <div className="min-w-0 flex-1">
+              <h2 className="text-base font-semibold text-slate-900">
+                Could not display {this.props.moduleLabel}
+              </h2>
+              <p className="mt-1 text-xs text-slate-600 break-words">{this.state.message}</p>
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => this.setState({ hasError: false, message: '' })}
+                  className="px-3 py-1.5 text-xs font-semibold text-white bg-[#0B4EA2] hover:bg-[#093E82] rounded-md transition-colors"
+                >
+                  Reload Module
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    this.setState({ hasError: false, message: '' });
+                    this.props.onReturnDashboard();
+                  }}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md transition-colors"
+                >
+                  Return to Dashboard
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function PageLoadingFallback() {
+  return (
+    <div className="min-h-screen bg-[#F8FAFC] flex flex-col items-center justify-center px-6">
+      <CompanyBrandLockup variant="loading" />
+      <div className="mt-6 flex items-center gap-2 text-xs text-slate-500">
+        <Loader2 className="w-4 h-4 animate-spin text-[#0B4EA2]" />
+        <span>Loading workspace...</span>
+      </div>
+    </div>
+  );
+}
+
+function ModuleLoadingFallback() {
+  return (
+    <div className="py-16 flex flex-col items-center justify-center gap-3 text-slate-500">
+      <Loader2 className="w-6 h-6 animate-spin text-[#0B4EA2]" />
+      <span className="text-xs font-medium">Loading module...</span>
+    </div>
+  );
 }
 
 export default function App() {
-  const [booting, setBooting] = useState(true);
+  const [booting, setBooting] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? isLoginRoute(window.location.pathname) : false
+  );
   const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [activeModule, setActiveModule] = useState('dashboard');
@@ -223,22 +437,47 @@ export default function App() {
   const [signedOutNotice, setSignedOutNotice] = useState('');
   const [portalRecentWork, setPortalRecentWork] = useState<{
     last_module: string | null;
+    last_visited_at?: string | null;
     recent_work: Array<{
       id: number;
       details: string;
       action: string;
       entity: string;
+      entity_id?: string;
+      user_email?: string;
+      user_role?: string;
       created_at: string;
       module_id: string;
       module_label: string;
     }>;
     storage_status?: {
+      wal_checkpointed_at?: string | null;
+      db_size_bytes?: number;
+      wal_size_bytes?: number;
       total_verified_backups?: number;
+      latest_backup_at?: string | null;
+      local_status?: string;
+      latest_backup?: {
+        filename?: string;
+        created_at?: string;
+        local_status?: string;
+        remote_status?: string;
+      } | null;
     };
   } | null>(null);
+  const [bootstrapAlerts, setBootstrapAlerts] = useState<Array<{
+    id: string;
+    category: string;
+    severity: 'critical' | 'warning' | 'info';
+    title: string;
+    detail: string;
+    module: string;
+  }> | null>(null);
   const [dismissedPortalWorkCard, setDismissedPortalWorkCard] = useState(false);
   const [dataRefreshVersion, setDataRefreshVersion] = useState(0);
   const [pendingOfficeDocId, setPendingOfficeDocId] = useState<number | null>(null);
+  const userIdRef = React.useRef<number | null>(null);
+  userIdRef.current = user?.id ?? null;
   const [currentPathname, setCurrentPathname] = useState<string>(() =>
     typeof window !== 'undefined' ? window.location.pathname || '/' : '/'
   );
@@ -263,29 +502,71 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  const authCheckInFlightRef = React.useRef<Promise<void> | null>(null);
+
   async function checkAuthStatus() {
-    try {
-      const res = await apiFetch<{ needsAdminSetup: boolean }>('/api/auth/status');
-      setNeedsAdminSetup(res.needsAdminSetup);
-    } catch {
-      // Fallback handled on retry
-    } finally {
-      setBooting(false);
+    if (authCheckInFlightRef.current) {
+      return authCheckInFlightRef.current;
     }
+    const run = (async () => {
+      try {
+        const statusRes = await apiFetch<{
+          needsAdminSetup: boolean;
+          authenticated?: boolean;
+          user?: AuthUser | null;
+        }>('/api/auth/status?include_user=1', { timeoutMs: 8000 });
+        setNeedsAdminSetup(Boolean(statusRes.needsAdminSetup));
+        if (statusRes.user) {
+          setUser((prev) => prev || statusRes.user!);
+        }
+      } catch {
+        // Fallback handled on retry
+      } finally {
+        setBooting(false);
+        authCheckInFlightRef.current = null;
+      }
+    })();
+    authCheckInFlightRef.current = run;
+    return run;
   }
+
+  useEffect(() => {
+    setCloudSyncAdminSessionActive(user?.role === 'admin');
+  }, [user?.role]);
 
   useEffect(() => {
     const unsubscribe = subscribeCloudSyncStatus(setCloudStatus);
     const cleanupOffline = initOfflineQueueSync(getAuthToken);
+    let checkingExpiry = false;
+    const unsubscribeExpired = subscribeSessionExpired(() => {
+      if (!userIdRef.current || checkingExpiry) return;
+      checkingExpiry = true;
+      void apiFetch<{ user?: AuthUser }>('/api/auth/me', { timeoutMs: 6000 })
+        .catch((err: unknown) => {
+          const status = (err as { status?: number })?.status;
+          if (status === 401 || status === 403) {
+            setAuthToken(null);
+            setCloudSyncAdminSessionActive(false);
+            setUser(null);
+            setSignedOutNotice('Your session expired. Please sign in again to continue.');
+          }
+        })
+        .finally(() => {
+          checkingExpiry = false;
+        });
+    });
     initCloudPersistenceObserver((mergedCount) => {
-      void checkAuthStatus();
       if (mergedCount > 0) {
+        if (!userIdRef.current) {
+          void checkAuthStatus();
+        }
         setDataRefreshVersion((v) => v + 1);
       }
     });
-    checkAuthStatus();
+    void checkAuthStatus();
     return () => {
       unsubscribe();
+      unsubscribeExpired();
       cleanupOffline();
     };
   }, []);
@@ -348,6 +629,7 @@ export default function App() {
 
   useEffect(() => {
     if (!user) return;
+    let cancelled = false;
     void flushOfflineQueue(getAuthToken);
     if (user.role === 'staff') {
       setActiveModule('staff-portal');
@@ -360,91 +642,115 @@ export default function App() {
     }
     setDismissedPortalWorkCard(false);
     setPortalRecentWork(null);
-    if (user.role === 'admin') {
-      void hydrateServerFromCloud().then((res) => {
-        if (res.mergedCount > 0 || res.restoredFilesCount > 0) {
-          setDataRefreshVersion((v) => v + 1);
-          apiFetch<{
-            last_module: string | null;
-            recent_work: Array<{
-              id: number;
-              details: string;
-              action: string;
-              entity: string;
-              created_at: string;
-              module_id: string;
-              module_label: string;
-            }>;
-            storage_status?: { total_verified_backups?: number };
-          }>('/api/work/recent')
-            .then((w) => setPortalRecentWork(w))
-            .catch(() => {});
-        }
-      });
-    }
+    setBootstrapAlerts(null);
+
+    // Single consolidated post-login bootstrap request (replaces 5 separate startup requests)
     apiFetch<{
-      last_module: string | null;
-      recent_work: Array<{
-        id: number;
-        details: string;
-        action: string;
-        entity: string;
-        created_at: string;
-        module_id: string;
-        module_label: string;
+      alerts?: Array<{
+        id: string;
+        category: string;
+        severity: 'critical' | 'warning' | 'info';
+        title: string;
+        detail: string;
+        module: string;
       }>;
-      storage_status?: { total_verified_backups?: number };
-    }>('/api/work/recent')
-      .then((res) => setPortalRecentWork(res))
-      .catch(() => {});
-    apiFetch<{ count: number }>('/api/notifications')
-      .then((res) => setAlertCount(res.count || 0))
-      .catch(() => {});
-    if (user.role === 'admin') {
-      apiFetch<{ counts?: { pending_batches?: number } }>('/api/attendance/approvals?status=pending')
-        .then((res) => setPendingAttApprovalCount(res.counts?.pending_batches || 0))
-        .catch(() => {});
-    } else {
-      setPendingAttApprovalCount(0);
-    }
-    if (user.role === 'admin' || user.role === 'manager') {
-      apiFetch<{ pending_count?: number }>('/api/leave-requests/pending-count')
-        .then((res) => setPendingLeaveCount(res.pending_count || 0))
-        .catch(() => {});
-      apiFetch<{
-        effective?: {
-          company_name?: string;
-          company_address?: string;
-          contractor_pf_code?: string;
-          contractor_esic_code?: string;
-          labour_license_no?: string;
-          iocl_vendor_code?: string;
+      alert_count?: number;
+      recent_work?: {
+        last_module: string | null;
+        last_visited_at?: string | null;
+        recent_work: Array<{
+          id: number;
+          details: string;
+          action: string;
+          entity: string;
+          entity_id?: string;
+          user_email?: string;
+          user_role?: string;
+          created_at: string;
+          module_id: string;
+          module_label: string;
+        }>;
+        storage_status?: {
+          wal_checkpointed_at?: string | null;
+          db_size_bytes?: number;
+          wal_size_bytes?: number;
+          total_verified_backups?: number;
+          latest_backup_at?: string | null;
+          local_status?: string;
+          latest_backup?: {
+            filename?: string;
+            created_at?: string;
+            local_status?: string;
+            remote_status?: string;
+          } | null;
         };
-      }>('/api/statutory-config')
-        .then((res) => {
-          if (res.effective) setReportCompanyHeader(res.effective);
-        })
-        .catch(() => {});
+      };
+      pending_attendance_approval_count?: number;
+      pending_leave_count?: number;
+      statutory_config?: {
+        company_name?: string;
+        company_address?: string;
+        contractor_pf_code?: string;
+        contractor_esic_code?: string;
+        labour_license_no?: string;
+        iocl_vendor_code?: string;
+      } | null;
+    }>('/api/auth/bootstrap')
+      .then((boot) => {
+        if (cancelled) return;
+        if (boot.recent_work) setPortalRecentWork(boot.recent_work);
+        if (Array.isArray(boot.alerts)) setBootstrapAlerts(boot.alerts);
+        setAlertCount(boot.alert_count || 0);
+        setPendingAttApprovalCount(user.role === 'admin' ? boot.pending_attendance_approval_count || 0 : 0);
+        setPendingLeaveCount(user.role === 'admin' || user.role === 'manager' ? boot.pending_leave_count || 0 : 0);
+        if (boot.statutory_config) setReportCompanyHeader(boot.statutory_config);
+      })
+      .catch(() => {});
+
+    // Defer background cloud hydration so initial Admin login and dashboard render stay fast
+    let hydrateTimer: number | null = null;
+    if (user.role === 'admin') {
+      hydrateTimer = window.setTimeout(() => {
+        if (cancelled) return;
+        void hydrateServerFromCloud().then((res) => {
+          if (cancelled) return;
+          if (res.mergedCount > 0 || res.restoredFilesCount > 0) {
+            setDataRefreshVersion((v) => v + 1);
+            apiFetch<typeof portalRecentWork>('/api/work/recent')
+              .then((w) => {
+                if (!cancelled && w) setPortalRecentWork(w);
+              })
+              .catch(() => {});
+          }
+        });
+      }, 2500);
     }
-  }, [user]);
+
+    return () => {
+      cancelled = true;
+      if (hydrateTimer !== null) window.clearTimeout(hydrateTimer);
+    };
+  }, [user?.id, user?.role]);
 
   async function handleLogout() {
     const signedOutName = user?.full_name || '';
     try {
-      await apiFetch('/api/auth/logout', { method: 'POST' });
+      await apiFetch('/api/auth/logout', { method: 'POST', timeoutMs: 8000 });
     } catch {
       // Proceed with client logout regardless
     }
     setAuthToken(null);
+    setCloudSyncAdminSessionActive(false);
     clearGoogleDriveAccessToken();
     setUser(null);
     setPortalRecentWork(null);
+    setBootstrapAlerts(null);
     setDismissedPortalWorkCard(false);
     setAlertCount(0);
     setPendingAttApprovalCount(0);
     setPendingLeaveCount(0);
     setMobileMenuOpen(false);
-    const nextPath = currentPathname.toLowerCase().startsWith('/gk-admin-access') ? '/gk-admin-access' : '/login';
+    const nextPath = isAdminLoginRoute(currentPathname) ? '/gk-admin-access' : '/login';
     setCurrentPathname(nextPath);
     try {
       window.history.replaceState(null, '', nextPath);
@@ -459,15 +765,7 @@ export default function App() {
   }
 
   if (booting) {
-    return (
-      <div className="min-h-screen bg-[#F8FAFC] flex flex-col items-center justify-center px-6">
-        <CompanyBrandLockup variant="loading" />
-        <div className="mt-6 flex items-center gap-2 text-xs text-slate-500">
-          <Loader2 className="w-4 h-4 animate-spin text-[#0B4EA2]" />
-          <span>Loading workspace...</span>
-        </div>
-      </div>
-    );
+    return <PageLoadingFallback />;
   }
 
   if (!user) {
@@ -478,27 +776,32 @@ export default function App() {
 
     if (showAuthPortal) {
       return (
-        <AuthScreen
-          needsAdminSetup={needsAdminSetup}
-          signedOutNotice={signedOutNotice}
-          onClearSignedOutNotice={() => setSignedOutNotice('')}
-          onBackToWebsite={() => navigatePublicPath('/')}
-          onAuthenticated={(u) => {
-            setSignedOutNotice('');
-            setUser(u);
-          }}
-          onAdminSetupComplete={() => setNeedsAdminSetup(false)}
-        />
+        <Suspense fallback={<PageLoadingFallback />}>
+          <AuthScreen
+            needsAdminSetup={needsAdminSetup}
+            currentPathname={currentPathname}
+            signedOutNotice={signedOutNotice}
+            onClearSignedOutNotice={() => setSignedOutNotice('')}
+            onBackToWebsite={() => navigatePublicPath('/')}
+            onAuthenticated={(u) => {
+              setSignedOutNotice('');
+              setUser(u);
+            }}
+            onAdminSetupComplete={() => setNeedsAdminSetup(false)}
+          />
+        </Suspense>
       );
     }
 
     const publicPageId: PublicPageId = resolvePublicPageFromPathname(currentPathname) || 'home';
     return (
-      <PublicCompanyWebsite
-        currentPage={publicPageId}
-        onNavigatePage={(pageId) => navigatePublicPath(PUBLIC_PAGES[pageId].path)}
-        onOpenPortalLogin={() => navigatePublicPath('/login')}
-      />
+      <Suspense fallback={<PageLoadingFallback />}>
+        <PublicCompanyWebsite
+          currentPage={publicPageId}
+          onNavigatePage={(pageId) => navigatePublicPath(PUBLIC_PAGES[pageId].path)}
+          onOpenPortalLogin={() => navigatePublicPath('/login')}
+        />
+      </Suspense>
     );
   }
 
@@ -603,11 +906,26 @@ export default function App() {
   function renderActiveView() {
     switch (currentNav.id) {
       case 'dashboard':
-        return <DashboardReports user={user!} mode="dashboard" onNavigate={navigateTo} />;
+        return (
+          <DashboardReports
+            user={user!}
+            mode="dashboard"
+            onNavigate={navigateTo}
+            initialAlerts={bootstrapAlerts}
+            initialRecentWork={portalRecentWork}
+          />
+        );
       case 'supervisor-dashboard':
         return <SupervisorDashboardModule user={user!} onNavigate={navigateTo} />;
       case 'reports':
-        return <DashboardReports user={user!} mode="reports" onNavigate={navigateTo} />;
+        return (
+          <DashboardReports
+            user={user!}
+            mode="reports"
+            onNavigate={navigateTo}
+            initialAlerts={bootstrapAlerts}
+          />
+        );
       case 'locations':
         return <LocationsModule user={user!} />;
       case 'contracts':
@@ -980,7 +1298,7 @@ export default function App() {
           </div>
         </header>
 
-        <main key={`${user.id}-${dataRefreshVersion}`} className="flex-1 p-4 sm:p-6 lg:p-8 pb-20 lg:pb-8 max-w-[1440px] w-full mx-auto">
+        <main key={user.id} className="flex-1 p-4 sm:p-6 lg:p-8 pb-20 lg:pb-8 max-w-[1440px] w-full mx-auto">
           {cloudStatus.lastRecoveryBanner && (
             <div className="mb-4 px-4 py-3 bg-emerald-50 border border-emerald-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-900">
               <div className="flex items-center gap-2 font-medium">
@@ -1081,7 +1399,15 @@ export default function App() {
             moduleLabel={currentNav.label}
             onImported={() => setDataRefreshVersion((v) => v + 1)}
           />
-          <WorkOrderScopedView>{renderActiveView()}</WorkOrderScopedView>
+          <WorkOrderScopedView refreshVersion={dataRefreshVersion}>
+            <PortalModuleErrorBoundary
+              resetKey={`${currentNav.id}-${dataRefreshVersion}`}
+              moduleLabel={currentNav.label}
+              onReturnDashboard={() => navigateTo('dashboard')}
+            >
+              <Suspense fallback={<ModuleLoadingFallback />}>{renderActiveView()}</Suspense>
+            </PortalModuleErrorBoundary>
+          </WorkOrderScopedView>
         </main>
 
         <footer className="border-t border-slate-200 bg-white px-4 sm:px-6 py-3 pb-20 lg:pb-3 shrink-0">
@@ -1142,14 +1468,20 @@ export default function App() {
 
       <OfflineIndicator />
 
-      <ChangePasswordModal open={passwordModalOpen} onClose={() => setPasswordModalOpen(false)} />
-      {user.role === 'admin' && (
-        <OwnerProfileModal
-          open={ownerModalOpen}
-          user={user}
-          onClose={() => setOwnerModalOpen(false)}
-          onUserUpdated={(updated) => setUser(updated)}
-        />
+      {passwordModalOpen && (
+        <Suspense fallback={null}>
+          <ChangePasswordModal open={passwordModalOpen} onClose={() => setPasswordModalOpen(false)} />
+        </Suspense>
+      )}
+      {user.role === 'admin' && ownerModalOpen && (
+        <Suspense fallback={null}>
+          <OwnerProfileModal
+            open={ownerModalOpen}
+            user={user}
+            onClose={() => setOwnerModalOpen(false)}
+            onUserUpdated={(updated) => setUser(updated)}
+          />
+        </Suspense>
       )}
     </div>
     </WorkOrderProvider>

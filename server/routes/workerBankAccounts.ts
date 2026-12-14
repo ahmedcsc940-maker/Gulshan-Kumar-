@@ -36,8 +36,32 @@ import {
   normalizeIfscCode,
   normalizeUpiId,
 } from '../bankCrypto.ts';
+import { lookupIfscDetails } from '../ifscLookup.ts';
+import {
+  commitSmartBankSelectedRows,
+  detectSmartBankAccountsFromFile,
+  listSmartBankImportHistory,
+  matchAndValidateSmartBankRows,
+  type SmartBankCommitRowInput,
+  type SmartBankRecheckInputRow,
+} from '../smartBankAutoFill.ts';
 
 export const workerBankAccountsRouter = Router();
+
+// ==================== IFSC AUTO-DETECT (BANK & BRANCH) ====================
+workerBankAccountsRouter.get('/worker-bank-accounts/ifsc/:code', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const rawCode = String(req.params.code || '').trim();
+  const result = await lookupIfscDetails(rawCode);
+  if (!isValidIfscCode(result.ifsc_code)) {
+    res.status(400).json({
+      ok: false,
+      error: 'Invalid IFSC format. Must be 11 characters (e.g. SBIN0001234).',
+      ...result,
+    });
+    return;
+  }
+  res.json({ ok: true, ...result });
+});
 
 const ALLOWED_PROOF_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp']);
 const ALLOWED_PROOF_MIMES = new Set([
@@ -548,7 +572,7 @@ workerBankAccountsRouter.post(
   requireAuth,
   requireRole('admin', 'manager'),
   bankProofUpload.single('proof_file'),
-  (req: AuthedRequest, res: Response) => {
+  async (req: AuthedRequest, res: Response) => {
     if (isSupervisorUser(req.user)) {
       res.status(403).json({ error: 'Access denied: Supervisors cannot modify bank account details.' });
       return;
@@ -589,19 +613,63 @@ workerBankAccountsRouter.post(
       return;
     }
 
+    const insertOnlyRaw = String(req.body?.insert_only || '').trim().toLowerCase();
+    const isInsertOnly = insertOnlyRaw === 'true' || insertOnlyRaw === '1' || insertOnlyRaw === 'yes';
+
+    if (isInsertOnly) {
+      const anyExistingForWorker = db
+        .prepare(
+          `SELECT id, COALESCE(NULLIF(record_code, ''), 'BNK-' || printf('%04d', id)) as record_code,
+                  account_number_masked, account_number_hash, COALESCE(is_deleted, 0) as is_deleted
+           FROM worker_bank_accounts
+           WHERE worker_id = ?
+           LIMIT 1`
+        )
+        .get(workerId) as
+        | { id: number; record_code: string; account_number_masked: string; account_number_hash: string; is_deleted: number }
+        | undefined;
+
+      if (anyExistingForWorker) {
+        const incomingAcct = normalizeAccountNumber(req.body?.account_number || '');
+        const incomingHash = incomingAcct ? hashBankAccountNumber(incomingAcct) : '';
+        if (anyExistingForWorker.is_deleted === 0 && incomingHash && incomingHash === anyExistingForWorker.account_number_hash) {
+          res.status(409).json({
+            code: 'EXISTING_DUPLICATE',
+            error: `Skipped safely: ${worker.name} (${worker.staff_code}) already has this exact bank account saved (${anyExistingForWorker.record_code} / ${anyExistingForWorker.account_number_masked}). Existing data was NOT modified.`,
+          });
+          return;
+        }
+        res.status(409).json({
+          code: 'MANUAL_REVIEW',
+          error:
+            anyExistingForWorker.is_deleted === 0
+              ? `Existing record protected: ${worker.name} (${worker.staff_code}) already has bank account ${anyExistingForWorker.record_code} (${anyExistingForWorker.account_number_masked}). Passbook import is INSERT-only and will NOT overwrite existing records. Open the worker's Bank Details editor if an intentional manual update is needed.`
+              : `Existing record protected: ${worker.name} (${worker.staff_code}) has an archived bank account record (${anyExistingForWorker.record_code}). Passbook import is INSERT-only — please review manually.`,
+        });
+        return;
+      }
+    }
+
     const existing = db
       .prepare(`SELECT * FROM worker_bank_accounts WHERE worker_id = ? AND COALESCE(is_deleted, 0) = 0`)
       .get(workerId) as WorkerBankRow | undefined;
 
-    const bankName = String(req.body?.bank_name || '').trim();
+    let bankName = String(req.body?.bank_name || '').trim();
     const accountHolderName = String(req.body?.account_holder_name || '').trim();
     const rawAccountNumber = normalizeAccountNumber(req.body?.account_number || '');
     const rawConfirmAccountNumber = normalizeAccountNumber(req.body?.confirm_account_number || '');
     const ifscCode = normalizeIfscCode(req.body?.ifsc_code || '');
-    const branchName = String(req.body?.branch_name || '').trim();
+    let branchName = String(req.body?.branch_name || '').trim();
     const rawUpiId = normalizeUpiId(req.body?.upi_id || '');
     const clearUpi = String(req.body?.clear_upi || '') === 'true';
     const changeRemarks = String(req.body?.remarks || '').trim().slice(0, 400);
+
+    // Auto-fill missing branch or bank name from validated IFSC code before strict validation
+    if (isValidIfscCode(ifscCode) && (!branchName || !bankName)) {
+      const lookedUp = await lookupIfscDetails(ifscCode);
+      if (!branchName && lookedUp.branch_name) branchName = lookedUp.branch_name.slice(0, 120);
+      if (!bankName && lookedUp.bank_name) bankName = lookedUp.bank_name.slice(0, 120);
+    }
 
     // Strict field validation
     if (!bankName || bankName.length > 120) {
@@ -945,12 +1013,14 @@ workerBankAccountsRouter.post(
           );
         }
 
-        // Keep legacy workers bank summary columns synced strictly with MASKED account number (no raw plaintext written)
-        db.prepare(
-          `UPDATE workers
-           SET bank_name = ?, bank_ifsc = ?, bank_account_number = ?, updated_by = ?, updated_at = datetime('now')
-           WHERE id = ?`
-        ).run(bankName, ifscCode, accountNumberMasked, req.user!.id, worker.id);
+        // Keep legacy workers bank summary columns synced strictly with MASKED account number (skip during INSERT-only import)
+        if (!isInsertOnly) {
+          db.prepare(
+            `UPDATE workers
+             SET bank_name = ?, bank_ifsc = ?, bank_account_number = ?, updated_by = ?, updated_at = datetime('now')
+             WHERE id = ?`
+          ).run(bankName, ifscCode, accountNumberMasked, req.user!.id, worker.id);
+        }
 
         // Immutable audit history entry (masked snapshots only)
         db.prepare(
@@ -1945,11 +2015,11 @@ STRICT RULES:
         : [];
 
       const docType = String(parsed.document_type || 'Bank Passbook').trim() || 'Bank Passbook';
-      const bankName = String(parsed.bank_name || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      let bankName = String(parsed.bank_name || '').replace(/\s+/g, ' ').trim().slice(0, 120);
       const accountHolderName = String(parsed.account_holder_name || '').replace(/\s+/g, ' ').trim().slice(0, 120);
       const accountNumber = normalizeAccountNumber(String(parsed.account_number || ''));
       const ifscCode = normalizeExtractedIfsc(parsed.ifsc_code);
-      const branchName = String(parsed.branch_name || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      let branchName = String(parsed.branch_name || '').replace(/\s+/g, ' ').trim().slice(0, 120);
       const upiId = normalizeUpiId(String(parsed.upi_id || ''));
       const micrCode = String(parsed.micr_code || '').replace(/\D/g, '').slice(0, 9);
       const cifNumber = String(parsed.cif_number || '').replace(/\s+/g, '').trim().slice(0, 30);
@@ -1957,6 +2027,17 @@ STRICT RULES:
         parsed.confidence === 'high' || parsed.confidence === 'medium' || parsed.confidence === 'low'
           ? parsed.confidence
           : 'medium';
+
+      // Auto-detect Branch Name (and Bank Name if missing) from validated IFSC code
+      if (ifscCode && isValidIfscCode(ifscCode)) {
+        const ifscInfo = await lookupIfscDetails(ifscCode);
+        if (!branchName && ifscInfo.branch_name) {
+          branchName = ifscInfo.branch_name.slice(0, 120);
+        }
+        if (!bankName && ifscInfo.bank_name) {
+          bankName = ifscInfo.bank_name.slice(0, 120);
+        }
+      }
 
       if (accountNumber && !isValidAccountNumber(accountNumber)) {
         warnings.push(
@@ -2107,5 +2188,139 @@ STRICT RULES:
       const details = extractGeminiErrorDetails(err);
       res.status(details.status).json({ error: details.message });
     }
+  }
+);
+
+// ================= SMART BANK ACCOUNT AUTO-FILL & ADMIN-CONTROLLED IMPORT =================
+
+const smartBankUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 15 * 1024 * 1024, // 15 MB max for Excel / PDF / Image
+    files: 1,
+  },
+});
+
+workerBankAccountsRouter.post(
+  '/worker-bank-accounts/smart-import/detect',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  smartBankUpload.single('file'),
+  async (req: AuthedRequest, res: Response) => {
+    const user = req.user!;
+    if (isSupervisorUser(user)) {
+      res.status(403).json({ error: 'Access denied: Supervisors cannot access Smart Bank Account Import.' });
+      return;
+    }
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({
+        error: 'Please upload an Excel (.xlsx, .xls), PDF (.pdf), or Image (.jpg, .jpeg, .png) file.',
+      });
+      return;
+    }
+    try {
+      const preview = await detectSmartBankAccountsFromFile(user, {
+        buffer: file.buffer,
+        originalname: file.originalname || 'upload',
+      });
+      res.json(preview);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to detect bank account details from file.';
+      const status = /Unsupported file|Invalid |empty|corrupted/i.test(msg) ? 400 : 500;
+      res.status(status).json({ error: msg });
+    }
+  }
+);
+
+workerBankAccountsRouter.post(
+  '/worker-bank-accounts/smart-import/recheck',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  async (req: AuthedRequest, res: Response) => {
+    const user = req.user!;
+    if (isSupervisorUser(user)) {
+      res.status(403).json({ error: 'Access denied: Supervisors cannot access Smart Bank Account Import.' });
+      return;
+    }
+    const rows = Array.isArray(req.body?.rows) ? (req.body.rows as SmartBankRecheckInputRow[]) : [];
+    if (rows.length === 0) {
+      res.status(400).json({ error: 'No rows provided for validation.' });
+      return;
+    }
+    if (rows.length > 500) {
+      res.status(400).json({ error: 'Maximum 500 rows can be validated per batch.' });
+      return;
+    }
+    try {
+      const result = await matchAndValidateSmartBankRows(user, rows, {
+        preserveExplicitWorkerIds: true,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err: unknown) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to re-validate bank account rows.',
+      });
+    }
+  }
+);
+
+workerBankAccountsRouter.post(
+  '/worker-bank-accounts/smart-import/commit',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  async (req: AuthedRequest, res: Response) => {
+    const user = req.user!;
+    if (isSupervisorUser(user)) {
+      res.status(403).json({ error: 'Access denied: Supervisors cannot import bank account details.' });
+      return;
+    }
+
+    const selectedRows = Array.isArray(req.body?.selected_rows)
+      ? (req.body.selected_rows as SmartBankCommitRowInput[])
+      : [];
+    if (selectedRows.length === 0) {
+      res.status(400).json({ error: 'Select at least one matched website worker record before importing.' });
+      return;
+    }
+    if (selectedRows.length > 500) {
+      res.status(400).json({ error: 'Maximum 500 records can be imported per batch.' });
+      return;
+    }
+
+    try {
+      const result = await commitSmartBankSelectedRows(user, selectedRows, {
+        source_filename: String(req.body?.source_filename || 'Uploaded Document'),
+        source_format: String(req.body?.source_format || 'FILE'),
+        detection_method: String(req.body?.detection_method || 'Smart Bank Auto-Fill'),
+        total_detected: Number(req.body?.total_detected) || selectedRows.length,
+        matched_count: Number(req.body?.matched_count) || selectedRows.length,
+        unmatched_count: Number(req.body?.unmatched_count) || 0,
+        unmatched_names: Array.isArray(req.body?.unmatched_names)
+          ? req.body.unmatched_names.map((n: unknown) => String(n || '').trim()).filter(Boolean)
+          : [],
+      });
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Smart Bank Account import failed.';
+      const status = /Access denied/i.test(msg) ? 403 : /select at least one/i.test(msg) ? 400 : 500;
+      res.status(status).json({ error: msg });
+    }
+  }
+);
+
+workerBankAccountsRouter.get(
+  '/worker-bank-accounts/smart-import/history',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  (req: AuthedRequest, res: Response) => {
+    const user = req.user!;
+    if (isSupervisorUser(user)) {
+      res.status(403).json({ error: 'Access denied: Supervisors cannot view Bank Import History.' });
+      return;
+    }
+    const limit = Number(req.query.limit) || 50;
+    const batches = listSmartBankImportHistory(limit);
+    res.json({ ok: true, batches });
   }
 );

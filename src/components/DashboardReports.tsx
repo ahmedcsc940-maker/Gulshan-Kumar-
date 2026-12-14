@@ -216,48 +216,144 @@ export function DashboardReports({
   user,
   mode,
   onNavigate,
+  initialAlerts,
+  initialRecentWork,
 }: {
   user: AuthUser;
   mode: 'dashboard' | 'reports';
   onNavigate: (moduleId: string) => void;
+  initialAlerts?: NotificationItem[] | null;
+  initialRecentWork?: {
+    last_module: string | null;
+    last_visited_at?: string | null;
+    recent_work: Array<{
+      id: number;
+      action: string;
+      entity: string;
+      entity_id?: string;
+      details: string;
+      user_email?: string;
+      user_role?: string;
+      created_at: string;
+      module_id: string;
+      module_label: string;
+    }>;
+    storage_status?: RecentWorkResponse['storage_status'];
+  } | null;
 }) {
   const { activeContract, activeContractId, setActiveContractId } = useActiveWorkOrder();
   const [data, setData] = useState<DashboardSummary | null>(null);
-  const [alerts, setAlerts] = useState<NotificationItem[]>([]);
-  const [recentWork, setRecentWork] = useState<RecentWorkResponse | null>(null);
+  const [alerts, setAlerts] = useState<NotificationItem[]>(initialAlerts || []);
+  const [recentWork, setRecentWork] = useState<RecentWorkResponse | null>(
+    initialRecentWork
+      ? {
+          last_module: initialRecentWork.last_module,
+          last_visited_at: initialRecentWork.last_visited_at || null,
+          recent_work: initialRecentWork.recent_work.map((w) => ({
+            ...w,
+            entity_id: w.entity_id || '',
+            user_email: w.user_email || '',
+            user_role: w.user_role || '',
+          })),
+          storage_status: initialRecentWork.storage_status,
+        }
+      : null
+  );
   const [showAllRecentWork, setShowAllRecentWork] = useState(false);
   const [reportTab, setReportTab] = useState<'work-order' | 'location' | 'site-ytd' | 'monthly' | 'category'>('work-order');
   const [selectedMonth, setSelectedMonth] = useState<string>(CURRENT_MONTH_ISO());
   const [fyStartYear, setFyStartYear] = useState<number>(getDefaultFyStartYear());
   const [loading, setLoading] = useState(true);
+  const [detailsLoading, setDetailsLoading] = useState(false);
+  const [secondaryReady, setSecondaryReady] = useState(false);
+  const [woPage, setWoPage] = useState(1);
+  const [locPage, setLocPage] = useState(1);
   const [error, setError] = useState('');
+  const loadSeqRef = React.useRef(0);
+  const hasHydratedBootstrapRef = React.useRef(false);
 
-  async function loadData(monthParam = selectedMonth, fyParam = fyStartYear) {
-    setLoading(true);
+  // Sync alerts & recent work smoothly when App.tsx's single /api/auth/bootstrap resolves
+  useEffect(() => {
+    if (Array.isArray(initialAlerts)) {
+      setAlerts(initialAlerts);
+      hasHydratedBootstrapRef.current = true;
+    }
+  }, [initialAlerts]);
+
+  useEffect(() => {
+    if (initialRecentWork) {
+      setRecentWork({
+        last_module: initialRecentWork.last_module,
+        last_visited_at: initialRecentWork.last_visited_at || null,
+        recent_work: initialRecentWork.recent_work.map((w) => ({
+          ...w,
+          entity_id: w.entity_id || '',
+          user_email: w.user_email || '',
+          user_role: w.user_role || '',
+        })),
+        storage_status: initialRecentWork.storage_status,
+      });
+    }
+  }, [initialRecentWork]);
+
+  async function loadData(monthParam = selectedMonth, fyParam = fyStartYear, forceRefreshAux = false) {
+    const seq = ++loadSeqRef.current;
+    setLoading((prev) => (data ? prev : true));
+    setDetailsLoading(true);
     setError('');
+    setWoPage(1);
+    setLocPage(1);
     try {
       const params = new URLSearchParams({ month: monthParam, fy: String(fyParam) });
       if (activeContractId) params.set('contract_id', activeContractId);
       const qs = params.toString();
-      const [sumRes, notifRes, workRes] = await Promise.all([
+
+      // Phase 1: Fast core KPIs + period summary + chart (never blocks on heavy multi-subquery report tables)
+      if (mode === 'dashboard') {
+        const liteRes = await apiFetch<DashboardSummary>(`/api/dashboard/summary?lite=1&${qs}`);
+        if (loadSeqRef.current !== seq) return;
+        setData((prev) =>
+          prev
+            ? {
+                ...liteRes,
+                workOrderReport: prev.workOrderReport,
+                locationReport: prev.locationReport,
+                siteMonthlyYtdReport: prev.siteMonthlyYtdReport,
+                categoryBreakdown: prev.categoryBreakdown,
+              }
+            : liteRes
+        );
+        setLoading(false);
+        setSecondaryReady(true);
+      }
+
+      // Phase 2: Async background fetch of detailed report tables (and alerts/recentWork only on explicit refresh or when bootstrap absent)
+      const needAlerts = forceRefreshAux || (initialAlerts === undefined && !hasHydratedBootstrapRef.current);
+      const needRecentWork =
+        mode === 'dashboard' && (forceRefreshAux || (initialRecentWork === undefined && !hasHydratedBootstrapRef.current));
+
+      const [fullRes, notifRes, workRes] = await Promise.all([
         apiFetch<DashboardSummary>(`/api/dashboard/summary?${qs}`),
-        apiFetch<{ alerts: NotificationItem[] }>('/api/notifications'),
-        mode === 'dashboard'
-          ? apiFetch<RecentWorkResponse>('/api/work/recent').catch(() => null)
-          : Promise.resolve(null),
+        needAlerts ? apiFetch<{ alerts: NotificationItem[] }>('/api/notifications').catch(() => null) : Promise.resolve(null),
+        needRecentWork ? apiFetch<RecentWorkResponse>('/api/work/recent').catch(() => null) : Promise.resolve(null),
       ]);
-      setData(sumRes);
-      setAlerts(notifRes.alerts || []);
+      if (loadSeqRef.current !== seq) return;
+      setData(fullRes);
+      if (notifRes) setAlerts(notifRes.alerts || []);
       if (workRes) setRecentWork(workRes);
     } catch (err: unknown) {
+      if (loadSeqRef.current !== seq) return;
       setError(err instanceof Error ? err.message : 'Failed to load dashboard summary');
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) {
+        setLoading(false);
+        setDetailsLoading(false);
+      }
     }
   }
 
   useEffect(() => {
-    loadData(selectedMonth, fyStartYear);
+    void loadData(selectedMonth, fyStartYear, false);
   }, [selectedMonth, fyStartYear, mode, activeContractId]);
 
   const isAdmin = user.role === 'admin';
@@ -440,7 +536,7 @@ export function DashboardReports({
                 </option>
               ))}
             </select>
-            <button type="button" onClick={() => loadData(selectedMonth, fyStartYear)} className={secondaryBtnCls}>
+            <button type="button" onClick={() => void loadData(selectedMonth, fyStartYear, true)} className={secondaryBtnCls}>
               <RefreshCw className="w-4 h-4" />
               Refresh
             </button>
@@ -748,13 +844,13 @@ export function DashboardReports({
             </div>
           )}
 
-          {/* Today's Punching Dashboard (IST Asia/Kolkata, deduplicated unique counts, honest sync status) */}
-          {mode === 'dashboard' && (
+          {/* Today's Punching Dashboard (loads asynchronously after core KPIs paint) */}
+          {mode === 'dashboard' && secondaryReady && (
             <TodayPunchingDashboard user={user} onNavigate={onNavigate} />
           )}
 
-          {/* Material Stock Overview on Main Dashboard (Part 4) */}
-          {mode === 'dashboard' && (
+          {/* Material Stock Overview on Main Dashboard (loads asynchronously after core KPIs paint) */}
+          {mode === 'dashboard' && secondaryReady && (
             <MaterialStockOverview
               user={user}
               compact
@@ -951,7 +1047,11 @@ export function DashboardReports({
 
             {reportTab === 'work-order' && (
               <div className="overflow-x-auto">
-                {!data?.workOrderReport || data.workOrderReport.length === 0 ? (
+                {detailsLoading && (!data?.workOrderReport || data.workOrderReport.length === 0) ? (
+                  <div className="p-8 text-center text-xs text-slate-500">
+                    Loading Work Order report details...
+                  </div>
+                ) : !data?.workOrderReport || data.workOrderReport.length === 0 ? (
                   <div className="p-6">
                     <EmptyState
                       title="No Work Orders found"
@@ -961,84 +1061,119 @@ export function DashboardReports({
                     />
                   </div>
                 ) : (
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
-                        <th className="py-3 px-4">Work Order</th>
-                        <th className="py-3 px-4">Location</th>
-                        <th className="py-3 px-4 text-right">Workers / Present</th>
-                        <th className="py-3 px-4 text-right">Labour Paid</th>
-                        <th className="py-3 px-4 text-right">Approved Exp</th>
-                        {isAdmin && (
-                          <>
-                            <th className="py-3 px-4 text-right">RA Billed</th>
-                            <th className="py-3 px-4 text-right">RA Received</th>
-                          </>
-                        )}
-                        <th className="py-3 px-4 text-right">Workspace</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 text-sm">
-                      {data.workOrderReport.map((wo) => {
-                        const isSelected = activeContractId === String(wo.id);
-                        return (
-                          <tr
-                            key={wo.id}
-                            className={`hover:bg-slate-50/80 ${isSelected ? 'bg-[#0B4EA2]/[0.04]' : ''}`}
-                          >
-                            <td className="py-3 px-4">
-                              <div className="font-semibold text-slate-900 font-mono text-xs">{wo.work_order_number}</div>
-                              <div className="text-xs text-slate-500 truncate max-w-[200px]">{wo.client_name}</div>
-                            </td>
-                            <td className="py-3 px-4">
-                              <div className="text-slate-800 font-medium">{wo.location_name}</div>
-                              <div className="text-[11px] text-slate-500">{wo.status}</div>
-                            </td>
-                            <td className="py-3 px-4 text-right font-mono tabular-nums">
-                              <span className="font-semibold text-slate-900">{wo.workers}</span>
-                              <span className="text-xs text-emerald-700 ml-1">({wo.today_present} P)</span>
-                            </td>
-                            <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(wo.labour_paid)}</td>
-                            <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(wo.approved_expenses)}</td>
-                            {isAdmin && (
-                              <>
-                                <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(wo.ra_billed)}</td>
-                                <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-700 font-medium">
-                                  {formatINR(wo.ra_received)}
-                                </td>
-                              </>
-                            )}
-                            <td className="py-3 px-4 text-right whitespace-nowrap">
-                              {isSelected ? (
-                                <button
-                                  type="button"
-                                  onClick={() => setActiveContractId('')}
-                                  className="px-2.5 py-1 text-xs font-semibold text-[#0B4EA2] bg-[#0B4EA2]/10 border border-[#0B4EA2]/30 rounded hover:bg-[#0B4EA2]/15"
-                                >
-                                  Active · Show All
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => setActiveContractId(String(wo.id))}
-                                  className="px-2.5 py-1 text-xs font-medium text-white bg-[#0B4EA2] hover:bg-[#083B7D] rounded"
-                                >
-                                  Open WO
-                                </button>
+                  <>
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                          <th className="py-3 px-4">Work Order</th>
+                          <th className="py-3 px-4">Location</th>
+                          <th className="py-3 px-4 text-right">Workers / Present</th>
+                          <th className="py-3 px-4 text-right">Labour Paid</th>
+                          <th className="py-3 px-4 text-right">Approved Exp</th>
+                          {isAdmin && (
+                            <>
+                              <th className="py-3 px-4 text-right">RA Billed</th>
+                              <th className="py-3 px-4 text-right">RA Received</th>
+                            </>
+                          )}
+                          <th className="py-3 px-4 text-right">Workspace</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 text-sm">
+                        {data.workOrderReport.slice((woPage - 1) * 15, woPage * 15).map((wo) => {
+                          const isSelected = activeContractId === String(wo.id);
+                          return (
+                            <tr
+                              key={wo.id}
+                              className={`hover:bg-slate-50/80 ${isSelected ? 'bg-[#0B4EA2]/[0.04]' : ''}`}
+                            >
+                              <td className="py-3 px-4">
+                                <div className="font-semibold text-slate-900 font-mono text-xs">{wo.work_order_number}</div>
+                                <div className="text-xs text-slate-500 truncate max-w-[200px]">{wo.client_name}</div>
+                              </td>
+                              <td className="py-3 px-4">
+                                <div className="text-slate-800 font-medium">{wo.location_name}</div>
+                                <div className="text-[11px] text-slate-500">{wo.status}</div>
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono tabular-nums">
+                                <span className="font-semibold text-slate-900">{wo.workers}</span>
+                                <span className="text-xs text-emerald-700 ml-1">({wo.today_present} P)</span>
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(wo.labour_paid)}</td>
+                              <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(wo.approved_expenses)}</td>
+                              {isAdmin && (
+                                <>
+                                  <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(wo.ra_billed)}</td>
+                                  <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-700 font-medium">
+                                    {formatINR(wo.ra_received)}
+                                  </td>
+                                </>
                               )}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+                              <td className="py-3 px-4 text-right whitespace-nowrap">
+                                {isSelected ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveContractId('')}
+                                    className="px-2.5 py-1 text-xs font-semibold text-[#0B4EA2] bg-[#0B4EA2]/10 border border-[#0B4EA2]/30 rounded hover:bg-[#0B4EA2]/15"
+                                  >
+                                    Active · Show All
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveContractId(String(wo.id))}
+                                    className="px-2.5 py-1 text-xs font-medium text-white bg-[#0B4EA2] hover:bg-[#083B7D] rounded"
+                                  >
+                                    Open WO
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                    {data.workOrderReport.length > 15 && (
+                      <div className="px-4 py-2.5 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                        <span>
+                          Showing {(woPage - 1) * 15 + 1}–{Math.min(woPage * 15, data.workOrderReport.length)} of{' '}
+                          {data.workOrderReport.length} work orders
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={woPage <= 1}
+                            onClick={() => setWoPage((p) => Math.max(1, p - 1))}
+                            className="px-2.5 py-1 border border-slate-300 rounded disabled:opacity-40 hover:bg-slate-50"
+                          >
+                            Previous
+                          </button>
+                          <span className="font-mono">
+                            Page {woPage} / {Math.ceil(data.workOrderReport.length / 15)}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={woPage * 15 >= data.workOrderReport.length}
+                            onClick={() => setWoPage((p) => p + 1)}
+                            className="px-2.5 py-1 border border-slate-300 rounded disabled:opacity-40 hover:bg-slate-50"
+                          >
+                            Next
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             )}
 
             {reportTab === 'location' && (
               <div className="overflow-x-auto">
-                {data && data.locationReport.length === 0 ? (
+                {detailsLoading && (!data?.locationReport || data.locationReport.length === 0) ? (
+                  <div className="p-8 text-center text-xs text-slate-500">
+                    Loading location report details...
+                  </div>
+                ) : data && data.locationReport.length === 0 ? (
                   <div className="p-6">
                     <EmptyState
                       title="No locations added yet"
@@ -1048,40 +1183,71 @@ export function DashboardReports({
                     />
                   </div>
                 ) : (
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
-                        <th className="py-3 px-4">Location</th>
-                        <th className="py-3 px-4">Work Type</th>
-                        <th className="py-3 px-4 text-right">Contracts</th>
-                        <th className="py-3 px-4 text-right">Workers</th>
-                        <th className="py-3 px-4 text-right">Labour Paid</th>
-                        <th className="py-3 px-4 text-right">Ration &amp; Rent</th>
-                        <th className="py-3 px-4 text-right">Approved Expenses</th>
-                        {isAdmin && <th className="py-3 px-4 text-right">RA Received</th>}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 text-sm">
-                      {data?.locationReport.map((row) => (
-                        <tr key={row.id} className="hover:bg-slate-50/80">
-                          <td className="py-3 px-4 font-medium text-slate-900">{row.name}</td>
-                          <td className="py-3 px-4 text-slate-600">{row.work_type}</td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums">{row.contracts}</td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums">{row.workers}</td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(row.labour_paid)}</td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(row.ration_rent)}</td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums">
-                            {formatINR(row.approved_expenses)}
-                          </td>
-                          {isAdmin && (
-                            <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-700 font-medium">
-                              {formatINR(row.ra_received)}
-                            </td>
-                          )}
+                  <>
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                          <th className="py-3 px-4">Location</th>
+                          <th className="py-3 px-4">Work Type</th>
+                          <th className="py-3 px-4 text-right">Contracts</th>
+                          <th className="py-3 px-4 text-right">Workers</th>
+                          <th className="py-3 px-4 text-right">Labour Paid</th>
+                          <th className="py-3 px-4 text-right">Ration &amp; Rent</th>
+                          <th className="py-3 px-4 text-right">Approved Expenses</th>
+                          {isAdmin && <th className="py-3 px-4 text-right">RA Received</th>}
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 text-sm">
+                        {data?.locationReport.slice((locPage - 1) * 15, locPage * 15).map((row) => (
+                          <tr key={row.id} className="hover:bg-slate-50/80">
+                            <td className="py-3 px-4 font-medium text-slate-900">{row.name}</td>
+                            <td className="py-3 px-4 text-slate-600">{row.work_type}</td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums">{row.contracts}</td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums">{row.workers}</td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(row.labour_paid)}</td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums">{formatINR(row.ration_rent)}</td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums">
+                              {formatINR(row.approved_expenses)}
+                            </td>
+                            {isAdmin && (
+                              <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-700 font-medium">
+                                {formatINR(row.ra_received)}
+                              </td>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    {data && data.locationReport.length > 15 && (
+                      <div className="px-4 py-2.5 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                        <span>
+                          Showing {(locPage - 1) * 15 + 1}–{Math.min(locPage * 15, data.locationReport.length)} of{' '}
+                          {data.locationReport.length} locations
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={locPage <= 1}
+                            onClick={() => setLocPage((p) => Math.max(1, p - 1))}
+                            className="px-2.5 py-1 border border-slate-300 rounded disabled:opacity-40 hover:bg-slate-50"
+                          >
+                            Previous
+                          </button>
+                          <span className="font-mono">
+                            Page {locPage} / {Math.ceil(data.locationReport.length / 15)}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={locPage * 15 >= data.locationReport.length}
+                            onClick={() => setLocPage((p) => p + 1)}
+                            className="px-2.5 py-1 border border-slate-300 rounded disabled:opacity-40 hover:bg-slate-50"
+                          >
+                            Next
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             )}

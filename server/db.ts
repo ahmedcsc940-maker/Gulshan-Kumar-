@@ -362,6 +362,29 @@ export function scheduleDurableFlushAndAutoBackup(): void {
   durableFlushTimer.unref?.();
 }
 
+let durabilitySummaryCache: {
+  expiresAt: number;
+  value: {
+    wal_checkpointed_at: string | null;
+    db_size_bytes: number;
+    wal_size_bytes: number;
+    total_verified_backups: number;
+    latest_backup: {
+      filename: string;
+      created_at: string;
+      size_bytes: number;
+      integrity_check: string;
+      local_status: string;
+      remote_status: string;
+      remote_uploaded_at: string;
+    } | null;
+  };
+} | null = null;
+
+export function invalidateDurabilitySummaryCache(): void {
+  durabilitySummaryCache = null;
+}
+
 export function getStorageDurabilitySummary(): {
   wal_checkpointed_at: string | null;
   db_size_bytes: number;
@@ -377,6 +400,10 @@ export function getStorageDurabilitySummary(): {
     remote_uploaded_at: string;
   } | null;
 } {
+  const nowMs = Date.now();
+  if (durabilitySummaryCache && durabilitySummaryCache.expiresAt > nowMs) {
+    return durabilitySummaryCache.value;
+  }
   const dbSize = fs.existsSync(DB_PATH) ? fs.statSync(DB_PATH).size : 0;
   const walPath = `${DB_PATH}-wal`;
   const walSize = fs.existsSync(walPath) ? fs.statSync(walPath).size : 0;
@@ -386,9 +413,9 @@ export function getStorageDurabilitySummary(): {
   } catch {
     totalBackups = 0;
   }
-  const entries = listBackupManifestEntries(20);
+  const entries = listBackupManifestEntries(5);
   const latest = entries.find((e) => e.local_status === 'verified') || entries[0] || null;
-  return {
+  const value = {
     wal_checkpointed_at: lastWalCheckpointedAt,
     db_size_bytes: dbSize,
     wal_size_bytes: walSize,
@@ -405,6 +432,8 @@ export function getStorageDurabilitySummary(): {
         }
       : null,
   };
+  durabilitySummaryCache = { expiresAt: nowMs + 15_000, value };
+  return value;
 }
 
 export const BACKUP_DATA_TABLES = [
@@ -465,6 +494,9 @@ export const EXTENDED_LOCAL_RESTORE_TABLES = [
   'android_app_releases',
   'android_assetlinks_config',
   'biometric_device_configs',
+  'biometric_devices',
+  'biometric_device_access',
+  'biometric_punch_corrections',
   'biometric_employee_mappings',
   'biometric_raw_punches',
   'biometric_manual_punches',
@@ -2616,6 +2648,25 @@ export function initDatabase(): void {
       FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_worker_corrections_worker ON worker_correction_requests(worker_id);
+
+    CREATE TABLE IF NOT EXISTS worker_duplicate_reviews (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      worker_a_id INTEGER NOT NULL,
+      worker_b_id INTEGER NOT NULL,
+      match_type TEXT NOT NULL CHECK (match_type IN ('POSSIBLE_DUPLICATE', 'VERIFY_WORKER_DETAILS')),
+      match_reason TEXT NOT NULL DEFAULT '',
+      review_status TEXT NOT NULL DEFAULT 'Pending' CHECK (review_status IN ('Pending', 'Confirmed Same Person', 'Confirmed Different People')),
+      reviewed_by INTEGER,
+      reviewed_by_name TEXT DEFAULT '',
+      reviewed_at TEXT,
+      review_notes TEXT DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(worker_a_id, worker_b_id),
+      FOREIGN KEY (worker_a_id) REFERENCES workers(id) ON DELETE CASCADE,
+      FOREIGN KEY (worker_b_id) REFERENCES workers(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_worker_dup_reviews_status ON worker_duplicate_reviews(review_status);
   `);
 
   // Safe forward migrations for existing databases
@@ -3013,6 +3064,33 @@ export function initDatabase(): void {
     )`
   );
 
+  // Additive Smart Bank Account Import History table (stores masked audit summaries only, never plaintext account numbers)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS worker_bank_import_batches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      source_filename TEXT NOT NULL DEFAULT '',
+      source_format TEXT NOT NULL DEFAULT '',
+      detection_method TEXT NOT NULL DEFAULT '',
+      total_detected INTEGER NOT NULL DEFAULT 0,
+      matched_count INTEGER NOT NULL DEFAULT 0,
+      unmatched_count INTEGER NOT NULL DEFAULT 0,
+      selected_count INTEGER NOT NULL DEFAULT 0,
+      saved_new_count INTEGER NOT NULL DEFAULT 0,
+      updated_count INTEGER NOT NULL DEFAULT 0,
+      skipped_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      summary_json TEXT NOT NULL DEFAULT '{}',
+      actor_id INTEGER,
+      actor_name TEXT NOT NULL DEFAULT '',
+      actor_role TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE SET NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_worker_bank_import_batches_created
+      ON worker_bank_import_batches(created_at DESC);
+  `);
+
   // Additive tables for PART 1: Admin Document & Folder Manager
   db.exec(`
     CREATE TABLE IF NOT EXISTS admin_folders (
@@ -3172,6 +3250,182 @@ export function initDatabase(): void {
 
     CREATE INDEX IF NOT EXISTS idx_material_tx_item ON material_stock_transactions(material_item_id, transaction_date);
     CREATE INDEX IF NOT EXISTS idx_material_tx_loc_date ON material_stock_transactions(location_id, transaction_date, is_deleted);
+
+    CREATE TABLE IF NOT EXISTS material_categories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      description TEXT NOT NULL DEFAULT '',
+      is_default INTEGER NOT NULL DEFAULT 0,
+      display_order INTEGER NOT NULL DEFAULT 100,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+  `);
+
+  // Seed the 5 standard Material Management categories safely (never overwrites existing categories)
+  const seedCatStmt = db.prepare(
+    `INSERT OR IGNORE INTO material_categories (name, description, is_default, display_order, is_active)
+     VALUES (?, ?, 1, ?, 1)`
+  );
+  seedCatStmt.run(
+    'PAINTING MATERIAL',
+    'Paint, primer, epoxy coating, mastic, MIO, thinner, catalyst, hardener, aluminium paint, and other coating materials.',
+    1
+  );
+  seedCatStmt.run(
+    'SCAFFOLDING MATERIAL',
+    'Scaffolding pipes, couplers, clamps, fittings, base plates, adjustable jacks, platforms, ladders, and accessories.',
+    2
+  );
+  seedCatStmt.run(
+    'SAFETY ITEMS',
+    'Safety helmets, safety shoes, gloves, goggles, face shields, safety harnesses, lifelines, reflective jackets, masks, earplugs, and other PPE.',
+    3
+  );
+  seedCatStmt.run(
+    'SURFACE PREPARATION ITEMS',
+    'Abrasives, blasting grit, garnet, shot, sandblasting nozzles, blasting hoses, air hoses, wire brushes, grinding discs, scrapers, chipping tools, and surface preparation accessories.',
+    4
+  );
+  seedCatStmt.run(
+    'OTHER MATERIALS',
+    'Other site materials and custom categories added by authorized users.',
+    5
+  );
+
+  // Additive columns on material_items & material_stock_transactions (backward-compatible, preserves all existing rows)
+  safeAddColumn('material_items', "description TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('material_items', 'default_rate REAL NOT NULL DEFAULT 0');
+  safeAddColumn('material_items', 'is_returnable INTEGER NOT NULL DEFAULT 0');
+
+  safeAddColumn('material_stock_transactions', "return_type TEXT NOT NULL DEFAULT 'NON-RETURNABLE'");
+  safeAddColumn('material_stock_transactions', "movement_direction TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('material_stock_transactions', "vehicle_number TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('material_stock_transactions', "expected_return_date TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('material_stock_transactions', "batch_ref TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('material_stock_transactions', "item_description TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('material_stock_transactions', "category_snapshot TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('material_stock_transactions', "issued_to_name TEXT NOT NULL DEFAULT ''");
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_material_tx_return_type ON material_stock_transactions(return_type, transaction_type, is_deleted)`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_material_tx_batch_ref ON material_stock_transactions(batch_ref) WHERE batch_ref != ''`);
+
+  // Non-destructive additive tables for A4 Material Application Generator & Uploaded Letterheads
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS material_letterheads (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      file_id TEXT NOT NULL,
+      file_type TEXT NOT NULL DEFAULT 'png',
+      original_name TEXT NOT NULL DEFAULT '',
+      top_margin_mm REAL NOT NULL DEFAULT 48,
+      bottom_margin_mm REAL NOT NULL DEFAULT 26,
+      left_margin_mm REAL NOT NULL DEFAULT 15,
+      right_margin_mm REAL NOT NULL DEFAULT 15,
+      apply_on_all_pages INTEGER NOT NULL DEFAULT 1,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      uploaded_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE RESTRICT,
+      FOREIGN KEY (uploaded_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS material_applications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      application_code TEXT NOT NULL UNIQUE,
+      status TEXT NOT NULL DEFAULT 'Draft',
+      letterhead_id INTEGER,
+      location_id INTEGER,
+      contract_id INTEGER,
+      application_date TEXT NOT NULL,
+      recipient_name TEXT NOT NULL DEFAULT '',
+      recipient_address TEXT NOT NULL DEFAULT '',
+      reference_number TEXT NOT NULL DEFAULT '',
+      work_order_number TEXT NOT NULL DEFAULT '',
+      work_order_date TEXT NOT NULL DEFAULT '',
+      name_of_work TEXT NOT NULL DEFAULT '',
+      subject TEXT NOT NULL DEFAULT '',
+      application_body TEXT NOT NULL DEFAULT '',
+      material_category TEXT NOT NULL DEFAULT 'PAINTING MATERIAL',
+      pass_type TEXT NOT NULL DEFAULT 'NON-RETURNABLE',
+      movement_type TEXT NOT NULL DEFAULT 'MATERIAL IN',
+      vehicle_number TEXT NOT NULL DEFAULT '',
+      driver_name TEXT NOT NULL DEFAULT '',
+      driver_mobile TEXT NOT NULL DEFAULT '',
+      driver_gate_pass_no TEXT NOT NULL DEFAULT '',
+      destination_location TEXT NOT NULL DEFAULT '',
+      expected_return_date TEXT NOT NULL DEFAULT '',
+      remarks TEXT NOT NULL DEFAULT '',
+      signatory_name TEXT NOT NULL DEFAULT '',
+      signatory_designation TEXT NOT NULL DEFAULT '',
+      top_margin_mm REAL NOT NULL DEFAULT 48,
+      bottom_margin_mm REAL NOT NULL DEFAULT 26,
+      left_margin_mm REAL NOT NULL DEFAULT 15,
+      right_margin_mm REAL NOT NULL DEFAULT 15,
+      apply_letterhead_all_pages INTEGER NOT NULL DEFAULT 1,
+      pdf_file_id TEXT,
+      pdf_generated_at TEXT,
+      linked_batch_ref TEXT NOT NULL DEFAULT '',
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      created_by INTEGER,
+      updated_by INTEGER,
+      finalized_by INTEGER,
+      finalized_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (letterhead_id) REFERENCES material_letterheads(id) ON DELETE SET NULL,
+      FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE SET NULL,
+      FOREIGN KEY (contract_id) REFERENCES contracts(id) ON DELETE SET NULL,
+      FOREIGN KEY (pdf_file_id) REFERENCES files(id) ON DELETE SET NULL,
+      FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,
+      FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL,
+      FOREIGN KEY (finalized_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS material_application_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      application_id INTEGER NOT NULL,
+      sl_no INTEGER NOT NULL,
+      material_item_id INTEGER,
+      category TEXT NOT NULL DEFAULT '',
+      description TEXT NOT NULL,
+      quantity_raw TEXT NOT NULL DEFAULT '',
+      quantity_num REAL NOT NULL DEFAULT 0,
+      unit TEXT NOT NULL DEFAULT 'NOS.',
+      quantity_in_words TEXT NOT NULL DEFAULT '',
+      returned_qty REAL NOT NULL DEFAULT 0,
+      expected_return_date TEXT NOT NULL DEFAULT '',
+      actual_return_date TEXT NOT NULL DEFAULT '',
+      return_status TEXT NOT NULL DEFAULT 'N/A',
+      return_verified_by INTEGER,
+      return_verified_at TEXT,
+      return_remarks TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY (application_id) REFERENCES material_applications(id) ON DELETE CASCADE,
+      FOREIGN KEY (material_item_id) REFERENCES material_items(id) ON DELETE SET NULL,
+      FOREIGN KEY (return_verified_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS material_application_return_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      application_id INTEGER NOT NULL,
+      application_item_id INTEGER NOT NULL,
+      returned_qty REAL NOT NULL,
+      actual_return_date TEXT NOT NULL,
+      remarks TEXT NOT NULL DEFAULT '',
+      verified_by INTEGER,
+      verified_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (application_id) REFERENCES material_applications(id) ON DELETE CASCADE,
+      FOREIGN KEY (application_item_id) REFERENCES material_application_items(id) ON DELETE CASCADE,
+      FOREIGN KEY (verified_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_mat_app_date_status ON material_applications(application_date, status, is_deleted);
+    CREATE INDEX IF NOT EXISTS idx_mat_app_pass_type ON material_applications(pass_type, movement_type, is_deleted);
+    CREATE INDEX IF NOT EXISTS idx_mat_app_items_app ON material_application_items(application_id, sl_no);
   `);
 
   // Additive columns for Worker Bank Account Payment Access & RBAC (non-destructive)
@@ -4493,6 +4747,197 @@ const VERSIONED_MIGRATIONS: Array<{ version: string; name: string; run: () => vo
           stmt.run(f.name, f.allowed_roles, f.description);
         }
       }
+    },
+  },
+  {
+    version: '006_auth_dashboard_perf_and_biometric_devices',
+    name: 'Auth/dashboard query indexes, duplicate Admin approval tracking, and multi-device direct punching machine tables',
+    run: () => {
+      // 1. Additive query performance indexes (zero impact on existing rows)
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_users_email_nocase ON users(email COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS idx_users_staff_code ON users(staff_code);
+        CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+        CREATE INDEX IF NOT EXISTS idx_activity_logs_user_id_desc ON activity_logs(user_id, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_attendance_date_status ON attendance(attendance_date, status);
+        CREATE INDEX IF NOT EXISTS idx_expenses_deleted_status_contract ON expenses(is_deleted, status, contract_id);
+        CREATE INDEX IF NOT EXISTS idx_labour_payments_worker_type ON labour_payments(worker_id, payment_type);
+        CREATE INDEX IF NOT EXISTS idx_workers_deleted_active_loc ON workers(is_deleted, is_active, location_id);
+      `);
+
+      // 2. Additive column for explicit Admin duplicate decision tracking ('Approved' vs 'Ignored' vs 'Pending' vs 'Merged')
+      safeAddColumn('worker_duplicate_reviews', `decision_action TEXT NOT NULL DEFAULT ''`);
+
+      // 3. Multi-device Direct Physical Punching Machine registry, access control & separate immutable punch corrections
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS biometric_devices (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          device_code TEXT NOT NULL UNIQUE,
+          device_name TEXT NOT NULL,
+          device_serial TEXT NOT NULL UNIQUE,
+          vendor TEXT NOT NULL DEFAULT 'ZKTeco',
+          device_model TEXT NOT NULL DEFAULT 'ZK902',
+          protocol TEXT NOT NULL DEFAULT 'zkteco_adms_push' CHECK (protocol IN (
+            'zkteco_adms_push',
+            'etimeoffice_cloud',
+            'essl_http_api',
+            'hikvision_isapi',
+            'local_bridge_push',
+            'generic_rest_pull'
+          )),
+          ip_address TEXT NOT NULL DEFAULT '',
+          port INTEGER NOT NULL DEFAULT 4370,
+          api_endpoint_url TEXT NOT NULL DEFAULT '',
+          location_id INTEGER,
+          contract_id INTEGER,
+          auth_username TEXT NOT NULL DEFAULT '',
+          auth_secret_enc TEXT NOT NULL DEFAULT '',
+          push_token_enc TEXT NOT NULL DEFAULT '',
+          push_token_hash TEXT NOT NULL DEFAULT '',
+          sync_interval_minutes INTEGER NOT NULL DEFAULT 15,
+          auto_sync_enabled INTEGER NOT NULL DEFAULT 0,
+          is_active INTEGER NOT NULL DEFAULT 1,
+          connection_status TEXT NOT NULL DEFAULT 'not_configured' CHECK (connection_status IN ('not_configured', 'online', 'offline', 'error')),
+          last_heartbeat_at TEXT NOT NULL DEFAULT '',
+          last_tested_at TEXT NOT NULL DEFAULT '',
+          last_sync_at TEXT NOT NULL DEFAULT '',
+          last_error TEXT NOT NULL DEFAULT '',
+          notes TEXT NOT NULL DEFAULT '',
+          created_by INTEGER,
+          updated_by INTEGER,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE SET NULL,
+          FOREIGN KEY (contract_id) REFERENCES contracts(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_biometric_devices_serial ON biometric_devices(device_serial);
+        CREATE INDEX IF NOT EXISTS idx_biometric_devices_location ON biometric_devices(location_id, is_active);
+
+        CREATE TABLE IF NOT EXISTS biometric_device_access (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          device_id INTEGER NOT NULL,
+          user_id INTEGER NOT NULL,
+          can_view_logs INTEGER NOT NULL DEFAULT 1,
+          can_trigger_sync INTEGER NOT NULL DEFAULT 0,
+          can_manage_device INTEGER NOT NULL DEFAULT 0,
+          granted_by INTEGER,
+          granted_by_name TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE(device_id, user_id),
+          FOREIGN KEY (device_id) REFERENCES biometric_devices(id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_biometric_device_access_user ON biometric_device_access(user_id);
+
+        CREATE TABLE IF NOT EXISTS biometric_punch_corrections (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          raw_punch_id INTEGER,
+          device_id INTEGER,
+          device_serial TEXT NOT NULL DEFAULT '',
+          device_emp_code TEXT NOT NULL DEFAULT '',
+          worker_id INTEGER,
+          worker_name TEXT NOT NULL DEFAULT '',
+          attendance_date TEXT NOT NULL,
+          correction_type TEXT NOT NULL CHECK (correction_type IN ('MISSING_IN', 'MISSING_OUT', 'TIME_ADJUSTMENT', 'DIRECTION_FIX', 'REMARK_ONLY')),
+          original_timestamp TEXT NOT NULL DEFAULT '',
+          original_direction TEXT NOT NULL DEFAULT '',
+          corrected_timestamp TEXT NOT NULL DEFAULT '',
+          corrected_direction TEXT NOT NULL DEFAULT '',
+          reason TEXT NOT NULL,
+          corrected_by INTEGER NOT NULL,
+          corrected_by_name TEXT NOT NULL DEFAULT '',
+          corrected_by_role TEXT NOT NULL DEFAULT 'admin',
+          corrected_at TEXT NOT NULL DEFAULT (datetime('now')),
+          is_active INTEGER NOT NULL DEFAULT 1,
+          FOREIGN KEY (raw_punch_id) REFERENCES biometric_raw_punches(id) ON DELETE SET NULL,
+          FOREIGN KEY (device_id) REFERENCES biometric_devices(id) ON DELETE SET NULL,
+          FOREIGN KEY (worker_id) REFERENCES workers(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_biometric_corrections_date ON biometric_punch_corrections(attendance_date, worker_id);
+        CREATE INDEX IF NOT EXISTS idx_biometric_corrections_raw ON biometric_punch_corrections(raw_punch_id);
+      `);
+
+      safeAddColumn('biometric_raw_punches', 'device_id INTEGER');
+      safeAddColumn('biometric_raw_punches', `device_event_id TEXT NOT NULL DEFAULT ''`);
+      safeAddColumn('biometric_raw_punches', `verify_mode TEXT NOT NULL DEFAULT ''`);
+      safeAddColumn('biometric_sync_logs', 'device_id INTEGER');
+      safeAddColumn('biometric_sync_logs', `device_serial TEXT NOT NULL DEFAULT ''`);
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_bio_raw_device_date ON biometric_raw_punches(device_id, punch_date);
+        CREATE INDEX IF NOT EXISTS idx_bio_sync_logs_device ON biometric_sync_logs(device_id, id DESC);
+      `);
+
+      // Seed existing primary device config into biometric_devices (INSERT OR IGNORE, never duplicates or overwrites)
+      try {
+        const legacy = db.prepare(`SELECT * FROM biometric_device_configs WHERE id = 1`).get() as
+          | {
+              device_model?: string;
+              device_number?: string;
+              device_location?: string;
+              device_serial?: string;
+              local_ip?: string;
+              local_port?: number;
+              api_base_url?: string;
+              api_username?: string;
+              api_password_enc?: string;
+              sync_interval_minutes?: number;
+              auto_sync_enabled?: number;
+              connection_status?: string;
+              last_tested_at?: string;
+              last_sync_at?: string;
+              last_error?: string;
+            }
+          | undefined;
+        if (legacy && legacy.device_serial) {
+          const mappedStatus =
+            legacy.connection_status === 'connected'
+              ? 'online'
+              : legacy.connection_status === 'error'
+              ? 'error'
+              : 'not_configured';
+          db.prepare(
+            `INSERT OR IGNORE INTO biometric_devices (
+              device_code, device_name, device_serial, vendor, device_model, protocol,
+              ip_address, port, api_endpoint_url, auth_username, auth_secret_enc,
+              sync_interval_minutes, auto_sync_enabled, is_active, connection_status,
+              last_tested_at, last_sync_at, last_error, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`
+          ).run(
+            `DEV-${String(legacy.device_number || '01').padStart(2, '0')}`,
+            `${legacy.device_model || 'ZK902'} #${legacy.device_number || '1'} (${legacy.device_location || 'Primary'})`,
+            String(legacy.device_serial).trim(),
+            'ZKTeco / eTimeOffice',
+            legacy.device_model || 'ZK902',
+            'etimeoffice_cloud',
+            legacy.local_ip || '',
+            Number(legacy.local_port || 5005),
+            legacy.api_base_url || 'https://api.etimeoffice.com/api',
+            legacy.api_username || '',
+            legacy.api_password_enc || '',
+            Number(legacy.sync_interval_minutes || 60),
+            Number(legacy.auto_sync_enabled || 0),
+            mappedStatus,
+            legacy.last_tested_at || '',
+            legacy.last_sync_at || '',
+            legacy.last_error || '',
+            'Primary migrated punching machine from existing biometric configuration'
+          );
+        }
+      } catch {
+        // Non-fatal if legacy config table has no row yet
+      }
+    },
+  },
+  {
+    version: '007_auth_lookup_indexes',
+    name: 'Additive indexes on users(mobile) and sessions(user_id) for faster login and session checks',
+    run: () => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_users_mobile ON users(mobile);
+        CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+      `);
     },
   },
 ];

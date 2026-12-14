@@ -19,9 +19,11 @@ import {
   Calendar,
   Pencil,
   UserPlus,
+  Cpu,
 } from 'lucide-react';
 import { apiFetch, getAuthToken } from '../lib/api';
 import { PunchingMachineWorkersPanel } from './PunchingMachineWorkersPanel';
+import { BiometricDeviceManagementPanel } from './BiometricDeviceManagementPanel';
 import {
   AdminManualPunchModal,
   MissingPunchesQueuePanel,
@@ -224,7 +226,7 @@ export function BiometricAttendanceModule({
 }: {
   onNavigate?: (moduleId: string) => void;
 }) {
-  const [tab, setTab] = useState<'connection' | 'rules' | 'mapping' | 'machine-manpower' | 'missing-punches' | 'records' | 'import-logs'>('connection');
+  const [tab, setTab] = useState<'devices' | 'connection' | 'rules' | 'mapping' | 'machine-manpower' | 'missing-punches' | 'records' | 'import-logs'>('devices');
   const [recordSubTab, setRecordSubTab] = useState<'calculated' | 'raw'>('calculated');
   const [adminPunchOpen, setAdminPunchOpen] = useState(false);
   const [adminPunchTarget, setAdminPunchTarget] = useState<AdminPunchTarget | null>(null);
@@ -774,7 +776,8 @@ export function BiometricAttendanceModule({
       {/* Navigation Tabs */}
       <div className="border-b border-slate-200 flex flex-wrap gap-1">
         {[
-          { id: 'connection', label: 'Connection & Sync', icon: <PlugZap className="w-4 h-4" /> },
+          { id: 'devices', label: 'Direct Devices & Corrections', icon: <Cpu className="w-4 h-4" /> },
+          { id: 'connection', label: 'eTimeOffice Cloud Sync', icon: <PlugZap className="w-4 h-4" /> },
           { id: 'rules', label: 'Shift & Rules', icon: <Sliders className="w-4 h-4" /> },
           {
             id: 'mapping',
@@ -809,6 +812,16 @@ export function BiometricAttendanceModule({
           </button>
         ))}
       </div>
+
+      {tab === 'devices' && (
+        <BiometricDeviceManagementPanel
+          onChanged={() => {
+            void loadOverview();
+            void loadMappings();
+            void loadRecords();
+          }}
+        />
+      )}
 
       {tab === 'machine-manpower' && (
         <PunchingMachineWorkersPanel

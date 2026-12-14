@@ -7,13 +7,16 @@ import {
   canAccessContract,
   checkLoginThrottle,
   clearFailedLogins,
+  clearSessionCookie,
   createSession,
+  extractSessionTokenHash,
   generateNextStaffCode,
   getClientIp,
   hasAnyAdmin,
   hashOpaqueToken,
   hashOtp,
   hashPassword,
+  isDatabaseUnavailableError,
   logActivity,
   maskAadhaarNumber,
   rateLimitMiddleware,
@@ -25,10 +28,14 @@ import {
   revokeAllUserSessions,
   revokeSession,
   rotateSession,
+  sanitizeLoginIdentifier,
+  setSessionCookie,
   verifyPassword,
+  verifyPasswordAsync,
   type AuthedRequest,
   type UserRole,
 } from '../auth.ts';
+import { buildUserNotifications, buildUserRecentWork } from './financeDocs.ts';
 import {
   buildOtpAuthUri,
   decryptMfaSecret,
@@ -41,6 +48,15 @@ import {
 } from '../totp.ts';
 import { memoryUpload, savePrivateFile } from '../fileStorage.ts';
 import { mergeBoolInt, mergeEnum, mergeNullableId, mergeText, parseClearFields } from '../safeUpdate.ts';
+import {
+  evaluateWorkerDuplicateAgainstDb,
+  upsertWorkerDuplicateReview,
+} from '../workerDuplicateDetector.ts';
+import {
+  BOOTSTRAP_ADMIN_EMAILS,
+  verifyFirebaseIdToken,
+} from './cloudSync.ts';
+import { getOrCreateCloudUser, isCloudAdminEmail } from '../../src/db/users.ts';
 
 export const authUsersRouter = Router();
 
@@ -57,11 +73,33 @@ function maskTail(raw: unknown, keep = 4): string {
   return `${'X'.repeat(Math.max(4, s.length - keep))}${s.slice(-keep)}`;
 }
 
-// Public auth status check
-authUsersRouter.get('/auth/status', (_req, res) => {
-  res.json({
-    needsAdminSetup: !hasAnyAdmin(),
-  });
+// Public auth status check (supports ?include_user=1 to avoid a separate /auth/me round trip on startup)
+authUsersRouter.get('/auth/status', (req: AuthedRequest, res) => {
+  try {
+    const needsAdminSetup = !hasAnyAdmin();
+    if (req.query?.include_user === '1') {
+      const user = resolveUserFromAuthHeader(req);
+      res.json({
+        needsAdminSetup,
+        authenticated: Boolean(user),
+        user: user || null,
+      });
+      return;
+    }
+    res.json({ needsAdminSetup });
+  } catch (err) {
+    if (isDatabaseUnavailableError(err)) {
+      res.status(503).json({
+        error: 'Database is temporarily busy or unavailable. Please try again in a moment.',
+        code: 'DB_UNAVAILABLE',
+      });
+      return;
+    }
+    res.status(500).json({
+      error: 'Unable to check authentication status right now. Please retry.',
+      code: 'SERVER_ERROR',
+    });
+  }
 });
 
 // Public site & active work order list for Staff Self-Registration dropdowns (non-sensitive fields only)
@@ -770,7 +808,8 @@ authUsersRouter.post('/auth/setup-admin', (req, res) => {
     });
 
     const user = createFirstAdmin();
-    const { token, expiresAt } = createSession(user);
+    const { token, expiresAt, ttlHours } = createSession(user);
+    setSessionCookie(req, res, token, ttlHours);
     logActivity(user, 'ADMIN_SETUP', 'Auth', user.id, 'Initial Admin account created');
     res.status(201).json({ token, expiresAt, user });
   } catch (err: unknown) {
@@ -784,162 +823,550 @@ authUsersRouter.post('/auth/setup-admin', (req, res) => {
 
 authUsersRouter.post('/auth/login', loginRateLimit, async (req: AuthedRequest, res) => {
   const { email, identifier, password, portal } = req.body ?? {};
-  const loginKey = String(identifier || email || '').trim();
+  const loginKey = sanitizeLoginIdentifier(identifier || email || '');
   const normalizedKey = loginKey.toLowerCase();
-  const cleanedMobile = loginKey.replace(/\s+/g, '');
+  const cleanedMobile = loginKey.replace(/[\s\-()+]+/g, '');
+  const mobileDigits = loginKey.replace(/\D/g, '');
+  const mobileLast10 = mobileDigits.length >= 10 && mobileDigits.length <= 13 ? mobileDigits.slice(-10) : '';
   const upperCode = loginKey.toUpperCase();
   const clientIp = getClientIp(req);
 
   if (!loginKey || !password || typeof password !== 'string') {
-    res.status(400).json({ error: 'Email, mobile number, or Worker ID and password are required' });
+    res.status(400).json({
+      error: 'Email, mobile number, or Worker ID and password are required',
+      code: 'MISSING_CREDENTIALS',
+    });
     return;
   }
   if (!['admin', 'manager', 'hr', 'staff'].includes(portal)) {
-    res.status(400).json({ error: 'Invalid login portal selected' });
-    return;
-  }
-
-  const throttle = checkLoginThrottle(clientIp, normalizedKey);
-  if (!throttle.allowed) {
-    const mins = Math.ceil((throttle.retryAfterSec || 60) / 60);
-    res.setHeader('Retry-After', String(throttle.retryAfterSec || 60));
-    res.status(429).json({
-      error: `Too many failed login attempts. Please wait ${mins} minute(s) before trying again.`,
+    res.status(400).json({
+      error: 'Invalid login portal selected',
+      code: 'INVALID_PORTAL',
     });
     return;
   }
-  if (throttle.delayMs > 0) {
-    await new Promise((resolve) => setTimeout(resolve, throttle.delayMs));
-  }
 
-  const failGeneric = (auditDetail: string, targetUserId: number | string = '') => {
-    const outcome = recordFailedLogin(clientIp, normalizedKey);
-    logActivity(
-      null,
-      outcome.locked ? 'AUTH_LOCKOUT_TRIGGERED' : 'LOGIN_FAILED',
-      'Auth',
-      targetUserId,
-      `${auditDetail} (portal=${portal}, ip=${clientIp}, failures=${outcome.failedCount})`
-    );
-    if (outcome.locked) {
+  try {
+    const throttle = checkLoginThrottle(clientIp, normalizedKey);
+    if (!throttle.allowed) {
+      const mins = Math.ceil((throttle.retryAfterSec || 60) / 60);
+      res.setHeader('Retry-After', String(throttle.retryAfterSec || 60));
       res.status(429).json({
-        error: `Too many failed login attempts. Access is temporarily locked for ${outcome.lockoutMinutes} minutes.`,
+        error: `Too many failed login attempts. Please wait ${mins} minute(s) before trying again.`,
+        code: 'LOGIN_LOCKED',
+        retry_after_seconds: throttle.retryAfterSec || 60,
       });
       return;
     }
-    res.status(401).json({ error: 'Invalid login credentials' });
-  };
+    if (throttle.delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, throttle.delayMs));
+    }
 
-  const row = db
-    .prepare(
-      `SELECT id, full_name, email, mobile, password_hash, role, sub_role, is_active, worker_id, staff_code,
-              COALESCE(can_view_full_bank_details, 0) as can_view_full_bank_details,
-              COALESCE(admin_otp_enabled, 1) as admin_otp_enabled,
-              COALESCE(mobile_verified, 0) as mobile_verified
-       FROM users
-       WHERE email = ? COLLATE NOCASE
-          OR (mobile != '' AND REPLACE(mobile, ' ', '') = ?)
-          OR (staff_code != '' AND UPPER(staff_code) = ?)
-       LIMIT 1`
-    )
-    .get(normalizedKey, cleanedMobile, upperCode) as
-    | {
-        id: number;
-        full_name: string;
-        email: string;
-        mobile: string;
-        password_hash: string;
-        role: UserRole;
-        sub_role: string;
-        is_active: number;
-        worker_id: number | null;
-        staff_code: string;
-        can_view_full_bank_details: number;
-        admin_otp_enabled: number;
-        mobile_verified: number;
-      }
-    | undefined;
-
-  if (!row) {
-    if (portal === 'staff') {
-      const pendingReg = db
-        .prepare(
-          `SELECT status FROM staff_registrations
-           WHERE email = ? COLLATE NOCASE OR REPLACE(mobile, ' ', '') = ?
-           ORDER BY id DESC LIMIT 1`
-        )
-        .get(normalizedKey, cleanedMobile) as { status: string } | undefined;
-      if (pendingReg && pendingReg.status !== 'Approved') {
-        res.status(403).json({
-          error: `Your Worker registration is currently "${pendingReg.status}". Login activates after approval.`,
+    const failGeneric = (auditDetail: string, targetUserId: number | string = '') => {
+      const outcome = recordFailedLogin(clientIp, normalizedKey);
+      logActivity(
+        null,
+        outcome.locked ? 'AUTH_LOCKOUT_TRIGGERED' : 'LOGIN_FAILED',
+        'Auth',
+        targetUserId,
+        `${auditDetail} (portal=${portal}, ip=${clientIp}, failures=${outcome.failedCount})`
+      );
+      if (outcome.locked) {
+        res.status(429).json({
+          error: `Too many failed login attempts. Access is temporarily locked for ${outcome.lockoutMinutes} minutes.`,
+          code: 'LOGIN_LOCKED',
         });
         return;
       }
+      res.status(401).json({
+        error: 'Invalid login credentials. Please check your email or mobile number and password.',
+        code: 'INVALID_CREDENTIALS',
+      });
+    };
+
+    type LoginUserRow = {
+      id: number;
+      full_name: string;
+      email: string;
+      mobile: string;
+      password_hash: string;
+      role: UserRole;
+      sub_role: string;
+      is_active: number;
+      worker_id: number | null;
+      staff_code: string;
+      can_view_full_bank_details: number;
+      admin_otp_enabled: number;
+      mobile_verified: number;
+      mfa_enabled_flag: number;
+    };
+
+    const userSelectFrom = `
+      SELECT u.id, u.full_name, u.email, u.mobile, u.password_hash, u.role, u.sub_role, u.is_active, u.worker_id, u.staff_code,
+             COALESCE(u.can_view_full_bank_details, 0) as can_view_full_bank_details,
+             COALESCE(u.admin_otp_enabled, 1) as admin_otp_enabled,
+             COALESCE(u.mobile_verified, 0) as mobile_verified,
+             COALESCE(m.is_enabled, 0) as mfa_enabled_flag
+      FROM users u
+      LEFT JOIN admin_mfa_configs m ON m.user_id = u.id`;
+
+    const resolvePortalForRow = (r: LoginUserRow): 'admin' | 'manager' | 'hr' | 'staff' => {
+      if (r.role === 'admin') return 'admin';
+      if (r.role === 'manager' && /\bhr\b/i.test(r.sub_role || '')) return 'hr';
+      if (r.role === 'manager') return 'manager';
+      return 'staff';
+    };
+
+    const isAllowedForSelectedPortal = (r: LoginUserRow): boolean => {
+      const actual = resolvePortalForRow(r);
+      return actual === portal || (actual === 'admin' && portal === 'manager');
+    };
+
+    const candidatesById = new Map<number, LoginUserRow>();
+    const addCandidates = (rows: LoginUserRow[]) => {
+      for (const r of rows) {
+        if (!candidatesById.has(r.id)) {
+          candidatesById.set(r.id, r);
+        }
+      }
+    };
+
+    // 1. Indexed fast-path lookup (1 single SQL query for standard email or staff_code logins)
+    if (loginKey.includes('@')) {
+      addCandidates(
+        db
+          .prepare(`${userSelectFrom} WHERE u.email = ? COLLATE NOCASE ORDER BY u.is_active DESC, u.id ASC LIMIT 10`)
+          .all(normalizedKey) as LoginUserRow[]
+      );
+    } else if (/^[A-Za-z]{2,}-\d{4}-\d+/.test(loginKey)) {
+      addCandidates(
+        db
+          .prepare(`${userSelectFrom} WHERE u.staff_code = ? ORDER BY u.is_active DESC, u.id ASC LIMIT 10`)
+          .all(upperCode) as LoginUserRow[]
+      );
     }
-    failGeneric('Unknown account or invalid identifier');
-    return;
+
+    // 2. Normalized fallback for trimmed/whitespace emails, formatted mobiles (+91, spaces, hyphens, parentheses), or staff codes
+    if (candidatesById.size === 0) {
+      addCandidates(
+        db
+          .prepare(
+            `${userSelectFrom}
+             WHERE LOWER(TRIM(REPLACE(REPLACE(u.email, char(160), ' '), char(9), ''))) = ?
+                OR (u.mobile != '' AND REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(TRIM(u.mobile), ' ', ''), '-', ''), '(', ''), ')', ''), '+', '') = ?)
+                OR (u.staff_code != '' AND UPPER(TRIM(u.staff_code)) = ?)
+             ORDER BY u.is_active DESC, u.id ASC
+             LIMIT 10`
+          )
+          .all(normalizedKey, cleanedMobile, upperCode) as LoginUserRow[]
+      );
+    }
+
+    // 3. Last-10-digit mobile fallback (handles +91 / 0-prefix / hyphenated / spaced / parenthesized stored numbers reliably)
+    if (mobileLast10 && (candidatesById.size === 0 || !Array.from(candidatesById.values()).some((c) => isAllowedForSelectedPortal(c)))) {
+      const mobileCandidates = db
+        .prepare(
+          `${userSelectFrom}
+           WHERE u.mobile != ''
+             AND REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(u.mobile, ' ', ''), '-', ''), '(', ''), ')', ''), '+', '') LIKE ?
+           ORDER BY u.is_active DESC, u.id ASC
+           LIMIT 25`
+        )
+        .all(`%${mobileLast10}`) as LoginUserRow[];
+
+      const exactMobileMatched = mobileCandidates.filter((u) => {
+        const d = String(u.mobile || '').replace(/\D/g, '');
+        return d.length >= 10 && d.slice(-10) === mobileLast10;
+      });
+      addCandidates(exactMobileMatched);
+    }
+
+    // 4. Linked Cloud Admin email fallback (e.g. verified owner Gmail linked in cloud_users / bootstrap list)
+    // Still enforces full scrypt password verification against the existing Admin account without modifying it
+    if (candidatesById.size === 0 && loginKey.includes('@') && (portal === 'admin' || portal === 'manager')) {
+      const isLinkedCloudAdmin =
+        BOOTSTRAP_ADMIN_EMAILS.has(normalizedKey) || (await isCloudAdminEmail(normalizedKey));
+      if (isLinkedCloudAdmin) {
+        addCandidates(
+          db
+            .prepare(`${userSelectFrom} WHERE u.role = 'admin' AND u.is_active = 1 ORDER BY u.id ASC LIMIT 5`)
+            .all() as LoginUserRow[]
+        );
+      }
+    }
+
+    const candidates = Array.from(candidatesById.values()).sort((a, b) => {
+      const aPortalOk = isAllowedForSelectedPortal(a) ? 0 : 1;
+      const bPortalOk = isAllowedForSelectedPortal(b) ? 0 : 1;
+      if (aPortalOk !== bPortalOk) return aPortalOk - bPortalOk;
+      if (b.is_active !== a.is_active) return b.is_active - a.is_active;
+      return a.id - b.id;
+    });
+
+    if (candidates.length === 0) {
+      if (portal === 'staff') {
+        const pendingReg = db
+          .prepare(
+            `SELECT status FROM staff_registrations
+             WHERE TRIM(email) = ? COLLATE NOCASE
+                OR REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(TRIM(mobile), ' ', ''), '-', ''), '(', ''), ')', ''), '+', '') = ?
+             ORDER BY id DESC LIMIT 1`
+          )
+          .get(normalizedKey, cleanedMobile) as { status: string } | undefined;
+        if (pendingReg && pendingReg.status !== 'Approved') {
+          res.status(403).json({
+            error: `Your Worker registration is currently "${pendingReg.status}". Login activates after approval.`,
+            code: 'REGISTRATION_PENDING',
+          });
+          return;
+        }
+      }
+      failGeneric('Unknown account or invalid identifier');
+      return;
+    }
+
+    // Verify password against matching candidates (prioritizing active, portal-compatible accounts)
+    let matchedRow: LoginUserRow | undefined;
+    let firstVerifiedFallback: LoginUserRow | undefined;
+    for (const candidate of candidates) {
+      if (await verifyPasswordAsync(password, candidate.password_hash)) {
+        if (!firstVerifiedFallback) firstVerifiedFallback = candidate;
+        if (candidate.is_active && isAllowedForSelectedPortal(candidate)) {
+          matchedRow = candidate;
+          break;
+        }
+      }
+    }
+
+    const row = matchedRow || firstVerifiedFallback;
+    if (!row) {
+      failGeneric('Invalid password', candidates[0].id);
+      return;
+    }
+
+    // Password is verified — safe to give clear guidance for deactivated accounts or wrong portal tab without leaking accounts to unauthenticated callers
+    if (!row.is_active) {
+      logActivity(null, 'LOGIN_DEACTIVATED', 'Auth', row.id, `Attempted login to deactivated account (portal=${portal}, ip=${clientIp})`);
+      res.status(403).json({
+        error: 'Your account is currently deactivated. Please contact the Administrator.',
+        code: 'ACCOUNT_DEACTIVATED',
+      });
+      return;
+    }
+
+    const actualPortal = resolvePortalForRow(row);
+    const isHiddenAdminViaStaffPortal = actualPortal === 'admin' && portal === 'manager';
+
+    if (actualPortal !== portal && !isHiddenAdminViaStaffPortal) {
+      // Keep non-admin accounts strictly blocked from the restricted Admin login portal
+      // and never leak Admin account existence from HR/Worker tabs
+      if (actualPortal === 'admin' || portal === 'admin') {
+        failGeneric(`Restricted portal mismatch (selected=${portal}, actual=${actualPortal})`, row.id);
+        return;
+      }
+
+      clearFailedLogins(clientIp, normalizedKey);
+      logActivity(
+        null,
+        'LOGIN_PORTAL_MISMATCH',
+        'Auth',
+        row.id,
+        `Portal mismatch after valid password (selected=${portal}, expected=${actualPortal}, ip=${clientIp})`
+      );
+      const portalLabel =
+        actualPortal === 'hr'
+          ? 'HR Login'
+          : actualPortal === 'manager'
+          ? 'Staff Login'
+          : 'Worker Login';
+      const message = `This account belongs to ${portalLabel}. Please switch to the ${portalLabel} tab to sign in.`;
+      res.status(403).json({
+        error: message,
+        code: 'PORTAL_MISMATCH',
+        expected_portal: actualPortal,
+      });
+      return;
+    }
+
+    // Credentials valid — clear failed login buckets only if prior failure records exist
+    if (throttle.hasRecords) {
+      clearFailedLogins(clientIp, normalizedKey);
+    }
+    const user = buildEnrichedAuthUser(row);
+
+    // If Admin has TOTP Authenticator MFA enabled, require second factor before issuing full session
+    if (user.role === 'admin' && user.mfa_enabled) {
+      const rawChallenge = crypto.randomBytes(32).toString('base64url');
+      const challengeHash = hashOpaqueToken(`mfa:${rawChallenge}`);
+      const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      db.prepare(`DELETE FROM admin_mfa_challenges WHERE user_id = ? AND consumed = 0`).run(user.id);
+      db.prepare(
+        `INSERT INTO admin_mfa_challenges (challenge_hash, user_id, attempts, consumed, expires_at)
+         VALUES (?, ?, 0, 0, ?)`
+      ).run(challengeHash, user.id, expiresAt);
+      logActivity(user, 'ADMIN_MFA_CHALLENGE_ISSUED', 'Auth', user.id, `MFA verification required (ip=${clientIp})`);
+      res.json({
+        mfa_required: true,
+        mfa_challenge_token: rawChallenge,
+        expires_in_seconds: 300,
+      });
+      return;
+    }
+
+    // Rotate any existing session token sent in Authorization header or cookie without extra JOIN query
+    const prevTokenHash = extractSessionTokenHash(req);
+    const { token, expiresAt, ttlHours } = rotateSession(user, prevTokenHash);
+    setSessionCookie(req, res, token, ttlHours);
+    logActivity(
+      user,
+      user.role === 'admin' ? 'ADMIN_LOGIN_SUCCESS' : 'LOGIN',
+      'Auth',
+      user.id,
+      `Signed in via ${portal} portal (ip=${clientIp})`
+    );
+    res.json({ token, expiresAt, user });
+  } catch (err) {
+    if (isDatabaseUnavailableError(err)) {
+      console.error('[auth/login] database unavailable:', err instanceof Error ? err.message : 'db_error');
+      res.status(503).json({
+        error: 'Database is temporarily busy or unavailable. Please wait a moment and try again.',
+        code: 'DB_UNAVAILABLE',
+      });
+      return;
+    }
+    console.error('[auth/login] unexpected error:', err instanceof Error ? err.message : 'unknown');
+    res.status(500).json({
+      error: 'Authentication service encountered a temporary server error. Please try again.',
+      code: 'SERVER_ERROR',
+    });
   }
+});
 
-  if (!verifyPassword(password, row.password_hash)) {
-    failGeneric('Invalid password', row.id);
-    return;
-  }
+// Cryptographically verified Google Sign-In strictly for authorized Administrators
+authUsersRouter.post('/auth/google-admin-login', loginRateLimit, async (req: AuthedRequest, res) => {
+  const rawToken = String(req.body?.id_token || '').trim();
+  const clientIp = getClientIp(req);
 
-  if (!row.is_active) {
-    failGeneric('Attempted login to deactivated account', row.id);
-    return;
-  }
-
-  const isHrAccount = row.role === 'manager' && /\bhr\b/i.test(row.sub_role || '');
-  const actualPortal: 'admin' | 'manager' | 'hr' | 'staff' =
-    row.role === 'admin'
-      ? 'admin'
-      : isHrAccount
-      ? 'hr'
-      : row.role === 'manager'
-      ? 'manager'
-      : 'staff';
-
-  if (actualPortal !== portal) {
-    // Generic error prevents username/admin portal enumeration
-    failGeneric(`Portal mismatch (expected=${actualPortal})`, row.id);
-    return;
-  }
-
-  // Credentials valid — clear failed login buckets
-  clearFailedLogins(clientIp, normalizedKey);
-  const user = buildEnrichedAuthUser(row);
-
-  // If Admin has TOTP Authenticator MFA enabled, require second factor before issuing full session
-  if (user.role === 'admin' && user.mfa_enabled) {
-    const rawChallenge = crypto.randomBytes(32).toString('base64url');
-    const challengeHash = hashOpaqueToken(`mfa:${rawChallenge}`);
-    const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
-    db.prepare(`DELETE FROM admin_mfa_challenges WHERE user_id = ? AND consumed = 0`).run(user.id);
-    db.prepare(
-      `INSERT INTO admin_mfa_challenges (challenge_hash, user_id, attempts, consumed, expires_at)
-       VALUES (?, ?, 0, 0, ?)`
-    ).run(challengeHash, user.id, expiresAt);
-    logActivity(user, 'ADMIN_MFA_CHALLENGE_ISSUED', 'Auth', user.id, `MFA verification required (ip=${clientIp})`);
-    res.json({
-      mfa_required: true,
-      mfa_challenge_token: rawChallenge,
-      expires_in_seconds: 300,
+  if (!rawToken || rawToken.length < 20) {
+    res.status(400).json({
+      error: 'Verified Google sign-in token is required.',
+      code: 'MISSING_GOOGLE_TOKEN',
     });
     return;
   }
 
-  // Rotate any existing session token sent in Authorization header to prevent session fixation
-  resolveUserFromAuthHeader(req);
-  const { token, expiresAt } = rotateSession(user, req.sessionTokenHash);
-  logActivity(
-    user,
-    user.role === 'admin' ? 'ADMIN_LOGIN_SUCCESS' : 'LOGIN',
-    'Auth',
-    user.id,
-    `Signed in via ${portal} portal (ip=${clientIp})`
-  );
-  res.json({ token, expiresAt, user });
+  try {
+    const verified = await verifyFirebaseIdToken(rawToken);
+    if (!verified || !verified.email || !verified.emailVerified) {
+      logActivity(null, 'ADMIN_GOOGLE_LOGIN_FAILED', 'Auth', '', `Invalid or unverified Google ID token (ip=${clientIp})`);
+      res.status(401).json({
+        error: 'Google account verification failed or email is not verified. Please sign in again.',
+        code: 'INVALID_GOOGLE_TOKEN',
+      });
+      return;
+    }
+
+    const verifiedEmail = verified.email.trim().toLowerCase();
+    type AdminJoinRow = {
+      id: number;
+      full_name: string;
+      email: string;
+      mobile: string;
+      role: UserRole;
+      sub_role: string;
+      is_active: number;
+      worker_id: number | null;
+      staff_code: string;
+      can_view_full_bank_details: number;
+      admin_otp_enabled: number;
+      mobile_verified: number;
+      mfa_enabled_flag: number;
+    };
+
+    const adminSelectFrom = `
+      SELECT u.id, u.full_name, u.email, u.mobile, u.role, u.sub_role, u.is_active, u.worker_id, u.staff_code,
+             COALESCE(u.can_view_full_bank_details, 0) as can_view_full_bank_details,
+             COALESCE(u.admin_otp_enabled, 1) as admin_otp_enabled,
+             COALESCE(u.mobile_verified, 0) as mobile_verified,
+             COALESCE(m.is_enabled, 0) as mfa_enabled_flag
+      FROM users u
+      LEFT JOIN admin_mfa_configs m ON m.user_id = u.id`;
+
+    // 1. Direct match against active Admin row in SQLite
+    let adminRow = db
+      .prepare(`${adminSelectFrom} WHERE u.email = ? COLLATE NOCASE AND u.role = 'admin' ORDER BY u.is_active DESC, u.id ASC LIMIT 1`)
+      .get(verifiedEmail) as AdminJoinRow | undefined;
+
+    // 2. Authorized Cloud Admin match (cloud_users role='admin' or bootstrap owner email) mapped to existing active primary Admin account
+    if (!adminRow) {
+      const authorizedCloudAdmin =
+        BOOTSTRAP_ADMIN_EMAILS.has(verifiedEmail) || (await isCloudAdminEmail(verifiedEmail));
+      if (authorizedCloudAdmin) {
+        adminRow = db
+          .prepare(`${adminSelectFrom} WHERE u.role = 'admin' AND u.is_active = 1 ORDER BY u.id ASC LIMIT 1`)
+          .get() as AdminJoinRow | undefined;
+      }
+    }
+
+    if (!adminRow) {
+      logActivity(
+        null,
+        'ADMIN_GOOGLE_LOGIN_DENIED',
+        'Auth',
+        '',
+        `Unauthorized Google account attempted Admin login: ${verifiedEmail} (ip=${clientIp})`
+      );
+      res.status(403).json({
+        error: `Google account "${verifiedEmail}" is not authorized for Administrator access.`,
+        code: 'UNAUTHORIZED_ADMIN_GOOGLE',
+      });
+      return;
+    }
+
+    if (!adminRow.is_active) {
+      logActivity(null, 'LOGIN_DEACTIVATED', 'Auth', adminRow.id, `Deactivated Admin attempted Google login (ip=${clientIp})`);
+      res.status(403).json({
+        error: 'This Administrator account is currently deactivated.',
+        code: 'ACCOUNT_DEACTIVATED',
+      });
+      return;
+    }
+
+    void getOrCreateCloudUser(verified.uid, verifiedEmail, 'admin').catch(() => {});
+    clearFailedLogins(clientIp, verifiedEmail);
+    clearFailedLogins(clientIp, adminRow.email);
+
+    const user = buildEnrichedAuthUser(adminRow);
+
+    if (user.mfa_enabled) {
+      const rawChallenge = crypto.randomBytes(32).toString('base64url');
+      const challengeHash = hashOpaqueToken(`mfa:${rawChallenge}`);
+      const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      db.prepare(`DELETE FROM admin_mfa_challenges WHERE user_id = ? AND consumed = 0`).run(user.id);
+      db.prepare(
+        `INSERT INTO admin_mfa_challenges (challenge_hash, user_id, attempts, consumed, expires_at)
+         VALUES (?, ?, 0, 0, ?)`
+      ).run(challengeHash, user.id, expiresAt);
+      logActivity(
+        user,
+        'ADMIN_MFA_CHALLENGE_ISSUED',
+        'Auth',
+        user.id,
+        `MFA verification required after verified Google Admin sign-in (${verifiedEmail}, ip=${clientIp})`
+      );
+      res.json({
+        mfa_required: true,
+        mfa_challenge_token: rawChallenge,
+        expires_in_seconds: 300,
+      });
+      return;
+    }
+
+    const prevTokenHash = extractSessionTokenHash(req);
+    const { token, expiresAt, ttlHours } = rotateSession(user, prevTokenHash);
+    setSessionCookie(req, res, token, ttlHours);
+    logActivity(
+      user,
+      'ADMIN_GOOGLE_LOGIN_SUCCESS',
+      'Auth',
+      user.id,
+      `Signed in via verified Google Admin account (${verifiedEmail}, ip=${clientIp})`
+    );
+    res.json({ token, expiresAt, user });
+  } catch (err) {
+    if (isDatabaseUnavailableError(err)) {
+      res.status(503).json({
+        error: 'Database is temporarily busy or unavailable. Please wait a moment and try again.',
+        code: 'DB_UNAVAILABLE',
+      });
+      return;
+    }
+    console.error('[auth/google-admin-login] unexpected error:', err instanceof Error ? err.message : 'unknown');
+    res.status(500).json({
+      error: 'Google Administrator sign-in encountered a temporary server error. Please try again.',
+      code: 'SERVER_ERROR',
+    });
+  }
+});
+
+// Consolidated post-login workspace bootstrap (replaces 5 separate startup requests with 1 fast call)
+authUsersRouter.get('/auth/bootstrap', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.user!;
+  const notif = buildUserNotifications(req);
+  const recentWork = buildUserRecentWork(user);
+
+  let pendingAttendanceApprovalCount = 0;
+  let pendingLeaveCount = 0;
+  let statutoryConfig: {
+    company_name?: string;
+    company_address?: string;
+    contractor_pf_code?: string;
+    contractor_esic_code?: string;
+    labour_license_no?: string;
+    iocl_vendor_code?: string;
+  } | null = null;
+
+  if (user.role === 'admin') {
+    pendingAttendanceApprovalCount = (
+      db
+        .prepare(
+          `SELECT COUNT(*) as c FROM (
+             SELECT a.location_id, COALESCE(a.contract_id, w.contract_id, 0) as cid, substr(a.attendance_date, 1, 7) as m
+             FROM attendance a
+             JOIN workers w ON w.id = a.worker_id
+             WHERE a.approval_status = 'Submitted'
+             GROUP BY a.location_id, COALESCE(a.contract_id, w.contract_id, 0), substr(a.attendance_date, 1, 7)
+           )`
+        )
+        .get() as { c: number }
+    ).c;
+  }
+
+  if (user.role === 'admin' || user.role === 'manager') {
+    if (user.role === 'admin') {
+      pendingLeaveCount = (
+        db
+          .prepare(`SELECT COUNT(*) as c FROM worker_leave_requests WHERE is_deleted = 0 AND status = 'Pending'`)
+          .get() as { c: number }
+      ).c;
+    } else {
+      const lvParams: unknown[] = [];
+      const lvClause = buildWorkOrderScopeSql(user, 'w.contract_id', lvParams);
+      pendingLeaveCount = (
+        db
+          .prepare(
+            `SELECT COUNT(*) as c
+             FROM worker_leave_requests lr
+             LEFT JOIN workers w ON w.id = lr.worker_id
+             WHERE lr.is_deleted = 0 AND lr.status = 'Pending' AND ${lvClause}`
+          )
+          .get(...lvParams) as { c: number }
+      ).c;
+    }
+
+    const sc = db
+      .prepare(
+        `SELECT company_name, company_address, contractor_pf_code, contractor_esic_code, labour_license_no, iocl_vendor_code
+         FROM statutory_configs
+         WHERE location_id IS NULL
+         ORDER BY id ASC
+         LIMIT 1`
+      )
+      .get() as typeof statutoryConfig;
+    statutoryConfig = sc || {
+      company_name: 'M/S GULSHAN KUMAR',
+      company_address: 'Industrial Painting, Blasting & Workforce Contractor',
+    };
+  }
+
+  res.json({
+    alerts: notif.alerts,
+    alert_count: notif.count,
+    recent_work: recentWork,
+    pending_attendance_approval_count: pendingAttendanceApprovalCount,
+    pending_leave_count: pendingLeaveCount,
+    statutory_config: statutoryConfig,
+  });
 });
 
 // ================= ADMIN TOTP MFA (AUTHENTICATOR APP + RECOVERY CODES) =================
@@ -1061,7 +1488,8 @@ authUsersRouter.post('/auth/mfa/login-verify', mfaRateLimit, async (req: AuthedR
   })();
 
   const user = buildEnrichedAuthUser(userRow);
-  const { token, expiresAt } = rotateSession(user, null);
+  const { token, expiresAt, ttlHours } = rotateSession(user, null);
+  setSessionCookie(req, res, token, ttlHours);
   logActivity(
     user,
     'ADMIN_MFA_LOGIN_SUCCESS',
@@ -1266,16 +1694,21 @@ authUsersRouter.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
   res.json({ user: req.user });
 });
 
-authUsersRouter.post('/auth/logout', requireAuth, (req: AuthedRequest, res) => {
+authUsersRouter.post('/auth/logout', (req: AuthedRequest, res) => {
+  const user = resolveUserFromAuthHeader(req);
   if (req.sessionTokenHash) {
     revokeSession(req.sessionTokenHash);
   }
-  logActivity(req.user, 'LOGOUT', 'Auth', req.user?.id ?? '', 'Signed out');
+  clearSessionCookie(req, res);
+  if (user) {
+    logActivity(user, 'LOGOUT', 'Auth', user.id, 'Signed out');
+  }
   res.json({ ok: true });
 });
 
 authUsersRouter.post('/auth/logout-all', requireAuth, (req: AuthedRequest, res) => {
   revokeAllUserSessions(req.user!.id);
+  clearSessionCookie(req, res);
   logActivity(req.user, 'LOGOUT_ALL_SESSIONS', 'Auth', req.user!.id, 'Invalidated all active sessions');
   res.json({ ok: true });
 });
@@ -1309,7 +1742,8 @@ authUsersRouter.post('/auth/change-password', requireAuth, (req: AuthedRequest, 
   );
   // Invalidate all existing sessions and rotate current session token
   revokeAllUserSessions(req.user!.id);
-  const { token, expiresAt } = createSession(req.user!);
+  const { token, expiresAt, ttlHours } = createSession(req.user!);
+  setSessionCookie(req, res, token, ttlHours);
   logActivity(req.user, 'PASSWORD_CHANGED', 'Auth', req.user!.id, 'User updated account password and rotated sessions');
   res.json({ ok: true, token, expiresAt });
 });
@@ -1494,9 +1928,21 @@ authUsersRouter.get('/staff-registrations', requireAuth, requireRole('admin', 'm
        WHERE ${where}
        ORDER BY sr.id DESC`
     )
-    .all(...params);
+    .all(...params) as Array<Record<string, unknown>>;
 
-  res.json({ registrations });
+  const enriched = registrations.map((r) => {
+    if (String(r.status || '') === 'Approved') {
+      return { ...r, duplicate_check: { status: 'NONE', warning_label: null, matches: [] } };
+    }
+    const dup = evaluateWorkerDuplicateAgainstDb({
+      name: String(r.full_name || ''),
+      date_of_birth: String(r.date_of_birth || ''),
+      mobile: String(r.mobile || ''),
+    });
+    return { ...r, duplicate_check: dup };
+  });
+
+  res.json({ registrations: enriched });
 });
 
 // Staff verification review step (recommend, request_correction, or reject)
@@ -1592,6 +2038,7 @@ authUsersRouter.patch(
       aadhaar_verification_status,
       gate_pass_status,
       remarks = '',
+      confirm_duplicate_review = false,
     } = req.body ?? {};
 
     if (!['approve', 'request_correction', 'reject'].includes(decision)) {
@@ -1689,6 +2136,24 @@ authUsersRouter.patch(
       return;
     }
 
+    // Smart duplicate manpower check (Name + DOB + Mobile) before approving registration into Manpower
+    const regDupEval = evaluateWorkerDuplicateAgainstDb({
+      name: reg.full_name,
+      date_of_birth: reg.date_of_birth || '',
+      mobile: reg.mobile || '',
+    });
+    if (regDupEval.status !== 'NONE' && confirm_duplicate_review !== true) {
+      const top = regDupEval.matches[0];
+      res.status(409).json({
+        error: `${regDupEval.warning_label}: ${top?.reason || 'Matching worker record found'} (${top?.name} ${top?.staff_code || `#${top?.worker_id}`}). Verify worker details before approving.`,
+        duplicate_status: regDupEval.status,
+        warning_label: regDupEval.warning_label,
+        duplicate_matches: regDupEval.matches,
+        requires_confirmation: true,
+      });
+      return;
+    }
+
     try {
       const result = db.transaction(() => {
         const staffCode = generateNextStaffCode();
@@ -1736,6 +2201,20 @@ authUsersRouter.patch(
           );
 
         const workerId = Number(workerInfo.lastInsertRowid);
+
+        if (regDupEval.status !== 'NONE' && regDupEval.matches.length > 0) {
+          for (const m of regDupEval.matches) {
+            upsertWorkerDuplicateReview({
+              worker_a_id: workerId,
+              worker_b_id: m.worker_id,
+              match_type: m.match_type,
+              match_reason: m.reason,
+              review_status: 'Pending',
+              review_notes: `Approved from worker registration #${id} after review confirmation (${m.reason})`,
+              reviewer: req.user,
+            });
+          }
+        }
 
         const userInfo = db
           .prepare(

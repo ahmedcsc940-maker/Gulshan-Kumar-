@@ -27,6 +27,7 @@ import { workerBankAccountsRouter } from './server/routes/workerBankAccounts.ts'
 import { documentFoldersRouter } from './server/routes/documentFolders.ts';
 import { supervisorsRouter } from './server/routes/supervisors.ts';
 import { materialStockRouter } from './server/routes/materialStock.ts';
+import { materialApplicationsRouter } from './server/routes/materialApplications.ts';
 import { leaveRequestsRouter } from './server/routes/leaveRequests.ts';
 import { driveBackupsRouter } from './server/routes/driveBackups.ts';
 import { androidApkRouter, serveAndroidAssetLinks } from './server/routes/androidApk.ts';
@@ -36,6 +37,7 @@ import { dailyFinanceRouter } from './server/routes/dailyFinance.ts';
 import { workerDocAiRouter } from './server/routes/workerDocAi.ts';
 import { cashbookImportRouter } from './server/routes/cashbookImport.ts';
 import { biometricAttendanceRouter, startBiometricAutoSyncScheduler } from './server/routes/biometricAttendance.ts';
+import { biometricDevicesRouter, biometricIclockRouter } from './server/routes/biometricDevices.ts';
 import { biometricWorkOrderAssignmentsRouter } from './server/routes/biometricWorkOrderAssignments.ts';
 import { attendanceSuiteRouter } from './server/routes/attendanceSuite.ts';
 import { gatePassFormsRouter } from './server/routes/gatePassForms.ts';
@@ -103,7 +105,7 @@ async function startServer() {
     res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(), payment=(), usb=()');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self' 'unsafe-inline' https://apis.google.com https://accounts.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://securetoken.googleapis.com https://identitytoolkit.googleapis.com; frame-src 'self' https://accounts.google.com https://*.firebaseapp.com; object-src 'none'; base-uri 'self'"
+      "default-src 'self'; script-src 'self' 'unsafe-inline' https://apis.google.com https://accounts.google.com https://*.gstatic.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self' https://firestore.googleapis.com https://*.googleapis.com wss://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://*.firebaseapp.com https://*.gstatic.com https://accounts.google.com https://securetoken.googleapis.com https://identitytoolkit.googleapis.com; frame-src 'self' blob: https://accounts.google.com https://*.firebaseapp.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'"
     );
     const proto = String(req.headers['x-forwarded-proto'] || req.protocol || '');
     if (proto === 'https') {
@@ -112,19 +114,33 @@ async function startServer() {
 
     const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim().replace(/\/+$/, '') : '';
     if (originHeader && req.path.startsWith('/api/')) {
+      const originLower = originHeader.toLowerCase();
+      const allowedSameOrigins = new Set<string>();
+      const addHostOrigin = (rawHost: string) => {
+        const cleanHost = rawHost.trim().toLowerCase();
+        if (!cleanHost || /[\s/\\@]/.test(cleanHost)) return;
+        allowedSameOrigins.add(`http://${cleanHost}`);
+        allowedSameOrigins.add(`https://${cleanHost}`);
+      };
       const host = req.get('host') || '';
-      const sameOriginHttp = host ? `http://${host}` : '';
-      const sameOriginHttps = host ? `https://${host}` : '';
+      if (host) addHostOrigin(host);
+      const fwdHost = String(req.headers['x-forwarded-host'] || '');
+      if (fwdHost) {
+        for (const part of fwdHost.split(',')) {
+          addHostOrigin(part);
+        }
+      }
       const isAllowedOrigin =
-        originHeader === sameOriginHttp ||
-        originHeader === sameOriginHttps ||
-        configuredOrigins.has(originHeader);
+        allowedSameOrigins.has(originLower) ||
+        configuredOrigins.has(originHeader) ||
+        configuredOrigins.has(originLower);
 
       if (isAllowedOrigin) {
         res.setHeader('Access-Control-Allow-Origin', originHeader);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Idempotency-Key, X-Firebase-Id-Token, X-Google-Drive-Token');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Idempotency-Key, X-Firebase-Id-Token, X-Google-Drive-Token, X-Device-Token');
         if (req.method === 'OPTIONS') {
           res.status(204).end();
           return;
@@ -195,6 +211,7 @@ async function startServer() {
   app.use('/api', documentFoldersRouter);
   app.use('/api', supervisorsRouter);
   app.use('/api', materialStockRouter);
+  app.use('/api', materialApplicationsRouter);
   app.use('/api', leaveRequestsRouter);
   app.use('/api', driveBackupsRouter);
   app.use('/api', androidApkRouter);
@@ -202,7 +219,10 @@ async function startServer() {
   app.use('/api', dailyFinanceRouter);
   app.use('/api', workerDocAiRouter);
   app.use('/api', cashbookImportRouter);
+  // Direct ZKTeco / eSSL ADMS iClock physical punching machine push endpoints (/iclock/cdata, /iclock/getrequest)
+  app.use('/', biometricIclockRouter);
   app.use('/api', biometricAttendanceRouter);
+  app.use('/api', biometricDevicesRouter);
   app.use('/api', biometricWorkOrderAssignmentsRouter);
   app.use('/api', attendanceSuiteRouter);
   app.use('/api', gatePassFormsRouter);
@@ -361,8 +381,25 @@ async function startServer() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
+      app.use(
+        '/assets',
+        express.static(path.join(distDir, 'assets'), {
+          maxAge: '1y',
+          immutable: true,
+        })
+      );
+      app.use(
+        express.static(distDir, {
+          maxAge: '1h',
+          setHeaders: (res, filePath) => {
+            if (filePath.endsWith('index.html') || filePath.endsWith('sw.js') || filePath.endsWith('registerSW.js')) {
+              res.setHeader('Cache-Control', 'no-cache');
+            }
+          },
+        })
+      );
       app.get('*', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(path.join(distDir, 'index.html'));
       });
     }

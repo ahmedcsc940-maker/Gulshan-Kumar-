@@ -3060,6 +3060,7 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
   const user = req.user!;
   const today = new Date().toISOString().slice(0, 10);
   const currentMonth = today.slice(0, 7);
+  const isLite = req.query.lite === '1' || req.query.lite === 'true';
 
   if (user.role === 'staff') {
     res.json({ role: 'staff' });
@@ -3230,7 +3231,7 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
   }
   const monthlySeries = Array.from(monthMap.values()).sort((a, b) => a.month.localeCompare(b.month)).slice(-6);
 
-  // Location-wise breakdown (strictly limited to assigned/selected Work Orders)
+  // Location-wise breakdown (strictly limited to assigned/selected Work Orders; deferred when ?lite=1)
   const locConS = woIn('c.id');
   const locWS = woIn('w.contract_id');
   const locExpS = woIn('e.contract_id');
@@ -3242,67 +3243,73 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
       : `EXISTS (SELECT 1 FROM contracts c0 WHERE c0.location_id = l.id AND c0.is_deleted = 0 AND ${woIn('c0.id').clause})`;
   const locWhereParams = effectiveWoIds === null ? [] : woIn('c0.id').params;
 
-  const locationReport = db
-    .prepare(
-      `SELECT l.id, l.name, l.work_type,
-              (SELECT COUNT(*) FROM contracts c WHERE c.location_id = l.id AND c.is_deleted = 0 AND ${locConS.clause}) as contracts,
-              (SELECT COUNT(*) FROM workers w WHERE w.location_id = l.id AND w.is_active = 1 AND w.is_deleted = 0 AND ${locWS.clause}) as workers,
-              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.status = 'Approved' AND ${locExpS.clause}) as approved_expenses,
-              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.category IN ('Ration', 'Room Rent') AND e.status != 'Rejected' AND ${locExpS.clause}) as ration_rent,
-              (SELECT COALESCE(SUM(lp.amount), 0) FROM labour_payments lp JOIN workers w2 ON w2.id = lp.worker_id WHERE lp.location_id = l.id AND lp.payment_type IN ('Wage', 'Advance') AND ${locLpS.clause}) as labour_paid,
-              ${
-                isAdmin
-                  ? `(SELECT COALESCE(SUM(rb.received_amount), 0) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed' AND ${raAliasS.clause}) as ra_received`
-                  : `0 as ra_received`
-              }
-       FROM locations l
-       WHERE l.is_deleted = 0 AND ${locWhereClause}
-       ORDER BY l.name ASC`
-    )
-    .all(
-      ...locConS.params,
-      ...locWS.params,
-      ...locExpS.params,
-      ...locExpS.params,
-      ...locLpS.params,
-      ...(isAdmin ? raAliasS.params : []),
-      ...locWhereParams
-    );
+  const locationReport = isLite
+    ? []
+    : db
+        .prepare(
+          `SELECT l.id, l.name, l.work_type,
+                  (SELECT COUNT(*) FROM contracts c WHERE c.location_id = l.id AND c.is_deleted = 0 AND ${locConS.clause}) as contracts,
+                  (SELECT COUNT(*) FROM workers w WHERE w.location_id = l.id AND w.is_active = 1 AND w.is_deleted = 0 AND ${locWS.clause}) as workers,
+                  (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.status = 'Approved' AND ${locExpS.clause}) as approved_expenses,
+                  (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.category IN ('Ration', 'Room Rent') AND e.status != 'Rejected' AND ${locExpS.clause}) as ration_rent,
+                  (SELECT COALESCE(SUM(lp.amount), 0) FROM labour_payments lp JOIN workers w2 ON w2.id = lp.worker_id WHERE lp.location_id = l.id AND lp.payment_type IN ('Wage', 'Advance') AND ${locLpS.clause}) as labour_paid,
+                  ${
+                    isAdmin
+                      ? `(SELECT COALESCE(SUM(rb.received_amount), 0) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed' AND ${raAliasS.clause}) as ra_received`
+                      : `0 as ra_received`
+                  }
+           FROM locations l
+           WHERE l.is_deleted = 0 AND ${locWhereClause}
+           ORDER BY l.name ASC`
+        )
+        .all(
+          ...locConS.params,
+          ...locWS.params,
+          ...locExpS.params,
+          ...locExpS.params,
+          ...locLpS.params,
+          ...(isAdmin ? raAliasS.params : []),
+          ...locWhereParams
+        );
 
-  // Work Order-wise breakdown (primary operational view across every contract)
-  const workOrderReport = db
-    .prepare(
-      `SELECT c.id, c.work_order_number, c.client_name, c.status, c.start_date, c.end_date, c.contract_value,
-              c.location_id, l.name as location_name, l.work_type,
-              (SELECT COUNT(*) FROM workers w WHERE w.contract_id = c.id AND w.is_active = 1 AND w.is_deleted = 0) as workers,
-              (SELECT COUNT(*) FROM attendance a JOIN workers w2 ON w2.id = a.worker_id WHERE COALESCE(a.contract_id, w2.contract_id) = c.id AND a.attendance_date = ? AND a.status = 'Present') as today_present,
-              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.contract_id = c.id AND e.is_deleted = 0 AND e.status = 'Approved') as approved_expenses,
-              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.contract_id = c.id AND e.is_deleted = 0 AND e.category IN ('Ration', 'Room Rent') AND e.status != 'Rejected') as ration_rent,
-              (SELECT COALESCE(SUM(lp.amount), 0) FROM labour_payments lp JOIN workers w3 ON w3.id = lp.worker_id WHERE COALESCE(lp.contract_id, w3.contract_id) = c.id AND lp.payment_type IN ('Wage', 'Advance')) as labour_paid,
-              (SELECT COALESCE(SUM(pr.total_net_payable), 0) FROM payroll_runs pr WHERE pr.contract_id = c.id AND pr.status IN ('Approved', 'Paid')) as payroll_paid,
-              ${
-                isAdmin
-                  ? `(SELECT COALESCE(SUM(rb.bill_amount), 0) FROM ra_bills rb WHERE rb.contract_id = c.id AND rb.is_deleted = 0 AND rb.status != 'Reversed') as ra_billed,
-                     (SELECT COALESCE(SUM(rb.received_amount), 0) FROM ra_bills rb WHERE rb.contract_id = c.id AND rb.is_deleted = 0 AND rb.status != 'Reversed') as ra_received`
-                  : `0 as ra_billed, 0 as ra_received`
-              }
-       FROM contracts c
-       JOIN locations l ON l.id = c.location_id
-       WHERE c.is_deleted = 0 AND ${conJoinS.clause}
-       ORDER BY CASE WHEN c.status = 'Active' THEN 0 ELSE 1 END, c.id DESC`
-    )
-    .all(today, ...conJoinS.params);
+  // Work Order-wise breakdown (primary operational view across every contract; deferred when ?lite=1)
+  const workOrderReport = isLite
+    ? []
+    : db
+        .prepare(
+          `SELECT c.id, c.work_order_number, c.client_name, c.status, c.start_date, c.end_date, c.contract_value,
+                  c.location_id, l.name as location_name, l.work_type,
+                  (SELECT COUNT(*) FROM workers w WHERE w.contract_id = c.id AND w.is_active = 1 AND w.is_deleted = 0) as workers,
+                  (SELECT COUNT(*) FROM attendance a JOIN workers w2 ON w2.id = a.worker_id WHERE COALESCE(a.contract_id, w2.contract_id) = c.id AND a.attendance_date = ? AND a.status = 'Present') as today_present,
+                  (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.contract_id = c.id AND e.is_deleted = 0 AND e.status = 'Approved') as approved_expenses,
+                  (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.contract_id = c.id AND e.is_deleted = 0 AND e.category IN ('Ration', 'Room Rent') AND e.status != 'Rejected') as ration_rent,
+                  (SELECT COALESCE(SUM(lp.amount), 0) FROM labour_payments lp JOIN workers w3 ON w3.id = lp.worker_id WHERE COALESCE(lp.contract_id, w3.contract_id) = c.id AND lp.payment_type IN ('Wage', 'Advance')) as labour_paid,
+                  (SELECT COALESCE(SUM(pr.total_net_payable), 0) FROM payroll_runs pr WHERE pr.contract_id = c.id AND pr.status IN ('Approved', 'Paid')) as payroll_paid,
+                  ${
+                    isAdmin
+                      ? `(SELECT COALESCE(SUM(rb.bill_amount), 0) FROM ra_bills rb WHERE rb.contract_id = c.id AND rb.is_deleted = 0 AND rb.status != 'Reversed') as ra_billed,
+                         (SELECT COALESCE(SUM(rb.received_amount), 0) FROM ra_bills rb WHERE rb.contract_id = c.id AND rb.is_deleted = 0 AND rb.status != 'Reversed') as ra_received`
+                      : `0 as ra_billed, 0 as ra_received`
+                  }
+           FROM contracts c
+           JOIN locations l ON l.id = c.location_id
+           WHERE c.is_deleted = 0 AND ${conJoinS.clause}
+           ORDER BY CASE WHEN c.status = 'Active' THEN 0 ELSE 1 END, c.id DESC`
+        )
+        .all(today, ...conJoinS.params);
 
-  // Expense breakdown by category
-  const categoryBreakdown = db
-    .prepare(
-      `SELECT category, COALESCE(SUM(amount), 0) as total
-       FROM expenses
-       WHERE is_deleted = 0 AND ${expS.clause} AND status = 'Approved'
-       GROUP BY category
-       ORDER BY total DESC`
-    )
-    .all(...expS.params);
+  // Expense breakdown by category (deferred when ?lite=1)
+  const categoryBreakdown = isLite
+    ? []
+    : db
+        .prepare(
+          `SELECT category, COALESCE(SUM(amount), 0) as total
+           FROM expenses
+           WHERE is_deleted = 0 AND ${expS.clause} AND status = 'Approved'
+           GROUP BY category
+           ORDER BY total DESC`
+        )
+        .all(...expS.params);
 
   // Financial Year (Indian FY: April to March) YTD + Selected Month consolidated reporting
   const selectedMonth =
@@ -3369,41 +3376,43 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
         .get(...raS.params, fyStartDate, fyEndDate) as { billed: number; received: number })
     : { billed: 0, received: 0 };
 
-  const siteMonthlyYtdReport = db
-    .prepare(
-      `SELECT l.id, l.name, l.work_type,
-              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.status = 'Approved' AND substr(e.expense_date, 1, 7) = ? AND ${locExpS.clause}) as month_expenses,
-              (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.status = 'Approved' AND e.expense_date >= ? AND e.expense_date <= ? AND ${locExpS.clause}) as ytd_expenses,
-              (SELECT COALESCE(SUM(pr.total_net_payable), 0) FROM payroll_runs pr WHERE pr.location_id = l.id AND pr.status IN ('Approved', 'Paid') AND pr.payroll_month = ? AND ${locPrS.clause}) as month_payroll,
-              (SELECT COALESCE(SUM(pr.total_net_payable), 0) FROM payroll_runs pr WHERE pr.location_id = l.id AND pr.status IN ('Approved', 'Paid') AND pr.payroll_month >= ? AND pr.payroll_month <= ? AND ${locPrS.clause}) as ytd_payroll,
-              (SELECT COALESCE(SUM(pr.total_pf_employee + pr.total_pf_employer + pr.total_esi_employee + pr.total_esi_employer), 0) FROM payroll_runs pr WHERE pr.location_id = l.id AND pr.status IN ('Approved', 'Paid') AND pr.payroll_month >= ? AND pr.payroll_month <= ? AND ${locPrS.clause}) as ytd_statutory,
-              ${
-                isAdmin
-                  ? `(SELECT COALESCE(SUM(rb.bill_amount), 0) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed' AND rb.submission_date >= ? AND rb.submission_date <= ? AND ${raAliasS.clause}) as ytd_ra_billed,
-                     (SELECT COALESCE(SUM(rb.received_amount), 0) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed' AND rb.submission_date >= ? AND rb.submission_date <= ? AND ${raAliasS.clause}) as ytd_ra_received`
-                  : `0 as ytd_ra_billed, 0 as ytd_ra_received`
-              }
-       FROM locations l
-       WHERE l.is_deleted = 0 AND ${locWhereClause}
-       ORDER BY l.name ASC`
-    )
-    .all(
-      selectedMonth,
-      ...locExpS.params,
-      fyStartDate,
-      fyEndDate,
-      ...locExpS.params,
-      selectedMonth,
-      ...locPrS.params,
-      fyStartMonth,
-      fyEndMonth,
-      ...locPrS.params,
-      fyStartMonth,
-      fyEndMonth,
-      ...locPrS.params,
-      ...(isAdmin ? [fyStartDate, fyEndDate, ...raAliasS.params, fyStartDate, fyEndDate, ...raAliasS.params] : []),
-      ...locWhereParams
-    );
+  const siteMonthlyYtdReport = isLite
+    ? []
+    : db
+        .prepare(
+          `SELECT l.id, l.name, l.work_type,
+                  (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.status = 'Approved' AND substr(e.expense_date, 1, 7) = ? AND ${locExpS.clause}) as month_expenses,
+                  (SELECT COALESCE(SUM(e.amount), 0) FROM expenses e WHERE e.location_id = l.id AND e.is_deleted = 0 AND e.status = 'Approved' AND e.expense_date >= ? AND e.expense_date <= ? AND ${locExpS.clause}) as ytd_expenses,
+                  (SELECT COALESCE(SUM(pr.total_net_payable), 0) FROM payroll_runs pr WHERE pr.location_id = l.id AND pr.status IN ('Approved', 'Paid') AND pr.payroll_month = ? AND ${locPrS.clause}) as month_payroll,
+                  (SELECT COALESCE(SUM(pr.total_net_payable), 0) FROM payroll_runs pr WHERE pr.location_id = l.id AND pr.status IN ('Approved', 'Paid') AND pr.payroll_month >= ? AND pr.payroll_month <= ? AND ${locPrS.clause}) as ytd_payroll,
+                  (SELECT COALESCE(SUM(pr.total_pf_employee + pr.total_pf_employer + pr.total_esi_employee + pr.total_esi_employer), 0) FROM payroll_runs pr WHERE pr.location_id = l.id AND pr.status IN ('Approved', 'Paid') AND pr.payroll_month >= ? AND pr.payroll_month <= ? AND ${locPrS.clause}) as ytd_statutory,
+                  ${
+                    isAdmin
+                      ? `(SELECT COALESCE(SUM(rb.bill_amount), 0) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed' AND rb.submission_date >= ? AND rb.submission_date <= ? AND ${raAliasS.clause}) as ytd_ra_billed,
+                         (SELECT COALESCE(SUM(rb.received_amount), 0) FROM ra_bills rb WHERE rb.location_id = l.id AND rb.is_deleted = 0 AND rb.status != 'Reversed' AND rb.submission_date >= ? AND rb.submission_date <= ? AND ${raAliasS.clause}) as ytd_ra_received`
+                      : `0 as ytd_ra_billed, 0 as ytd_ra_received`
+                  }
+           FROM locations l
+           WHERE l.is_deleted = 0 AND ${locWhereClause}
+           ORDER BY l.name ASC`
+        )
+        .all(
+          selectedMonth,
+          ...locExpS.params,
+          fyStartDate,
+          fyEndDate,
+          ...locExpS.params,
+          selectedMonth,
+          ...locPrS.params,
+          fyStartMonth,
+          fyEndMonth,
+          ...locPrS.params,
+          fyStartMonth,
+          fyEndMonth,
+          ...locPrS.params,
+          ...(isAdmin ? [fyStartDate, fyEndDate, ...raAliasS.params, fyStartDate, fyEndDate, ...raAliasS.params] : []),
+          ...locWhereParams
+        );
 
   const attScopeS = woIn('COALESCE(a.contract_id, w.contract_id)');
   const pendingAttendanceApprovalBatches = (
@@ -3436,6 +3445,7 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
 
   res.json({
     role: user.role,
+    lite: isLite,
     contractId: filterContractId,
     currentMonth,
     selectedMonth,
@@ -3485,7 +3495,16 @@ financeDocsRouter.get('/dashboard/summary', requireAuth, (req: AuthedRequest, re
 
 // ================= REAL-TIME NOTIFICATIONS ENGINE =================
 
-financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) => {
+export interface DashboardAlertItem {
+  id: string;
+  category: string;
+  severity: 'critical' | 'warning' | 'info';
+  title: string;
+  detail: string;
+  module: string;
+}
+
+export function buildUserNotifications(req: AuthedRequest): { alerts: DashboardAlertItem[]; count: number } {
   const user = req.user!;
   const today = new Date().toISOString().slice(0, 10);
   const in30Days = new Date(Date.now() + 30 * 86400 * 1000).toISOString().slice(0, 10);
@@ -3493,16 +3512,7 @@ financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) =
   const curMonth = now.getMonth() + 1;
   const curYear = now.getFullYear();
 
-  interface AlertItem {
-    id: string;
-    category: string;
-    severity: 'critical' | 'warning' | 'info';
-    title: string;
-    detail: string;
-    module: string;
-  }
-
-  const alerts: AlertItem[] = [];
+  const alerts: DashboardAlertItem[] = [];
 
   if (user.role === 'staff') {
     if (user.worker_id) {
@@ -3558,54 +3568,74 @@ financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) =
         });
       }
     }
-    res.json({ alerts, count: alerts.length });
-    return;
+    return { alerts, count: alerts.length };
   }
 
   const isAdmin = user.role === 'admin';
   const cNotifScope = workOrderScopeSql(req, 'c.id');
 
-  // 1. Missing HR documents & 2. Pending today's attendance (Admin: per active location; Non-admin: strictly per assigned Work Order!)
+  // 1. Missing HR documents & 2. Pending today's attendance (Admin: grouped single-pass queries instead of N+1 per location)
   if (isAdmin) {
     const activeLocs = db
       .prepare(`SELECT id, name FROM locations WHERE is_deleted = 0 AND is_active = 1`)
       .all() as Array<{ id: number; name: string }>;
 
-    for (const loc of activeLocs) {
-      const hrCount = (
-        db
-          .prepare(`SELECT COUNT(*) as c FROM hr_documents WHERE location_id = ? AND doc_month = ? AND doc_year = ? AND status != 'Pending' AND is_deleted = 0`)
-          .get(loc.id, curMonth, curYear) as { c: number }
-      ).c;
-      if (hrCount === 0) {
-        alerts.push({
-          id: `hr-missing-${loc.id}`,
-          category: 'Missing HR Documents',
-          severity: 'warning',
-          title: `HR Docs Missing — ${loc.name}`,
-          detail: `No monthly HR compliance documents uploaded for ${curMonth}/${curYear}.`,
-          module: 'hr-documents',
-        });
-      }
+    if (activeLocs.length > 0) {
+      const hrRows = db
+        .prepare(
+          `SELECT location_id, COUNT(*) as c
+           FROM hr_documents
+           WHERE doc_month = ? AND doc_year = ? AND status != 'Pending' AND is_deleted = 0
+           GROUP BY location_id`
+        )
+        .all(curMonth, curYear) as Array<{ location_id: number; c: number }>;
+      const hrMap = new Map(hrRows.map((r) => [r.location_id, r.c]));
 
-      const workerCnt = (
-        db.prepare(`SELECT COUNT(*) as c FROM workers WHERE location_id = ? AND is_active = 1 AND is_deleted = 0`).get(loc.id) as { c: number }
-      ).c;
-      if (workerCnt > 0) {
-        const markedCnt = (
-          db
-            .prepare(`SELECT COUNT(*) as c FROM attendance WHERE location_id = ? AND attendance_date = ?`)
-            .get(loc.id, today) as { c: number }
-        ).c;
-        if (markedCnt < workerCnt) {
+      const workerRows = db
+        .prepare(
+          `SELECT location_id, COUNT(*) as c
+           FROM workers
+           WHERE is_active = 1 AND is_deleted = 0
+           GROUP BY location_id`
+        )
+        .all() as Array<{ location_id: number; c: number }>;
+      const workerMap = new Map(workerRows.map((r) => [r.location_id, r.c]));
+
+      const attRows = db
+        .prepare(
+          `SELECT location_id, COUNT(*) as c
+           FROM attendance
+           WHERE attendance_date = ?
+           GROUP BY location_id`
+        )
+        .all(today) as Array<{ location_id: number; c: number }>;
+      const attMap = new Map(attRows.map((r) => [r.location_id, r.c]));
+
+      for (const loc of activeLocs) {
+        if ((hrMap.get(loc.id) || 0) === 0) {
           alerts.push({
-            id: `att-pending-${loc.id}`,
-            category: 'Pending Attendance',
-            severity: 'info',
-            title: `Attendance Incomplete — ${loc.name}`,
-            detail: `${markedCnt} of ${workerCnt} active workers marked for ${today}.`,
-            module: 'attendance',
+            id: `hr-missing-${loc.id}`,
+            category: 'Missing HR Documents',
+            severity: 'warning',
+            title: `HR Docs Missing — ${loc.name}`,
+            detail: `No monthly HR compliance documents uploaded for ${curMonth}/${curYear}.`,
+            module: 'hr-documents',
           });
+        }
+
+        const workerCnt = workerMap.get(loc.id) || 0;
+        if (workerCnt > 0) {
+          const markedCnt = attMap.get(loc.id) || 0;
+          if (markedCnt < workerCnt) {
+            alerts.push({
+              id: `att-pending-${loc.id}`,
+              category: 'Pending Attendance',
+              severity: 'info',
+              title: `Attendance Incomplete — ${loc.name}`,
+              detail: `${markedCnt} of ${workerCnt} active workers marked for ${today}.`,
+              module: 'attendance',
+            });
+          }
         }
       }
     }
@@ -4181,7 +4211,11 @@ financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) =
     }
   }
 
-  res.json({ alerts, count: alerts.length });
+  return { alerts, count: alerts.length };
+}
+
+financeDocsRouter.get('/notifications', requireAuth, (req: AuthedRequest, res) => {
+  res.json(buildUserNotifications(req));
 });
 
 // ================= ACTIVITY LOGS, UPLOAD HISTORY & BACKUP (ADMIN) =================
@@ -5016,8 +5050,7 @@ function mapActivityToModuleId(entity: string, action: string, role: string): { 
   return { module_id: 'dashboard', module_label: 'Dashboard' };
 }
 
-financeDocsRouter.get('/work/recent', requireAuth, (req: AuthedRequest, res) => {
-  const user = req.user!;
+export function buildUserRecentWork(user: NonNullable<AuthedRequest['user']>) {
   const isAdmin = user.role === 'admin';
   const isWorker = user.role === 'staff';
 
@@ -5092,7 +5125,7 @@ financeDocsRouter.get('/work/recent', requireAuth, (req: AuthedRequest, res) => 
 
   const durability = getStorageDurabilitySummary();
 
-  res.json({
+  return {
     last_module: stateRow?.last_module || null,
     last_visited_at: stateRow?.last_visited_at || null,
     recent_work: recentWork,
@@ -5104,7 +5137,11 @@ financeDocsRouter.get('/work/recent', requireAuth, (req: AuthedRequest, res) => 
           latest_backup_at: durability.latest_backup?.created_at || null,
           local_status: durability.latest_backup?.local_status || 'verified',
         },
-  });
+  };
+}
+
+financeDocsRouter.get('/work/recent', requireAuth, (req: AuthedRequest, res) => {
+  res.json(buildUserRecentWork(req.user!));
 });
 
 financeDocsRouter.post('/work/state', requireAuth, (req: AuthedRequest, res) => {

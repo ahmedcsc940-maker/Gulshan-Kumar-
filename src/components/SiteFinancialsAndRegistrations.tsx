@@ -7,6 +7,7 @@ import {
   Eye,
   Download,
   UserCheck,
+  AlertTriangle,
 } from 'lucide-react';
 import { apiFetch, downloadPrivateFile, type AuthUser } from '../lib/api';
 import {
@@ -1370,6 +1371,21 @@ interface StaffRegistrationRow {
   admin_reviewer_name: string | null;
   approved_staff_code: string | null;
   created_at: string;
+  duplicate_check?: {
+    status: 'NONE' | 'POSSIBLE_DUPLICATE' | 'VERIFY_WORKER_DETAILS';
+    warning_label: 'POSSIBLE DUPLICATE' | 'VERIFY WORKER DETAILS' | null;
+    matches: Array<{
+      worker_id: number;
+      staff_code: string;
+      name: string;
+      date_of_birth: string;
+      mobile: string;
+      location_name: string;
+      work_order_number: string | null;
+      reason: string;
+      warning_label: string;
+    }>;
+  };
 }
 
 export function StaffRegistrationsModule({ user }: { user: AuthUser }) {
@@ -1379,6 +1395,7 @@ export function StaffRegistrationsModule({ user }: { user: AuthUser }) {
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [reviewing, setReviewing] = useState<StaffRegistrationRow | null>(null);
+  const [confirmDuplicateApproval, setConfirmDuplicateApproval] = useState(false);
   const [reviewForm, setReviewForm] = useState({
     aadhaar_verification_status: 'Verified (Manual Review)',
     gate_pass_status: 'Verified',
@@ -1404,6 +1421,7 @@ export function StaffRegistrationsModule({ user }: { user: AuthUser }) {
 
   function openReview(r: StaffRegistrationRow) {
     setReviewing(r);
+    setConfirmDuplicateApproval(false);
     setReviewForm({
       aadhaar_verification_status:
         r.aadhaar_verification_status && r.aadhaar_verification_status !== 'Pending Manual Review'
@@ -1452,6 +1470,16 @@ export function StaffRegistrationsModule({ user }: { user: AuthUser }) {
       setError('Please enter specific correction instructions in Review Remarks before requesting corrections.');
       return;
     }
+    const hasDupWarning =
+      decision === 'approve' &&
+      reviewing.duplicate_check &&
+      reviewing.duplicate_check.status !== 'NONE';
+    if (hasDupWarning && !confirmDuplicateApproval) {
+      setError(
+        `Please verify the ${reviewing.duplicate_check?.warning_label} warning and tick the confirmation box before approving.`
+      );
+      return;
+    }
     setError('');
     try {
       const res = await apiFetch<{ staffCode?: string }>(
@@ -1464,6 +1492,7 @@ export function StaffRegistrationsModule({ user }: { user: AuthUser }) {
             aadhaar_verification_status: reviewForm.aadhaar_verification_status,
             gate_pass_status: reviewForm.gate_pass_status,
             remarks: reviewForm.remarks,
+            confirm_duplicate_review: confirmDuplicateApproval,
           },
         }
       );
@@ -1475,6 +1504,7 @@ export function StaffRegistrationsModule({ user }: { user: AuthUser }) {
           : `Rejected registration for ${reviewing.full_name}.`
       );
       setReviewing(null);
+      setConfirmDuplicateApproval(false);
       await loadAll();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Approval action failed');
@@ -1531,6 +1561,18 @@ export function StaffRegistrationsModule({ user }: { user: AuthUser }) {
                       <span className="font-mono">{r.mobile}</span>
                       {r.mobile_verified ? ' (OTP ✓)' : ''} {r.date_of_birth ? `· DOB ${r.date_of_birth}` : ''}
                     </div>
+                    {r.duplicate_check && r.duplicate_check.status !== 'NONE' && (
+                      <div
+                        className={`mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-semibold ${
+                          r.duplicate_check.status === 'POSSIBLE_DUPLICATE'
+                            ? 'bg-red-100 text-red-900 border border-red-300'
+                            : 'bg-amber-100 text-amber-900 border border-amber-300'
+                        }`}
+                      >
+                        <AlertTriangle className="w-3 h-3" />
+                        {r.duplicate_check.warning_label}
+                      </div>
+                    )}
                     {r.approved_staff_code && (
                       <div className="text-xs font-mono font-semibold text-[#0B4EA2] mt-0.5">
                         Worker ID: {r.approved_staff_code}
@@ -1699,6 +1741,46 @@ export function StaffRegistrationsModule({ user }: { user: AuthUser }) {
                 </div>
               </div>
             </div>
+
+            {reviewing.duplicate_check && reviewing.duplicate_check.status !== 'NONE' && (
+              <div
+                className={`p-3.5 rounded-md border space-y-2 text-xs ${
+                  reviewing.duplicate_check.status === 'POSSIBLE_DUPLICATE'
+                    ? 'bg-red-50 border-red-300 text-red-950'
+                    : 'bg-amber-50 border-amber-300 text-amber-950'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 font-bold text-sm">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{reviewing.duplicate_check.warning_label}</span>
+                </div>
+                <div className="space-y-1">
+                  {reviewing.duplicate_check.matches.map((m) => (
+                    <div key={m.worker_id} className="bg-white/90 border border-slate-200 rounded p-2 text-slate-800">
+                      <span className="font-semibold text-slate-900">{m.name}</span>{' '}
+                      <span className="font-mono text-[#0B4EA2]">{m.staff_code || `W-${m.worker_id}`}</span> · DOB:{' '}
+                      <span className="font-mono">{m.date_of_birth || '—'}</span> · Mobile:{' '}
+                      <span className="font-mono">{m.mobile || '—'}</span> · {m.location_name}
+                      <div className="text-[11px] text-slate-600 mt-0.5">{m.reason}</div>
+                    </div>
+                  ))}
+                </div>
+                {isAdmin && (
+                  <label className="flex items-start gap-2 pt-1 font-medium cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={confirmDuplicateApproval}
+                      onChange={(e) => setConfirmDuplicateApproval(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-400"
+                    />
+                    <span>
+                      I have verified this applicant&apos;s details and confirm approving as a separate worker record
+                      (existing manpower records will remain untouched).
+                    </span>
+                  </label>
+                )}
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>

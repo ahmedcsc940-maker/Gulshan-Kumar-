@@ -1,6 +1,6 @@
 import ExcelJS from 'exceljs';
 import { Router } from 'express';
-import { checkpointDatabase, db } from '../db.ts';
+import { checkpointDatabase, createVerifiedSqliteBackup, db } from '../db.ts';
 import {
   buildScopeFilterSql,
   buildWorkOrderScopeSql,
@@ -29,6 +29,26 @@ import {
   mergeText,
   parseClearFields,
 } from '../safeUpdate.ts';
+import {
+  compareWorkerIdentity,
+  DUPLICATE_NAME_WARNING_LABEL,
+  evaluateWorkerDuplicateAgainstDb,
+  isAuthorizedDuplicateDecisionAdmin,
+  isAuthorizedDuplicateReviewer,
+  normalizeWorkerDob,
+  normalizeWorkerMobile,
+  scanExistingDuplicatePairsAndGroups,
+  upsertWorkerDuplicateReview,
+  type DuplicateCheckStatus,
+  type DuplicateReviewStatus,
+  type DuplicateWarningLabel,
+} from '../workerDuplicateDetector.ts';
+import {
+  buildMultiWorkerMergePreview,
+  ensureWorkerMergeHistoryTable,
+  executeVerifiedMultiWorkerMerge,
+  recoverMergedWorkerRecord,
+} from '../workerMerger.ts';
 
 export const operationsRouter = Router();
 
@@ -949,6 +969,307 @@ operationsRouter.get(
   }
 );
 
+// ================= SAME-NAME DUPLICATE MANPOWER DETECTION, IGNORE & SAFE MERGE =================
+
+operationsRouter.post(
+  '/workers/check-duplicate',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  requirePermission('workers_view', 'workers_add', 'workers_edit'),
+  (req: AuthedRequest, res) => {
+    const { name = '', exclude_worker_id = null } = req.body ?? {};
+    const result = evaluateWorkerDuplicateAgainstDb({
+      name: String(name || ''),
+      exclude_worker_id: exclude_worker_id ? Number(exclude_worker_id) : null,
+    });
+    res.json(result);
+  }
+);
+
+operationsRouter.get(
+  '/workers/duplicate-scan',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  requirePermission('workers_view'),
+  (req: AuthedRequest, res) => {
+    const params: unknown[] = [];
+    const scopeSql = buildWorkOrderScopeSql(req.user!, 'w.contract_id', params);
+    const { pairs, groups } = scanExistingDuplicatePairsAndGroups(scopeSql, params);
+    const pendingCount = pairs.filter((p) => p.status === 'Pending').length;
+    const approvedCount = pairs.filter((p) => p.status === 'Approved').length;
+    const ignoredCount = pairs.filter((p) => p.status === 'Ignored').length;
+
+    let mergedCount = 0;
+    try {
+      ensureWorkerMergeHistoryTable();
+      const mRow = db
+        .prepare(`SELECT COUNT(*) as c FROM worker_merge_history WHERE recovered_at IS NULL`)
+        .get() as { c?: number } | undefined;
+      mergedCount = Number(mRow?.c || 0);
+    } catch {
+      mergedCount = 0;
+    }
+
+    res.json({
+      pairs,
+      groups,
+      counts: {
+        total: pairs.length,
+        total_groups: groups.length,
+        possible_duplicates: pendingCount,
+        verify_details: 0,
+        pending_review: pendingCount,
+        approved_pairs: approvedCount,
+        ignored_pairs: ignoredCount,
+        merged_records: mergedCount,
+      },
+      summary: {
+        total_pairs: pairs.length,
+        total_groups: groups.length,
+        possible_duplicates: pendingCount,
+        verify_details: 0,
+        pending_review: pendingCount,
+        approved_pairs: approvedCount,
+        ignored_pairs: ignoredCount,
+        merged_records: mergedCount,
+      },
+      can_review: isAuthorizedDuplicateReviewer(req.user),
+      can_manage_duplicates: isAuthorizedDuplicateDecisionAdmin(req.user),
+    });
+  }
+);
+
+operationsRouter.post(
+  '/workers/duplicate-reviews',
+  requireAuth,
+  requireRole('admin'),
+  (req: AuthedRequest, res) => {
+    if (!isAuthorizedDuplicateDecisionAdmin(req.user)) {
+      res.status(403).json({ error: 'Only an authorized Admin can Ignore or reverse duplicate manpower decisions.' });
+      return;
+    }
+
+    const workerAId = Number(req.body?.worker_a_id);
+    const workerBId = Number(req.body?.worker_b_id);
+    const rawStatus = String(req.body?.review_status || '').trim() as DuplicateReviewStatus;
+    const reviewNotes = String(req.body?.review_notes || '').trim();
+
+    if (
+      !Number.isInteger(workerAId) ||
+      !Number.isInteger(workerBId) ||
+      workerAId <= 0 ||
+      workerBId <= 0 ||
+      workerAId === workerBId
+    ) {
+      res.status(400).json({ error: 'Two distinct valid Worker IDs are required.' });
+      return;
+    }
+    if (!['Pending', 'Approved', 'Ignored', 'Confirmed Different People', 'Confirmed Same Person'].includes(rawStatus)) {
+      res.status(400).json({ error: 'Invalid decision status. Must be Pending, Approved, or Ignored.' });
+      return;
+    }
+
+    const workerA = db
+      .prepare(`SELECT id, name, date_of_birth, mobile, staff_code, contract_id FROM workers WHERE id = ? AND COALESCE(is_deleted, 0) = 0`)
+      .get(workerAId) as { id: number; name: string; date_of_birth: string; mobile: string; staff_code: string; contract_id: number | null } | undefined;
+    const workerB = db
+      .prepare(`SELECT id, name, date_of_birth, mobile, staff_code, contract_id FROM workers WHERE id = ? AND COALESCE(is_deleted, 0) = 0`)
+      .get(workerBId) as { id: number; name: string; date_of_birth: string; mobile: string; staff_code: string; contract_id: number | null } | undefined;
+
+    if (!workerA || !workerB) {
+      res.status(404).json({ error: 'One or both worker records were not found or have already been merged.' });
+      return;
+    }
+
+    const cmp = compareWorkerIdentity(workerA, workerB);
+    const matchReason = cmp.reason || `Same-name duplicate review for ${workerA.name}`;
+    const isApproving = rawStatus === 'Approved';
+    const isIgnoring = rawStatus === 'Ignored' || rawStatus === 'Confirmed Different People';
+    const normalizedUiStatus = isApproving ? 'Approved' : isIgnoring ? 'Ignored' : 'Pending';
+
+    upsertWorkerDuplicateReview({
+      worker_a_id: workerA.id,
+      worker_b_id: workerB.id,
+      match_type: 'POSSIBLE_DUPLICATE',
+      match_reason: matchReason,
+      review_status: rawStatus,
+      review_notes: reviewNotes,
+      reviewer: req.user,
+    });
+    checkpointDatabase();
+
+    logActivity(
+      req.user,
+      isApproving
+        ? 'WORKER_DUPLICATE_APPROVED'
+        : isIgnoring
+        ? 'WORKER_DUPLICATE_IGNORED'
+        : 'WORKER_DUPLICATE_REVIEW_REVERSED',
+      'Manpower',
+      `${workerA.id}:${workerB.id}`,
+      `${
+        isApproving
+          ? 'Admin approved duplicate-name pair as separate valid workers (preserving unique Worker IDs)'
+          : isIgnoring
+          ? 'Admin ignored duplicate warning for pair'
+          : 'Admin reversed decision back to Pending for pair'
+      } ${workerA.name} (${workerA.staff_code || `#${workerA.id}`}) & ${workerB.name} (${workerB.staff_code || `#${workerB.id}`})${reviewNotes ? ` — ${reviewNotes}` : ''}`
+    );
+
+    res.json({
+      ok: true,
+      review_status: normalizedUiStatus,
+      note: isApproving
+        ? 'Admin approved both records as separate valid workers. Both unique Worker IDs remain active and unchanged.'
+        : isIgnoring
+        ? 'Ignored warning saved for this exact pair only. Both manpower records remain separate and unchanged.'
+        : 'Decision reversed — this pair is back in Pending Admin review.',
+    });
+  }
+);
+
+operationsRouter.post(
+  '/workers/merge-preview',
+  requireAuth,
+  requireRole('admin'),
+  (req: AuthedRequest, res) => {
+    if (!isAuthorizedDuplicateDecisionAdmin(req.user)) {
+      res.status(403).json({ error: 'Only an authorized Admin can preview and merge duplicate manpower records.' });
+      return;
+    }
+    const primaryWorkerId = Number(req.body?.primary_worker_id);
+    const dupIds: number[] = Array.isArray(req.body?.duplicate_worker_ids)
+      ? req.body.duplicate_worker_ids.map((n: unknown) => Number(n))
+      : req.body?.duplicate_worker_id
+      ? [Number(req.body.duplicate_worker_id)]
+      : [];
+    try {
+      const preview = buildMultiWorkerMergePreview(req.user!, primaryWorkerId, dupIds);
+      res.json({ ok: true, preview });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to prepare worker merge summary preview';
+      const status = /Access denied/i.test(msg) ? 403 : /not found/i.test(msg) ? 404 : 400;
+      res.status(status).json({ error: msg });
+    }
+  }
+);
+
+operationsRouter.post(
+  '/workers/merge',
+  requireAuth,
+  requireRole('admin'),
+  async (req: AuthedRequest, res) => {
+    if (!isAuthorizedDuplicateDecisionAdmin(req.user)) {
+      res.status(403).json({ error: 'Only an authorized Admin can merge duplicate manpower records.' });
+      return;
+    }
+    const primaryWorkerId = Number(req.body?.primary_worker_id);
+    const dupIds: number[] = Array.isArray(req.body?.duplicate_worker_ids)
+      ? req.body.duplicate_worker_ids.map((n: unknown) => Number(n))
+      : req.body?.duplicate_worker_id
+      ? [Number(req.body.duplicate_worker_id)]
+      : [];
+    const verifiedSamePerson = req.body?.verified_same_person === true;
+    const verificationNotes = String(req.body?.verification_notes || '').trim();
+
+    if (!verifiedSamePerson) {
+      res.status(400).json({ error: 'Final Admin confirmation is required before merging duplicate manpower records.' });
+      return;
+    }
+
+    try {
+      // Validate everything BEFORE taking the pre-merge backup
+      buildMultiWorkerMergePreview(req.user!, primaryWorkerId, dupIds);
+
+      // Mandatory verified SQLite database backup before merging
+      const backup = await createVerifiedSqliteBackup('auto-pre-worker-merge');
+
+      const result = executeVerifiedMultiWorkerMerge(req.user!, {
+        primary_worker_id: primaryWorkerId,
+        duplicate_worker_ids: dupIds,
+        verified_same_person: true,
+        verification_notes: verificationNotes,
+        pre_merge_backup_filename: backup.filename,
+      });
+      checkpointDatabase();
+      logActivity(
+        req.user,
+        'WORKER_VERIFIED_AND_MERGED',
+        'Manpower',
+        `${result.primary_worker_id}:${dupIds.join(',')}`,
+        result.message
+      );
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Worker merge failed safely — no records were modified.';
+      const status = /Access denied/i.test(msg) ? 403 : /not found/i.test(msg) ? 404 : 400;
+      res.status(status).json({ error: msg });
+    }
+  }
+);
+
+operationsRouter.get(
+  '/workers/merge-history',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  (req: AuthedRequest, res) => {
+    if (!isAuthorizedDuplicateReviewer(req.user)) {
+      res.status(403).json({ error: 'Only authorized Admin or HR users can view worker merge history.' });
+      return;
+    }
+    ensureWorkerMergeHistoryTable();
+    const rows = db
+      .prepare(
+        `SELECT id, primary_worker_id, primary_staff_code, primary_name,
+                duplicate_worker_id, duplicate_staff_code, duplicate_name,
+                match_type, match_reason, verification_notes,
+                filled_fields_json, transfer_summary_json,
+                pre_merge_backup_filename, merge_batch_id,
+                merged_by_name, merged_by_role, merged_at,
+                recovered_at, recovered_by_name
+         FROM worker_merge_history
+         ORDER BY id DESC
+         LIMIT 100`
+      )
+      .all();
+    res.json({ ok: true, history: rows });
+  }
+);
+
+operationsRouter.post(
+  '/workers/merge-history/:id/recover',
+  requireAuth,
+  requireRole('admin'),
+  async (req: AuthedRequest, res) => {
+    if (!isAuthorizedDuplicateDecisionAdmin(req.user)) {
+      res.status(403).json({ error: 'Only an authorized Admin can recover a merged worker record.' });
+      return;
+    }
+    const mergeId = Number(req.params.id);
+    if (!Number.isInteger(mergeId) || mergeId <= 0) {
+      res.status(400).json({ error: 'Valid merge history ID is required.' });
+      return;
+    }
+    try {
+      const safetyBackup = await createVerifiedSqliteBackup('auto-pre-merge-recover');
+      const result = recoverMergedWorkerRecord(req.user!, mergeId);
+      checkpointDatabase();
+      logActivity(
+        req.user,
+        'WORKER_MERGE_RECOVERED',
+        'Manpower',
+        `${result.primary_worker_id}:${result.restored_worker_id}`,
+        `${result.message} (Pre-recovery backup: ${safetyBackup.filename})`
+      );
+      res.json({ ...result, pre_recovery_backup_filename: safetyBackup.filename });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to recover merged worker record';
+      const status = /Access denied/i.test(msg) ? 403 : /not found/i.test(msg) ? 404 : 400;
+      res.status(status).json({ error: msg });
+    }
+  }
+);
+
 operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), requirePermission('workers_add'), (req: AuthedRequest, res) => {
   const {
     name,
@@ -979,6 +1300,8 @@ operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), 
     gate_pass_company = '',
     gate_pass_expiry = '',
     gate_pass_status = 'Pending',
+    confirm_duplicate_review = false,
+    duplicate_review_notes = '',
   } = req.body ?? {};
 
   const conId = contract_id ? Number(contract_id) : null;
@@ -995,10 +1318,28 @@ operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), 
   }
 
   const cleanMobile = String(mobile).replace(/\s+/g, '').trim();
+  const cleanDob = normalizeWorkerDob(date_of_birth) || String(date_of_birth).trim();
+  const dupEval = evaluateWorkerDuplicateAgainstDb({
+    name: String(name).trim(),
+    date_of_birth: cleanDob,
+    mobile: cleanMobile,
+  });
+
+  if (dupEval.status !== 'NONE' && confirm_duplicate_review !== true) {
+    res.status(409).json({
+      error: dupEval.summary_message,
+      duplicate_status: dupEval.status,
+      warning_label: dupEval.warning_label,
+      duplicate_matches: dupEval.matches,
+      requires_confirmation: true,
+    });
+    return;
+  }
+
   const cleanUan = String(uan_number || '').trim();
   if (cleanUan) {
     const dupUan = db
-      .prepare(`SELECT id, name, staff_code FROM workers WHERE uan_number = ? AND uan_number != '' LIMIT 1`)
+      .prepare(`SELECT id, name, staff_code FROM workers WHERE uan_number = ? AND uan_number != '' AND is_deleted = 0 LIMIT 1`)
       .get(cleanUan) as { id: number; name: string; staff_code: string } | undefined;
     if (dupUan) {
       res.status(409).json({
@@ -1070,7 +1411,7 @@ operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), 
       String(designation).trim(),
       validSkill,
       cleanMobile,
-      String(date_of_birth).trim(),
+      cleanDob,
       String(address).trim(),
       Number(daily_wage) || 0,
       resolvedLocId,
@@ -1097,8 +1438,51 @@ operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), 
       req.user!.id
     );
 
-  logActivity(req.user, 'WORKER_REGISTERED', 'Manpower', info.lastInsertRowid, `Registered worker ${name} (${staffCode})`);
-  res.status(201).json({ id: info.lastInsertRowid, staff_code: staffCode });
+  const newWorkerId = Number(info.lastInsertRowid);
+  if (dupEval.status !== 'NONE' && dupEval.matches.length > 0) {
+    const explicitApproveIds = new Set<number>(
+      isAuthorizedDuplicateDecisionAdmin(req.user) && Array.isArray(req.body?.approve_duplicate_worker_ids)
+        ? req.body.approve_duplicate_worker_ids.map((n: unknown) => Number(n)).filter((n: number) => Number.isInteger(n) && n > 0)
+        : []
+    );
+    const explicitIgnoreIds = new Set<number>(
+      isAuthorizedDuplicateDecisionAdmin(req.user) && Array.isArray(req.body?.ignore_duplicate_worker_ids)
+        ? req.body.ignore_duplicate_worker_ids.map((n: unknown) => Number(n)).filter((n: number) => Number.isInteger(n) && n > 0)
+        : []
+    );
+    for (const m of dupEval.matches) {
+      const shouldApprovePair = explicitApproveIds.has(m.worker_id);
+      const shouldIgnorePair = !shouldApprovePair && explicitIgnoreIds.has(m.worker_id);
+      upsertWorkerDuplicateReview({
+        worker_a_id: m.worker_id,
+        worker_b_id: newWorkerId,
+        match_type: 'POSSIBLE_DUPLICATE',
+        match_reason: m.reason,
+        review_status: shouldApprovePair ? 'Approved' : shouldIgnorePair ? 'Ignored' : 'Pending',
+        review_notes:
+          String(duplicate_review_notes || '').trim() ||
+          (shouldApprovePair
+            ? `Admin approved separate duplicate-name worker record during registration (unique Worker ID preserved)`
+            : shouldIgnorePair
+            ? `Admin chose Ignore Warning for this specific pair during registration`
+            : `Flagged during registration (${m.warning_label}) — awaiting Admin Approve Duplicate, Merge, or Ignore`),
+        reviewer: shouldApprovePair || shouldIgnorePair ? req.user : null,
+      });
+    }
+  }
+
+  logActivity(
+    req.user,
+    'WORKER_REGISTERED',
+    'Manpower',
+    newWorkerId,
+    `Registered worker ${name} (${staffCode})${dupEval.status !== 'NONE' ? ` [Confirmed after ${dupEval.warning_label}]` : ''}`
+  );
+  res.status(201).json({
+    id: newWorkerId,
+    staff_code: staffCode,
+    duplicate_warning: dupEval.warning_label || null,
+  });
 });
 
 operationsRouter.put('/workers/:id', requireAuth, requireRole('admin', 'manager'), requirePermission('workers_edit'), (req: AuthedRequest, res) => {
@@ -1202,7 +1586,26 @@ operationsRouter.put('/workers/:id', requireAuth, requireRole('admin', 'manager'
     'Unskilled'
   );
   const nextMobile = mergeText(body.mobile, existing.mobile, 'mobile', clearFields, { required: true });
-  const nextDob = mergeText(body.date_of_birth, existing.date_of_birth, 'date_of_birth', clearFields);
+  const rawNextDob = mergeText(body.date_of_birth, existing.date_of_birth, 'date_of_birth', clearFields);
+  const nextDob = normalizeWorkerDob(rawNextDob) || rawNextDob;
+
+  const editDupEval = evaluateWorkerDuplicateAgainstDb({
+    name: nextName,
+    date_of_birth: nextDob,
+    mobile: nextMobile,
+    exclude_worker_id: id,
+  });
+  if (editDupEval.status !== 'NONE' && body.confirm_duplicate_review !== true) {
+    res.status(409).json({
+      error: editDupEval.summary_message,
+      duplicate_status: editDupEval.status,
+      warning_label: editDupEval.warning_label,
+      duplicate_matches: editDupEval.matches,
+      requires_confirmation: true,
+    });
+    return;
+  }
+
   const nextAddress = mergeText(body.address, existing.address, 'address', clearFields);
   const nextDailyWage = mergeNumber(body.daily_wage, existing.daily_wage, 'daily_wage', clearFields, { min: 0, round2: true });
   const nextContractId = requestedContractId;
@@ -1459,25 +1862,36 @@ operationsRouter.post(
     const addrIdx = col(/\b(address)\b/, -1);
 
     const existingWorkers = db
-      .prepare(`SELECT id, staff_code, name, mobile, uan_number FROM workers`)
-      .all() as Array<{ id: number; staff_code: string; name: string; mobile: string; uan_number: string }>;
+      .prepare(
+        `SELECT w.id, COALESCE(NULLIF(w.staff_code, ''), 'W-' || w.id) as staff_code, w.name,
+                COALESCE(w.date_of_birth, '') as date_of_birth, COALESCE(w.mobile, '') as mobile,
+                COALESCE(w.uan_number, '') as uan_number, l.name as location_name
+         FROM workers w
+         JOIN locations l ON l.id = w.location_id
+         WHERE COALESCE(w.is_deleted, 0) = 0`
+      )
+      .all() as Array<{
+      id: number;
+      staff_code: string;
+      name: string;
+      date_of_birth: string;
+      mobile: string;
+      uan_number: string;
+      location_name: string;
+    }>;
 
-    const byCode = new Map(existingWorkers.filter((w) => w.staff_code).map((w) => [w.staff_code.toUpperCase(), w]));
-    const byMobile = new Map(
-      existingWorkers.filter((w) => w.mobile).map((w) => [w.mobile.replace(/\s+/g, ''), w])
-    );
-    const byUan = new Map(existingWorkers.filter((w) => w.uan_number).map((w) => [w.uan_number.trim(), w]));
-
-    const seenMobiles = new Set<string>();
     const seenUans = new Set<string>();
+    const acceptedSheetRows: Array<{ row_number: number; name: string; date_of_birth: string; mobile: string }> = [];
     const validRows: Array<Record<string, unknown>> = [];
-    const errorRows: Array<{ row_number: number; name: string; mobile: string; error: string }> = [];
+    const errorRows: Array<{ row_number: number; name: string; mobile: string; error: string; errors: string[] }> = [];
 
     for (let i = 1; i < matrix.length; i++) {
       const r = matrix[i] || [];
       const read = (idx: number) => (idx >= 0 && idx < r.length ? String(r[idx] ?? '').trim() : '');
       const name = read(nameIdx);
       const mobile = read(mobileIdx).replace(/\s+/g, '');
+      const rawDob = read(dobIdx);
+      const normalizedDob = normalizeWorkerDob(rawDob) || rawDob;
       const staffCode = read(codeIdx).toUpperCase();
       const uan = read(uanIdx);
       const dailyWage = wageIdx >= 0 ? Number(read(wageIdx).replace(/[^0-9.]/g, '')) || 0 : 0;
@@ -1486,26 +1900,72 @@ operationsRouter.post(
       const errors: string[] = [];
       if (!name || name.length < 2) errors.push('Missing worker name');
       if (!mobile || !/^\+?[0-9]{10,13}$/.test(mobile)) errors.push('Invalid 10-digit mobile number');
-      if (mobile && seenMobiles.has(mobile)) errors.push('Duplicate mobile inside uploaded sheet');
       if (uan && seenUans.has(uan)) errors.push('Duplicate UAN inside uploaded sheet');
 
       if (errors.length > 0) {
-        errorRows.push({ row_number: i + 1, name, mobile, error: errors.join('; ') });
+        errorRows.push({ row_number: i + 1, name, mobile, error: errors.join('; '), errors });
         continue;
       }
 
-      if (mobile) seenMobiles.add(mobile);
       if (uan) seenUans.add(uan);
 
-      const matchedExisting =
-        (staffCode ? byCode.get(staffCode) : undefined) ||
-        byMobile.get(mobile) ||
-        (uan ? byUan.get(uan) : undefined);
+      // Name-ONLY duplicate detection against ALL existing DB workers
+      let dupStatus: DuplicateCheckStatus = 'NONE';
+      let warningLabel: DuplicateWarningLabel = '';
+      let dupReason = '';
+      const matchedExistingList: Array<{
+        worker_id: number;
+        staff_code: string;
+        name: string;
+        date_of_birth: string;
+        mobile: string;
+        location_name: string;
+      }> = [];
+
+      for (const ew of existingWorkers) {
+        const cmp = compareWorkerIdentity({ name }, ew);
+        if (cmp.match_type === 'NONE') continue;
+        matchedExistingList.push({
+          worker_id: ew.id,
+          staff_code: ew.staff_code,
+          name: ew.name,
+          date_of_birth: ew.date_of_birth,
+          mobile: ew.mobile,
+          location_name: ew.location_name,
+        });
+      }
+
+      if (matchedExistingList.length > 0) {
+        dupStatus = 'POSSIBLE_DUPLICATE';
+        warningLabel = DUPLICATE_NAME_WARNING_LABEL;
+        dupReason = `${DUPLICATE_NAME_WARNING_LABEL}: ${matchedExistingList.length} existing worker record(s) have the same name (${matchedExistingList
+          .map((m) => `${m.staff_code} · ${m.location_name}`)
+          .join(', ')}).`;
+      }
+
+      // Also detect duplicate names inside the same uploaded sheet (Name-ONLY)
+      const matchedSheetRows: number[] = [];
+      for (const prev of acceptedSheetRows) {
+        const cmp = compareWorkerIdentity({ name }, prev);
+        if (cmp.match_type !== 'NONE') {
+          matchedSheetRows.push(prev.row_number);
+        }
+      }
+      if (matchedSheetRows.length > 0) {
+        dupStatus = 'POSSIBLE_DUPLICATE';
+        warningLabel = DUPLICATE_NAME_WARNING_LABEL;
+        const sheetNote = `Same name also appears in Sheet Row #${matchedSheetRows.join(', #')}.`;
+        dupReason = dupReason ? `${dupReason} ${sheetNote}` : `${DUPLICATE_NAME_WARNING_LABEL}: ${sheetNote}`;
+      }
+
+      acceptedSheetRows.push({ row_number: i + 1, name, date_of_birth: normalizedDob, mobile });
 
       const rawSkill = read(skillIdx);
       const skillCategory = ['Unskilled', 'Semi-Skilled', 'Skilled', 'Highly Skilled'].includes(rawSkill)
         ? rawSkill
         : 'Unskilled';
+
+      const firstMatch = matchedExistingList[0];
 
       validRows.push({
         row_number: i + 1,
@@ -1513,7 +1973,7 @@ operationsRouter.post(
         name,
         father_name: read(fatherIdx),
         mobile,
-        date_of_birth: read(dobIdx),
+        date_of_birth: normalizedDob,
         designation: read(desigIdx),
         skill_category: skillCategory,
         work_type: read(workTypeIdx) || 'Manpower',
@@ -1528,11 +1988,20 @@ operationsRouter.post(
         address: read(addrIdx),
         location_id: locationId,
         contract_id: contractId,
-        is_duplicate: Boolean(matchedExisting),
-        existing_worker_id: matchedExisting?.id || null,
-        existing_label: matchedExisting ? `${matchedExisting.name} (${matchedExisting.staff_code || `#${matchedExisting.id}`})` : '',
+        is_duplicate: dupStatus !== 'NONE',
+        duplicate_status: dupStatus,
+        warning_label: warningLabel,
+        duplicate_reason: dupReason,
+        matched_workers: matchedExistingList,
+        existing_worker_id: firstMatch?.worker_id || null,
+        existing_dob: firstMatch?.date_of_birth || '',
+        existing_mobile: firstMatch?.mobile || '',
+        existing_label: firstMatch ? `${firstMatch.name} (${firstMatch.staff_code})` : '',
+        confirm_save_new: false,
       });
     }
+
+    const duplicateCount = validRows.filter((r) => r.duplicate_status !== 'NONE').length;
 
     res.json({
       filename: req.file.originalname,
@@ -1542,16 +2011,18 @@ operationsRouter.post(
       errorRows,
       stats: {
         total_parsed: validRows.length + errorRows.length,
-        new_workers: validRows.filter((r) => !r.is_duplicate).length,
-        duplicate_workers: validRows.filter((r) => r.is_duplicate).length,
+        new_workers: validRows.filter((r) => r.duplicate_status === 'NONE').length,
+        possible_duplicates: duplicateCount,
+        verify_details: 0,
+        duplicate_workers: duplicateCount,
         invalid_rows: errorRows.length,
       },
     });
   }
 );
 
-operationsRouter.post('/workers/bulk-commit', requireAuth, requireRole('admin', 'manager'), (req: AuthedRequest, res) => {
-  const { location_id, contract_id = null, rows, allow_update_existing = false } = req.body ?? {};
+operationsRouter.post('/workers/bulk-commit', requireAuth, requireRole('admin', 'manager'), requirePermission('workers_add'), (req: AuthedRequest, res) => {
+  const { location_id, contract_id = null, rows, allow_update_existing = false, confirm_duplicates = false } = req.body ?? {};
   const conId = contract_id ? Number(contract_id) : null;
   const locId = (conId ? resolveContractLocationId(conId) : null) || Number(location_id);
   if (!locId || !Array.isArray(rows) || rows.length === 0) {
@@ -1566,100 +2037,100 @@ operationsRouter.post('/workers/bulk-commit', requireAuth, requireRole('admin', 
   let inserted = 0;
   let updated = 0;
   let skippedDuplicates = 0;
+  let flaggedInserted = 0;
   const today = new Date().toISOString().slice(0, 10);
 
   db.transaction(() => {
     for (const r of rows) {
       const name = String(r.name || '').trim();
       const mobile = String(r.mobile || '').replace(/\s+/g, '').trim();
+      const dob = normalizeWorkerDob(r.date_of_birth) || String(r.date_of_birth || '').trim();
       if (!name || !mobile) continue;
       const uan = String(r.uan_number || '').trim();
       const code = String(r.staff_code || '').trim().toUpperCase();
 
-      const existing = db
-        .prepare(
-          `SELECT id, contract_id FROM workers
-           WHERE (staff_code != '' AND UPPER(staff_code) = ?)
-              OR REPLACE(mobile, ' ', '') = ?
-              OR (uan_number != '' AND uan_number = ?)
-           LIMIT 1`
-        )
-        .get(code || '__NONE__', mobile, uan || '__NONE__') as { id: number; contract_id: number | null } | undefined;
+      // Check explicit Worker ID / UAN match first
+      const existingById =
+        code || uan
+          ? (db
+              .prepare(
+                `SELECT id, contract_id FROM workers
+                 WHERE is_deleted = 0
+                   AND ((staff_code != '' AND UPPER(staff_code) = ?)
+                     OR (uan_number != '' AND uan_number = ?))
+                 LIMIT 1`
+              )
+              .get(code || '__NONE__', uan || '__NONE__') as { id: number; contract_id: number | null } | undefined)
+          : undefined;
 
+      // Name-ONLY duplicate detection — never auto-merges or overwrites existing records!
+      const dupEval = evaluateWorkerDuplicateAgainstDb({ name });
       const skill = ['Unskilled', 'Semi-Skilled', 'Skilled', 'Highly Skilled'].includes(String(r.skill_category))
         ? String(r.skill_category)
         : 'Unskilled';
 
-      if (existing) {
-        if (allow_update_existing === true && canAccessWorkerRow(req.user!, existing)) {
-          db.prepare(
-            `UPDATE workers
-             SET name = ?, father_name = COALESCE(NULLIF(?, ''), father_name),
-                 designation = COALESCE(NULLIF(?, ''), designation),
-                 skill_category = ?, daily_wage = CASE WHEN ? > 0 THEN ? ELSE daily_wage END,
-                 uan_number = COALESCE(NULLIF(?, ''), uan_number),
-                 esic_ip_number = COALESCE(NULLIF(?, ''), esic_ip_number),
-                 pan_number = COALESCE(NULLIF(?, ''), pan_number),
-                 bank_account_number = COALESCE(NULLIF(?, ''), bank_account_number),
-                 bank_ifsc = COALESCE(NULLIF(?, ''), bank_ifsc),
-                 bank_name = COALESCE(NULLIF(?, ''), bank_name),
-                 gate_pass_number = COALESCE(NULLIF(?, ''), gate_pass_number),
-                 address = COALESCE(NULLIF(?, ''), address)
-             WHERE id = ?`
-          ).run(
-            name,
-            String(r.father_name || '').trim(),
-            String(r.designation || '').trim(),
-            skill,
-            Number(r.daily_wage) || 0,
-            Number(r.daily_wage) || 0,
-            uan,
-            String(r.esic_ip_number || '').trim(),
-            String(r.pan_number || '').trim().toUpperCase(),
-            String(r.bank_account_number || '').trim(),
-            String(r.bank_ifsc || '').trim().toUpperCase(),
-            String(r.bank_name || '').trim(),
-            String(r.gate_pass_number || '').trim(),
-            String(r.address || '').trim(),
-            existing.id
-          );
-          updated++;
-        } else {
-          skippedDuplicates++;
-        }
+      const rowConfirmedNew = r.confirm_save_new === true || confirm_duplicates === true;
+
+      if (existingById) {
+        // Explicit existing Staff Code / UAN conflict — never overwrite existing records automatically
+        skippedDuplicates++;
+        continue;
+      }
+
+      if (dupEval.status !== 'NONE' && !rowConfirmedNew) {
+        // Duplicate Name Found and not explicitly confirmed to save as a separate record — skip safely without modifying existing records!
+        skippedDuplicates++;
         continue;
       }
 
       const finalCode = code || generateNextStaffCode();
-      db.prepare(
-        `INSERT INTO workers
-         (staff_code, name, father_name, designation, skill_category, mobile, date_of_birth, address, daily_wage, location_id, contract_id, work_type, joining_date,
-          pan_number, bank_account_number, bank_ifsc, bank_name, uan_number, esic_ip_number, gate_pass_number, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        finalCode,
-        name,
-        String(r.father_name || '').trim(),
-        String(r.designation || '').trim(),
-        skill,
-        mobile,
-        String(r.date_of_birth || '').trim(),
-        String(r.address || '').trim(),
-        Number(r.daily_wage) || 0,
-        locId,
-        contract_id ? Number(contract_id) : null,
-        String(r.work_type || 'Manpower').trim() || 'Manpower',
-        today,
-        String(r.pan_number || '').trim().toUpperCase(),
-        String(r.bank_account_number || '').trim(),
-        String(r.bank_ifsc || '').trim().toUpperCase(),
-        String(r.bank_name || '').trim(),
-        uan,
-        String(r.esic_ip_number || '').trim(),
-        String(r.gate_pass_number || '').trim(),
-        req.user!.id
-      );
+      const ins = db
+        .prepare(
+          `INSERT INTO workers
+           (staff_code, name, father_name, designation, skill_category, mobile, date_of_birth, address, daily_wage, location_id, contract_id, work_type, joining_date,
+            pan_number, bank_account_number, bank_ifsc, bank_name, uan_number, esic_ip_number, gate_pass_number, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          finalCode,
+          name,
+          String(r.father_name || '').trim(),
+          String(r.designation || '').trim(),
+          skill,
+          mobile,
+          dob,
+          String(r.address || '').trim(),
+          Number(r.daily_wage) || 0,
+          locId,
+          contract_id ? Number(contract_id) : null,
+          String(r.work_type || 'Manpower').trim() || 'Manpower',
+          today,
+          String(r.pan_number || '').trim().toUpperCase(),
+          String(r.bank_account_number || '').trim(),
+          String(r.bank_ifsc || '').trim().toUpperCase(),
+          String(r.bank_name || '').trim(),
+          uan,
+          String(r.esic_ip_number || '').trim(),
+          String(r.gate_pass_number || '').trim(),
+          req.user!.id
+        );
       inserted++;
+
+      if (dupEval.status !== 'NONE' && dupEval.matches.length > 0) {
+        flaggedInserted++;
+        const newId = Number(ins.lastInsertRowid);
+        for (const m of dupEval.matches) {
+          upsertWorkerDuplicateReview({
+            worker_a_id: m.worker_id,
+            worker_b_id: newId,
+            match_type: m.match_type,
+            match_reason: m.reason,
+            review_status: 'Pending',
+            review_notes: `Bulk imported after ${m.warning_label} review confirmation`,
+            reviewer: null,
+          });
+        }
+      }
     }
   })();
 
@@ -1668,9 +2139,9 @@ operationsRouter.post('/workers/bulk-commit', requireAuth, requireRole('admin', 
     'WORKERS_BULK_IMPORTED',
     'Manpower',
     locId,
-    `Bulk worker import: ${inserted} created, ${updated} updated, ${skippedDuplicates} duplicate(s) skipped safely`
+    `Bulk worker import: ${inserted} created (${flaggedInserted} flagged for review), ${updated} updated, ${skippedDuplicates} duplicate(s) skipped safely`
   );
-  res.status(201).json({ ok: true, inserted, updated, skippedDuplicates });
+  res.status(201).json({ ok: true, inserted, updated, skippedDuplicates, flaggedInserted });
 });
 
 // ================= DAILY & WORK ORDER-WISE LABOUR ATTENDANCE =================

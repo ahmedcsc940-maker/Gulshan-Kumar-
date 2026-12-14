@@ -4,6 +4,7 @@ import { apiFetch, computeClearFields, isSupervisorUser, type AuthUser } from '.
 import { useActiveWorkOrder } from '../lib/workOrderContext';
 import { MaterialStockOverview } from './MaterialStockOverview';
 import { MaterialInvoiceAutoImportModal } from './MaterialInvoiceAutoImportModal';
+import { MaterialManagementWorkspace } from './MaterialManagementWorkspace';
 import { exportStructuredReport, formatINR, formatINRPlain, TODAY_ISO, type ExportFormat } from '../lib/exportUtils';
 import {
   ConfirmDeleteModal,
@@ -1435,6 +1436,20 @@ export function MaterialsModule({ isAdmin = false, user }: { isAdmin?: boolean; 
 
       {error && <InlineAlert type="error" message={error} onDismiss={() => setError('')} />}
       {success && <InlineAlert type="success" message={success} onDismiss={() => setSuccess('')} />}
+
+      {user && (
+        <MaterialManagementWorkspace
+          user={user}
+          isAdmin={isAdmin}
+          locations={locations}
+          contracts={contracts}
+          refreshKey={stockRefreshKey}
+          onSaved={() => {
+            void loadAll();
+            setStockRefreshKey((k) => k + 1);
+          }}
+        />
+      )}
 
       {user && (
         <MaterialStockOverview

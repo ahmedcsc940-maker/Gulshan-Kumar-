@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, isSupervisorUser, type AuthUser } from '../lib/api';
 import { formatBytes, TODAY_ISO } from '../lib/exportUtils';
+import { isValidClientIfsc, lookupIfscClient } from '../lib/ifscLookup';
 import { InlineAlert, Modal, inputCls, labelCls, primaryBtnCls, secondaryBtnCls } from './ui';
 
 const VALID_DOC_TYPES = [
@@ -1049,9 +1050,24 @@ export function WorkerDocumentAiModal({
                       type="text"
                       maxLength={11}
                       value={form.bank_ifsc}
-                      onChange={(e) =>
-                        setForm((prev) => ({ ...prev, bank_ifsc: e.target.value.toUpperCase() }))
-                      }
+                      onChange={(e) => {
+                        const clean = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 11);
+                        setForm((prev) => ({ ...prev, bank_ifsc: clean }));
+                        if (isValidClientIfsc(clean)) {
+                          void lookupIfscClient(clean).then((info) => {
+                            if (!info || info.ifsc_code !== clean) return;
+                            setForm((prev) =>
+                              prev.bank_ifsc === clean
+                                ? {
+                                    ...prev,
+                                    branch_name: info.branch_name || prev.branch_name,
+                                    bank_name: prev.bank_name.trim() || info.bank_name,
+                                  }
+                                : prev
+                            );
+                          });
+                        }
+                      }}
                       placeholder="e.g. SBIN0001234"
                       className={`${inputCls} font-mono uppercase`}
                     />
@@ -1062,7 +1078,7 @@ export function WorkerDocumentAiModal({
                       type="text"
                       value={form.branch_name}
                       onChange={(e) => setForm((prev) => ({ ...prev, branch_name: e.target.value }))}
-                      placeholder="Bank branch"
+                      placeholder="Auto-filled from IFSC or type manually"
                       className={inputCls}
                     />
                   </div>

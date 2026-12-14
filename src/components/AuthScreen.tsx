@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ShieldCheck,
   Building2,
@@ -15,6 +15,8 @@ import {
   FolderCheck,
 } from 'lucide-react';
 import { apiFetch, getRoleLabel, setAuthToken, type AuthUser, type LoginPortal, type UserRole } from '../lib/api';
+import { signInAdminWithGoogleToken } from '../lib/firebase';
+import { isAdminLoginRoute } from '../lib/publicSiteConfig';
 import { InlineAlert, inputCls, labelCls, primaryBtnCls, secondaryBtnCls, StatusText } from './ui';
 import { COMPANY_BRAND, CompanyLogoMark } from './CompanyBrand';
 import { PWAInstallButton } from './PWAInstallBanner';
@@ -24,6 +26,7 @@ const LOGIN_HERO_IMAGE = loginHeroImage;
 
 interface AuthScreenProps {
   needsAdminSetup: boolean;
+  currentPathname?: string;
   signedOutNotice?: string;
   onClearSignedOutNotice?: () => void;
   onBackToWebsite?: () => void;
@@ -99,14 +102,17 @@ const PORTAL_META: Record<LoginPortal, { title: string; subtitle: string; scope:
   },
 };
 
-function isAdminPath(): boolean {
+function isAdminPath(pathname?: string): boolean {
+  if (typeof pathname === 'string' && pathname.length > 0) {
+    return isAdminLoginRoute(pathname);
+  }
   if (typeof window === 'undefined') return false;
-  const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
-  return p === '/gk-admin-access';
+  return isAdminLoginRoute(window.location.pathname);
 }
 
 export function AuthScreen({
   needsAdminSetup,
+  currentPathname,
   signedOutNotice,
   onClearSignedOutNotice,
   onBackToWebsite,
@@ -114,8 +120,8 @@ export function AuthScreen({
   onAdminSetupComplete,
 }: AuthScreenProps) {
   const [viewMode, setViewMode] = useState<'login' | 'register' | 'status' | 'recover'>('login');
-  const [isAdminPortal, setIsAdminPortal] = useState<boolean>(() => isAdminPath());
-  const [portal, setPortal] = useState<LoginPortal>(() => (isAdminPath() ? 'admin' : 'manager'));
+  const [isAdminPortal, setIsAdminPortal] = useState<boolean>(() => isAdminPath(currentPathname));
+  const [portal, setPortal] = useState<LoginPortal>(() => (isAdminPath(currentPathname) ? 'admin' : 'manager'));
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [mfaChallengeToken, setMfaChallengeToken] = useState('');
@@ -125,9 +131,27 @@ export function AuthScreen({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState('');
+  const [suggestedPortal, setSuggestedPortal] = useState<LoginPortal | null>(null);
   const [success, setSuccess] = useState('');
   const [imgFailed, setImgFailed] = useState(false);
+
+  const logoTapCountRef = useRef(0);
+  const logoTapTimerRef = useRef<number | null>(null);
+  const submittingRef = useRef(false);
+
+  function openHiddenAdminLogin() {
+    if (needsAdminSetup) return;
+    setIsAdminPortal(true);
+    setPortal('admin');
+    setMfaChallengeToken('');
+    setMfaCode('');
+    setViewMode('login');
+    setError('');
+    setSuggestedPortal(null);
+    setSuccess('');
+  }
 
   function openTeamLogin(targetPortal: 'manager' | 'hr' | 'staff' = 'manager') {
     setIsAdminPortal(false);
@@ -136,13 +160,79 @@ export function AuthScreen({
     setMfaCode('');
     setViewMode('login');
     setError('');
+    setSuggestedPortal(null);
     setSuccess('');
     try {
-      window.history.replaceState(null, '', '/login');
+      if (isAdminLoginRoute(window.location.pathname)) {
+        window.history.replaceState(null, '', '/login');
+      }
     } catch {
       // Ignore history restriction in embedded frames
     }
   }
+
+  useEffect(() => {
+    if (needsAdminSetup) return;
+    if (isAdminPath(currentPathname)) {
+      setIsAdminPortal(true);
+      setPortal('admin');
+      setViewMode('login');
+    }
+  }, [currentPathname, needsAdminSetup]);
+
+  function handleHiddenAdminTap() {
+    if (needsAdminSetup) return;
+    if (logoTapTimerRef.current !== null) {
+      window.clearTimeout(logoTapTimerRef.current);
+    }
+    logoTapCountRef.current += 1;
+    if (logoTapCountRef.current >= 5) {
+      logoTapCountRef.current = 0;
+      logoTapTimerRef.current = null;
+      if (isAdminPortal) {
+        openTeamLogin('manager');
+      } else {
+        openHiddenAdminLogin();
+      }
+      return;
+    }
+    logoTapTimerRef.current = window.setTimeout(() => {
+      logoTapCountRef.current = 0;
+      logoTapTimerRef.current = null;
+    }, 3000);
+  }
+
+  useEffect(() => {
+    if (needsAdminSetup) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      const isHiddenAdminCombo =
+        key === 'a' &&
+        ((e.altKey && e.shiftKey) ||
+          (e.ctrlKey && e.altKey) ||
+          ((e.ctrlKey || e.metaKey) && e.shiftKey));
+      if (isHiddenAdminCombo) {
+        e.preventDefault();
+        if (isAdminPortal) {
+          openTeamLogin('manager');
+        } else {
+          openHiddenAdminLogin();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [needsAdminSetup, isAdminPortal]);
+
+  useEffect(() => {
+    return () => {
+      if (logoTapTimerRef.current !== null) {
+        window.clearTimeout(logoTapTimerRef.current);
+      }
+    };
+  }, []);
 
   // Worker Self-Registration state
   const [pubLocations, setPubLocations] = useState<PublicLocation[]>([]);
@@ -265,7 +355,18 @@ export function AuthScreen({
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
+    if (submittingRef.current) return;
+    const cleanIdentifier = email
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\u00A0/g, ' ')
+      .trim();
+    if (!cleanIdentifier || !password) {
+      setError('Please enter your email or mobile number and password.');
+      return;
+    }
+    submittingRef.current = true;
     setError('');
+    setSuggestedPortal(null);
     setSuccess('');
     setLoading(true);
     try {
@@ -276,7 +377,8 @@ export function AuthScreen({
         mfa_challenge_token?: string;
       }>('/api/auth/login', {
         method: 'POST',
-        body: { email, password, portal },
+        body: { email: cleanIdentifier, password, portal },
+        timeoutMs: 15000,
       });
       if (res.mfa_required && res.mfa_challenge_token) {
         setMfaChallengeToken(res.mfa_challenge_token);
@@ -287,16 +389,42 @@ export function AuthScreen({
       if (res.token && res.user) {
         setAuthToken(res.token);
         onAuthenticated(res.user);
+      } else {
+        setError('Sign in did not return a valid session. Please try again.');
       }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Sign in failed');
+      const errWithMeta = err as Error & {
+        status?: number;
+        code?: string;
+        payload?: { expected_portal?: LoginPortal };
+      };
+      const expected = errWithMeta?.payload?.expected_portal;
+      if (!isAdminPortal && expected && (expected === 'manager' || expected === 'hr' || expected === 'staff')) {
+        setSuggestedPortal(expected);
+      }
+      if (errWithMeta?.code === 'DB_UNAVAILABLE' || errWithMeta?.status === 503) {
+        setError(
+          errWithMeta.message ||
+            'Database is temporarily busy or unavailable. Please wait a moment and try again.'
+        );
+      } else if (errWithMeta?.code === 'SERVER_ERROR' || (errWithMeta?.status && errWithMeta.status >= 500)) {
+        setError(
+          errWithMeta.message ||
+            'Authentication service encountered a temporary server error. Please try again.'
+        );
+      } else {
+        setError(err instanceof Error && err.message ? err.message : 'Sign in failed. Please try again.');
+      }
     } finally {
+      submittingRef.current = false;
       setLoading(false);
     }
   }
 
   async function handleVerifyAdminMfa(e: React.FormEvent) {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setError('');
     setSuccess('');
     setLoading(true);
@@ -304,6 +432,7 @@ export function AuthScreen({
       const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/mfa/login-verify', {
         method: 'POST',
         body: { mfa_challenge_token: mfaChallengeToken, code: mfaCode.trim() },
+        timeoutMs: 15000,
       });
       setMfaChallengeToken('');
       setMfaCode('');
@@ -312,7 +441,64 @@ export function AuthScreen({
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Verification failed');
     } finally {
+      submittingRef.current = false;
       setLoading(false);
+    }
+  }
+
+  async function handleAdminGoogleLogin() {
+    if (!isAdminPortal || submittingRef.current) return;
+    submittingRef.current = true;
+    setError('');
+    setSuggestedPortal(null);
+    setSuccess('');
+    setGoogleLoading(true);
+    try {
+      const googleAuth = await signInAdminWithGoogleToken();
+      const res = await apiFetch<{
+        token?: string;
+        user?: AuthUser;
+        mfa_required?: boolean;
+        mfa_challenge_token?: string;
+      }>('/api/auth/google-admin-login', {
+        method: 'POST',
+        body: { id_token: googleAuth.idToken },
+        timeoutMs: 15000,
+      });
+      if (res.mfa_required && res.mfa_challenge_token) {
+        setMfaChallengeToken(res.mfa_challenge_token);
+        setMfaCode('');
+        setSuccess('Google Admin identity verified. Enter the 6-digit code from your Authenticator App or a recovery code.');
+        return;
+      }
+      if (res.token && res.user) {
+        setAuthToken(res.token);
+        onAuthenticated(res.user);
+      } else {
+        setError('Google Admin sign-in did not return a valid session. Please try again.');
+      }
+    } catch (err: unknown) {
+      const fbErr = err as { code?: string; status?: number; message?: string };
+      if (fbErr?.code === 'auth/popup-closed-by-user' || fbErr?.code === 'auth/cancelled-popup-request') {
+        setError('Google sign-in popup was closed before completing verification.');
+      } else if (fbErr?.code === 'auth/popup-blocked') {
+        setError('Browser blocked the Google sign-in popup. Please allow popups for this site and try again.');
+      } else if (fbErr?.code === 'DB_UNAVAILABLE' || fbErr?.status === 503) {
+        setError(
+          fbErr.message ||
+            'Database is temporarily busy or unavailable. Please wait a moment and try again.'
+        );
+      } else if (fbErr?.code === 'SERVER_ERROR' || (fbErr?.status && fbErr.status >= 500)) {
+        setError(
+          fbErr.message ||
+            'Authentication service encountered a temporary server error. Please try again.'
+        );
+      } else {
+        setError(err instanceof Error && err.message ? err.message : 'Google Admin sign-in failed. Please try again.');
+      }
+    } finally {
+      submittingRef.current = false;
+      setGoogleLoading(false);
     }
   }
 
@@ -686,7 +872,10 @@ export function AuthScreen({
       <div className="hidden lg:flex lg:col-span-5 relative z-10 overflow-hidden text-white flex-col justify-between p-10 bg-gradient-to-r from-[#061B3A]/72 via-[#082552]/54 to-transparent border-r border-white/10">
         <div className="relative z-10">
           <div className="flex items-center gap-3.5">
-            <div className="bg-white rounded-xl p-1.5 shadow-md ring-1 ring-white/30">
+            <div
+              onClick={handleHiddenAdminTap}
+              className="bg-white rounded-xl p-1.5 shadow-md ring-1 ring-white/30 select-none"
+            >
               <CompanyLogoMark size={50} />
             </div>
             <div className="min-w-0">
@@ -740,7 +929,10 @@ export function AuthScreen({
           <div className="p-6 sm:p-8">
           <div className="lg:hidden mb-5 pb-4 border-b border-slate-200 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="bg-white rounded-lg p-1 border border-slate-200 shadow-2xs shrink-0">
+              <div
+                onClick={handleHiddenAdminTap}
+                className="bg-white rounded-lg p-1 border border-slate-200 shadow-2xs shrink-0 select-none"
+              >
                 <CompanyLogoMark size={42} />
               </div>
               <div className="min-w-0">
@@ -760,7 +952,7 @@ export function AuthScreen({
           </div>
 
           <div className="hidden lg:flex items-center justify-between gap-3 mb-3">
-            {onBackToWebsite && !isAdminPortal ? (
+            {onBackToWebsite ? (
               <button
                 type="button"
                 onClick={onBackToWebsite}
@@ -775,7 +967,7 @@ export function AuthScreen({
             <PWAInstallButton variant="login" />
           </div>
 
-          {onBackToWebsite && !isAdminPortal && (
+          {onBackToWebsite && (
             <div className="lg:hidden mb-3">
               <button
                 type="button"
@@ -888,14 +1080,16 @@ export function AuthScreen({
           ) : viewMode === 'login' ? (
             <div>
               {isAdminPortal ? (
-                <div className="flex items-center justify-between gap-2 pb-4 border-b border-slate-200">
-                  <div className="inline-flex items-center gap-2 text-xs font-semibold text-slate-900">
-                    <span className="w-7 h-7 rounded-md bg-slate-900 text-white inline-flex items-center justify-center">
+                <div className="pb-4 border-b border-slate-200 flex items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-2.5 text-xs font-semibold text-slate-900">
+                    <span className="w-8 h-8 rounded-md bg-slate-900 text-orange-300 inline-flex items-center justify-center shrink-0">
                       <ShieldCheck className="w-4 h-4" />
                     </span>
                     <div>
-                      <div>Administrator Access</div>
-                      <div className="text-[11px] font-normal text-slate-500">Separate Admin Control Portal</div>
+                      <div className="text-slate-900 font-semibold">Administrator Access</div>
+                      <div className="text-[11px] font-normal text-slate-500">
+                        Restricted Admin Control Portal
+                      </div>
                     </div>
                   </div>
                   <button
@@ -908,8 +1102,8 @@ export function AuthScreen({
                   </button>
                 </div>
               ) : (
-                <>
-                  <div className="text-xs font-medium text-slate-500">Select Access Portal</div>
+                <div>
+                  <div className="text-xs font-medium text-slate-500">Select Login Portal</div>
                   <div className="mt-2 grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-md" role="tablist">
                     {(['manager', 'hr', 'staff'] as const).map((r) => {
                       const active = portal === r;
@@ -922,6 +1116,7 @@ export function AuthScreen({
                           onClick={() => {
                             setPortal(r);
                             setError('');
+                            setSuggestedPortal(null);
                             setSuccess('');
                           }}
                           className={`flex items-center justify-center gap-1.5 py-2 px-2 text-xs font-medium rounded transition-colors whitespace-nowrap ${
@@ -934,10 +1129,10 @@ export function AuthScreen({
                       );
                     })}
                   </div>
-                </>
+                </div>
               )}
 
-              <div className="mt-6">
+              <div className="mt-5">
                 <h1 className="text-2xl font-bold text-slate-900">{meta.title}</h1>
                 <p className="mt-1.5 text-sm text-slate-600">{meta.subtitle}</p>
                 <div className="mt-2 text-xs text-slate-500">{meta.scope}</div>
@@ -988,7 +1183,28 @@ export function AuthScreen({
                 </form>
               ) : (
                 <form onSubmit={handleLogin} className="mt-6 space-y-4">
-                  {error && <InlineAlert type="error" message={error} onDismiss={() => setError('')} />}
+                  {error && (
+                    <div className="space-y-2">
+                      <InlineAlert
+                        type="error"
+                        message={error}
+                        onDismiss={() => {
+                          setError('');
+                          setSuggestedPortal(null);
+                        }}
+                      />
+                      {suggestedPortal && suggestedPortal !== 'admin' && (
+                        <button
+                          type="button"
+                          onClick={() => openTeamLogin(suggestedPortal)}
+                          className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white bg-[#0B4EA2] hover:bg-[#093D82] rounded-md transition-colors"
+                        >
+                          {PORTAL_META[suggestedPortal].icon}
+                          <span>Switch to {PORTAL_META[suggestedPortal].title}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {success && <InlineAlert type="success" message={success} onDismiss={() => setSuccess('')} />}
 
                   <div>
@@ -1061,7 +1277,7 @@ export function AuthScreen({
 
                   <button
                     type="submit"
-                    disabled={loading}
+                    disabled={loading || googleLoading}
                     className={`${
                       isAdminPortal
                         ? 'inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors disabled:opacity-50'
@@ -1071,6 +1287,27 @@ export function AuthScreen({
                     <Lock className="w-4 h-4" />
                     {loading ? 'Verifying Credentials...' : `Sign In to ${meta.title}`}
                   </button>
+
+                  {isAdminPortal && (
+                    <div className="pt-2 space-y-2.5">
+                      <div className="relative flex items-center py-1">
+                        <div className="flex-grow border-t border-slate-200" />
+                        <span className="mx-3 shrink-0 text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                          Or Authorized Admin Google Account
+                        </span>
+                        <div className="flex-grow border-t border-slate-200" />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={loading || googleLoading}
+                        onClick={handleAdminGoogleLogin}
+                        className="inline-flex w-full items-center justify-center gap-2.5 rounded-md border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 shadow-xs transition-colors hover:bg-slate-50 hover:border-slate-400 disabled:opacity-50"
+                      >
+                        <ShieldCheck className="w-4 h-4 text-[#0B4EA2]" />
+                        {googleLoading ? 'Verifying Admin Google Account...' : 'Sign in with Authorized Admin Google Account'}
+                      </button>
+                    </div>
+                  )}
                 </form>
               )}
 
@@ -1081,6 +1318,7 @@ export function AuthScreen({
                       type="button"
                       onClick={() => {
                         setError('');
+                        setSuggestedPortal(null);
                         setSuccess('');
                         setViewMode('register');
                       }}
@@ -1093,6 +1331,7 @@ export function AuthScreen({
                       type="button"
                       onClick={() => {
                         setError('');
+                        setSuggestedPortal(null);
                         setSuccess('');
                         setViewMode('status');
                       }}
@@ -1104,8 +1343,8 @@ export function AuthScreen({
                   </div>
                 </div>
               ) : (
-                <div className="mt-6 pt-4 border-t border-slate-200 text-xs text-slate-500 flex items-center justify-between">
-                  <span>Restricted Administrator Access · Protected with rate-limiting &amp; Authenticator 2FA.</span>
+                <div className="mt-6 pt-4 border-t border-slate-200 text-xs text-slate-500 flex items-center justify-between gap-2">
+                  <span>Restricted Administrator Access · Protected with rate-limiting &amp; optional Authenticator 2FA.</span>
                 </div>
               )}
             </div>

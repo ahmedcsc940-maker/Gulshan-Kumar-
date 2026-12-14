@@ -27,7 +27,9 @@ import {
 } from 'lucide-react';
 import { apiFetch, downloadPrivateFile, type AuthUser } from '../lib/api';
 import { exportStructuredReport, TODAY_ISO } from '../lib/exportUtils';
+import { isValidClientIfsc, lookupIfscClient } from '../lib/ifscLookup';
 import { WorkerDocumentAiModal } from './WorkerDocumentAiModal';
+import { SmartBankImportPanel } from './SmartBankImportPanel';
 import {
   EmptyState,
   FileInputWithRemove,
@@ -163,6 +165,8 @@ export function WorkerBankDetailsPanel({
   const [confirmAccountNumber, setConfirmAccountNumber] = useState('');
   const [ifscCode, setIfscCode] = useState('');
   const [branchName, setBranchName] = useState('');
+  const [ifscLookingUp, setIfscLookingUp] = useState(false);
+  const [ifscHint, setIfscHint] = useState('');
   const [upiId, setUpiId] = useState('');
   const [clearUpi, setClearUpi] = useState(false);
   const [remarks, setRemarks] = useState('');
@@ -178,6 +182,31 @@ export function WorkerBankDetailsPanel({
 
   const [verifying, setVerifying] = useState(false);
   const [verifyRemarks, setVerifyRemarks] = useState('');
+
+  async function handleIfscCodeChange(rawVal: string) {
+    const clean = rawVal.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 11);
+    setIfscCode(clean);
+    setIfscHint('');
+    if (!isValidClientIfsc(clean)) return;
+    setIfscLookingUp(true);
+    try {
+      const info = await lookupIfscClient(clean);
+      if (info && info.ifsc_code === clean) {
+        if (info.branch_name) {
+          setBranchName(info.branch_name);
+          const loc = [info.city, info.state].filter(Boolean).join(', ');
+          setIfscHint(`Auto-detected branch: ${info.branch_name}${loc ? ` (${loc})` : ''}`);
+        } else if (info.bank_name) {
+          setIfscHint(`Detected bank: ${info.bank_name} — please enter branch name manually.`);
+        }
+        if (info.bank_name && !bankName.trim()) {
+          setBankName(info.bank_name);
+        }
+      }
+    } finally {
+      setIfscLookingUp(false);
+    }
+  }
 
   async function loadDetails() {
     setLoading(true);
@@ -688,10 +717,19 @@ export function WorkerBankDetailsPanel({
               required
               maxLength={11}
               value={ifscCode}
-              onChange={(e) => setIfscCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
+              onChange={(e) => void handleIfscCodeChange(e.target.value)}
               placeholder="e.g. SBIN0001234"
               className={`${inputCls} font-mono uppercase`}
             />
+            {ifscLookingUp && (
+              <div className="text-[11px] text-[#0B4EA2] mt-1 flex items-center gap-1">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                Auto-detecting branch from IFSC...
+              </div>
+            )}
+            {!ifscLookingUp && ifscHint && (
+              <div className="text-[11px] text-emerald-700 mt-1">{ifscHint}</div>
+            )}
           </div>
           <div>
             <label className={labelCls}>Branch Name *</label>
@@ -700,7 +738,7 @@ export function WorkerBankDetailsPanel({
               required
               value={branchName}
               onChange={(e) => setBranchName(e.target.value)}
-              placeholder="e.g. Noonmati Refinery Branch"
+              placeholder="Auto-filled from IFSC or type manually"
               className={inputCls}
             />
           </div>
@@ -888,6 +926,7 @@ export function WorkerBankAccountsModule({ user }: { user: AuthUser }) {
     setPbFile(null);
     setPbResult(null);
     setPbError('');
+    setPbIfscHint('');
     setPbWorkerId('');
     setPbForm({
       bank_name: '',
@@ -899,6 +938,33 @@ export function WorkerBankAccountsModule({ user }: { user: AuthUser }) {
       upi_id: '',
       remarks: '',
     });
+  }
+
+  const [pbIfscLookingUp, setPbIfscLookingUp] = useState(false);
+  const [pbIfscHint, setPbIfscHint] = useState('');
+
+  async function handlePbIfscChange(rawVal: string) {
+    const clean = rawVal.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 11);
+    setPbForm((prev) => ({ ...prev, ifsc_code: clean }));
+    setPbIfscHint('');
+    if (!isValidClientIfsc(clean)) return;
+    setPbIfscLookingUp(true);
+    try {
+      const info = await lookupIfscClient(clean);
+      if (info && info.ifsc_code === clean) {
+        setPbForm((prev) => ({
+          ...prev,
+          branch_name: info.branch_name || prev.branch_name,
+          bank_name: prev.bank_name.trim() || info.bank_name,
+        }));
+        if (info.branch_name) {
+          const loc = [info.city, info.state].filter(Boolean).join(', ');
+          setPbIfscHint(`Auto-detected branch: ${info.branch_name}${loc ? ` (${loc})` : ''}`);
+        }
+      }
+    } finally {
+      setPbIfscLookingUp(false);
+    }
   }
 
   async function handleQuickPassbookScan(file: File | null) {
@@ -966,7 +1032,15 @@ export function WorkerBankAccountsModule({ user }: { user: AuthUser }) {
     setPbSaving(true);
     try {
       const targetWorker = records.find((r) => r.worker_id === wid);
+      if (targetWorker?.bank_account_id) {
+        setPbError(
+          `Existing record protected: ${targetWorker.worker_name} (${targetWorker.staff_code}) already has a saved bank account (${targetWorker.record_code || targetWorker.account_number_masked}). Passbook Import is strictly INSERT-only and will NOT overwrite existing records.`
+        );
+        setPbSaving(false);
+        return;
+      }
       const fd = new FormData();
+      fd.append('insert_only', '1');
       fd.append('bank_name', pbForm.bank_name.trim());
       fd.append('account_holder_name', pbForm.account_holder_name.trim());
       fd.append('designation', targetWorker?.bank_designation || targetWorker?.designation || 'Worker');
@@ -983,7 +1057,7 @@ export function WorkerBankAccountsModule({ user }: { user: AuthUser }) {
         body: fd,
       });
       setSuccess(
-        `Passbook auto-detected & bank details saved securely for ${targetWorker ? `${targetWorker.worker_name} (${targetWorker.staff_code})` : `Worker #${wid}`}.`
+        `Passbook auto-detected & new bank details added securely for ${targetWorker ? `${targetWorker.worker_name} (${targetWorker.staff_code})` : `Worker #${wid}`}.`
       );
       setPassbookModalOpen(false);
       resetPassbookModal();
@@ -1196,6 +1270,9 @@ export function WorkerBankAccountsModule({ user }: { user: AuthUser }) {
         <StatCell label="Rejected" value={stats.rejected} tone={stats.rejected > 0 ? 'danger' : 'default'} />
         <StatCell label="Missing Bank" value={stats.missing} tone={stats.missing > 0 ? 'warning' : 'default'} />
       </div>
+
+      {/* Smart Bank Account Details Auto-Fill & Admin-Controlled Import */}
+      <SmartBankImportPanel user={user} onImported={loadData} />
 
       {/* Filters */}
       <div className="bg-white border border-slate-200 rounded-lg p-4 grid grid-cols-1 sm:grid-cols-4 gap-3">
@@ -1672,12 +1749,19 @@ export function WorkerBankAccountsModule({ user }: { user: AuthUser }) {
                     required
                     maxLength={11}
                     value={pbForm.ifsc_code}
-                    onChange={(e) =>
-                      setPbForm({ ...pbForm, ifsc_code: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '') })
-                    }
+                    onChange={(e) => void handlePbIfscChange(e.target.value)}
                     placeholder="e.g. SBIN0001234"
                     className={`${inputCls} font-mono uppercase`}
                   />
+                  {pbIfscLookingUp && (
+                    <div className="text-[11px] text-[#0B4EA2] mt-1 flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      Auto-detecting branch from IFSC...
+                    </div>
+                  )}
+                  {!pbIfscLookingUp && pbIfscHint && (
+                    <div className="text-[11px] text-emerald-700 mt-1">{pbIfscHint}</div>
+                  )}
                 </div>
                 <div>
                   <label className={labelCls}>Branch Name *</label>
@@ -1686,7 +1770,7 @@ export function WorkerBankAccountsModule({ user }: { user: AuthUser }) {
                     required
                     value={pbForm.branch_name}
                     onChange={(e) => setPbForm({ ...pbForm, branch_name: e.target.value })}
-                    placeholder="e.g. Noonmati Refinery Branch"
+                    placeholder="Auto-filled from IFSC or type manually"
                     className={inputCls}
                   />
                 </div>

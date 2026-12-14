@@ -1,18 +1,26 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Database,
   FileSpreadsheet,
   FileText,
   FileUp,
   Image as ImageIcon,
   Loader2,
   Plus,
+  RefreshCw,
+  Save,
+  ShieldCheck,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { apiFetch, type AuthUser } from '../lib/api';
-import { exportStructuredReport, type ExportFormat } from '../lib/exportUtils';
+import { isValidClientIfsc, lookupIfscClient } from '../lib/ifscLookup';
+import type { ExportFormat } from '../lib/reportHeader';
 import { useActiveWorkOrder } from '../lib/workOrderContext';
 import { Modal, ReportExportMenu } from './ui';
 
@@ -24,21 +32,89 @@ interface UniversalFieldMeta {
 }
 
 interface UniversalModuleMeta {
-  ok: boolean;
+  ok?: boolean;
+  module_id?: string;
+  id?: string;
+  module_label?: string;
+  label?: string;
+  can_commit?: boolean;
+  canCommit?: boolean;
+  commit_kind?: 'table' | 'document' | 'preview_only';
+  commitKind?: 'table' | 'document' | 'preview_only';
+  needs_location?: boolean;
+  needsLocation?: boolean;
+  needs_contract?: boolean;
+  needsContract?: boolean;
+  fields: UniversalFieldMeta[];
+  accepted_formats?: string[];
+}
+
+interface SavedImportedRecord {
+  id: number;
   module_id: string;
   module_label: string;
-  can_commit: boolean;
-  commit_kind: 'table' | 'document' | 'preview_only';
-  needs_location: boolean;
-  needs_contract: boolean;
-  fields: UniversalFieldMeta[];
-  accepted_formats: string[];
+  location_name?: string | null;
+  work_order_number?: string | null;
+  source_filename: string;
+  source_type: string;
+  record_date: string;
+  title: string;
+  reference_no: string;
+  description: string;
+  amount_or_qty: number;
+  status: string;
+  imported_by_name: string;
+  created_at: string;
+}
+
+type BankImportRowStatus = 'NEW_VALID' | 'EXISTING_DUPLICATE' | 'MANUAL_REVIEW' | 'INVALID';
+
+interface ImportPreviewSummary {
+  total_rows: number;
+  new_valid: number;
+  existing_duplicates: number;
+  invalid_rows: number;
+  manual_review: number;
+}
+
+interface BankImportOutcomeRow {
+  row_no: number;
+  worker_id: number | null;
+  staff_code: string;
+  worker_name: string;
+  bank_name: string;
+  ifsc_code: string;
+  branch_name: string;
+  account_number_masked: string;
+  record_code?: string;
+  status: BankImportRowStatus | 'FAILED' | 'ADDED';
+  reason: string;
+}
+
+interface BankImportCommitResult {
+  total_submitted: number;
+  added_count: number;
+  skipped_existing_count: number;
+  manual_review_count: number;
+  invalid_count: number;
+  failed_count: number;
+  added_rows: BankImportOutcomeRow[];
+  skipped_rows: BankImportOutcomeRow[];
+  manual_review_rows: BankImportOutcomeRow[];
+  invalid_rows: BankImportOutcomeRow[];
+  failed_rows: BankImportOutcomeRow[];
 }
 
 interface ExtractedRow {
   _rowId: string;
+  _row_no?: number;
   _selected: boolean;
   _note?: string;
+  _status?: BankImportRowStatus;
+  _status_label?: string;
+  _reason?: string;
+  _branch_auto_detected?: boolean;
+  _bank_auto_detected?: boolean;
   [key: string]: unknown;
 }
 
@@ -50,10 +126,12 @@ interface ExtractResponse {
   filename: string;
   can_commit: boolean;
   commit_kind: 'table' | 'document' | 'preview_only';
+  strict_insert_only?: boolean;
   needs_location: boolean;
   needs_contract: boolean;
   fields: UniversalFieldMeta[];
   rows: ExtractedRow[];
+  import_summary?: ImportPreviewSummary;
   warnings: string[];
 }
 
@@ -115,14 +193,39 @@ export function UniversalImportExportBar({
   const [sourceInfo, setSourceInfo] = useState<{ type: string; filename: string } | null>(null);
   const [fields, setFields] = useState<UniversalFieldMeta[]>([]);
   const [rows, setRows] = useState<ExtractedRow[]>([]);
+  const [previewSummary, setPreviewSummary] = useState<ImportPreviewSummary | null>(null);
+  const [strictInsertOnly, setStrictInsertOnly] = useState(false);
+  const [revalidating, setRevalidating] = useState(false);
+  const [importResult, setImportResult] = useState<BankImportCommitResult | null>(null);
+  const [savedImports, setSavedImports] = useState<SavedImportedRecord[]>([]);
+  const [showSavedImports, setShowSavedImports] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Reset error banner when switching sidebar modules
+  async function refreshSavedImports() {
+    if (user.role === 'staff') {
+      setSavedImports([]);
+      return;
+    }
+    try {
+      const qs = activeContractId ? `?contract_id=${encodeURIComponent(activeContractId)}` : '';
+      const res = await apiFetch<{ ok: boolean; records: SavedImportedRecord[] }>(
+        `/api/universal-io/saved/${encodeURIComponent(moduleId)}${qs}`,
+        { skipActiveWorkOrder: true }
+      );
+      setSavedImports(Array.isArray(res.records) ? res.records : []);
+    } catch {
+      setSavedImports([]);
+    }
+  }
+
+  // Reset error banner & load any saved imports for this module when switching sidebar modules
   useEffect(() => {
     setExportError(null);
     setImportOpen(false);
-  }, [moduleId]);
+    setShowSavedImports(false);
+    void refreshSavedImports();
+  }, [moduleId, activeContractId]);
 
   // Load module meta + sites/contracts when Import modal opens
   useEffect(() => {
@@ -134,6 +237,9 @@ export function UniversalImportExportBar({
     setWarnings([]);
     setSourceInfo(null);
     setRows([]);
+    setPreviewSummary(null);
+    setStrictInsertOnly(moduleId === 'bank-accounts');
+    setImportResult(null);
     setSelectedFile(null);
     setDocTitle('');
     setDocRemarks('');
@@ -200,6 +306,7 @@ export function UniversalImportExportBar({
         `/api/universal-io/export/${encodeURIComponent(moduleId)}${qs}`,
         { skipActiveWorkOrder: true }
       );
+      const { exportStructuredReport } = await import('../lib/exportUtils');
       await exportStructuredReport({
         format,
         filenameBase: data.filenameBase || `gk-cms-${moduleId}`,
@@ -223,6 +330,7 @@ export function UniversalImportExportBar({
       if (f.type === 'number') return 0;
       return `Sample ${f.label}`;
     });
+    const { exportStructuredReport } = await import('../lib/exportUtils');
     await exportStructuredReport({
       format: 'excel',
       filenameBase: `gk-import-template-${moduleId}`,
@@ -243,6 +351,14 @@ export function UniversalImportExportBar({
     }
   }
 
+  function normalizeRowsWithIds(rawList: ExtractedRow[]): ExtractedRow[] {
+    return rawList.map((r, i) => ({
+      ...r,
+      _rowId: r._rowId || `row-${r._row_no || i + 1}-${i}`,
+      _row_no: r._row_no || i + 1,
+    }));
+  }
+
   async function handleExtractFile() {
     if (!selectedFile) {
       setModalError('Please choose a PDF, JPG/PNG image, Excel (.xlsx/.xls), or CSV file first.');
@@ -252,6 +368,8 @@ export function UniversalImportExportBar({
     setModalError(null);
     setModalSuccess(null);
     setWarnings([]);
+    setPreviewSummary(null);
+    setImportResult(null);
 
     try {
       const form = new FormData();
@@ -264,9 +382,26 @@ export function UniversalImportExportBar({
         skipActiveWorkOrder: true,
       });
       setFields(res.fields || []);
-      setRows(Array.isArray(res.rows) ? res.rows : []);
+      setRows(Array.isArray(res.rows) ? normalizeRowsWithIds(res.rows) : []);
+      setPreviewSummary(res.import_summary || null);
+      setStrictInsertOnly(Boolean(res.strict_insert_only || moduleId === 'bank-accounts'));
       setWarnings(Array.isArray(res.warnings) ? res.warnings : []);
       setSourceInfo({ type: res.source_type, filename: res.filename });
+      setMeta((prev) => ({
+        ...(prev || { fields: res.fields || [] }),
+        ok: true,
+        module_id: res.module_id,
+        module_label: res.module_label,
+        can_commit: res.can_commit,
+        canCommit: res.can_commit,
+        commit_kind: res.commit_kind,
+        commitKind: res.commit_kind,
+        needs_location: res.needs_location,
+        needsLocation: res.needs_location,
+        needs_contract: res.needs_contract,
+        needsContract: res.needs_contract,
+        fields: res.fields || [],
+      }));
       if (!res.rows || res.rows.length === 0) {
         setModalError('No tabular rows were detected in this file. You can add rows manually below or try another file.');
       }
@@ -274,6 +409,39 @@ export function UniversalImportExportBar({
       setModalError(err instanceof Error ? err.message : 'Failed to read file.');
     } finally {
       setExtracting(false);
+    }
+  }
+
+  async function handleRevalidateBankPreview(customRows?: ExtractedRow[]) {
+    const targetRows = customRows || rows;
+    if (moduleId !== 'bank-accounts' || targetRows.length === 0) return;
+    setRevalidating(true);
+    setModalError(null);
+    try {
+      const payloadRows = targetRows.map((r, idx) => {
+        const copy: Record<string, unknown> = { _row_no: r._row_no || idx + 1 };
+        for (const f of fields) {
+          copy[f.key] = r[f.key] ?? '';
+        }
+        return copy;
+      });
+      const res = await apiFetch<{
+        ok: boolean;
+        rows: ExtractedRow[];
+        import_summary: ImportPreviewSummary;
+        warnings: string[];
+      }>('/api/universal-io/bank-accounts/preview-rows', {
+        method: 'POST',
+        body: { rows: payloadRows },
+        skipActiveWorkOrder: true,
+      });
+      setRows(normalizeRowsWithIds(res.rows || []));
+      setPreviewSummary(res.import_summary || null);
+      setWarnings(Array.isArray(res.warnings) ? res.warnings : []);
+    } catch (err: unknown) {
+      setModalError(err instanceof Error ? err.message : 'Failed to re-validate preview rows.');
+    } finally {
+      setRevalidating(false);
     }
   }
 
@@ -313,52 +481,92 @@ export function UniversalImportExportBar({
   }
 
   async function handleCommitRows() {
+    const isBankImport = moduleId === 'bank-accounts';
     const selected = rows.filter((r) => r._selected);
-    if (selected.length === 0) {
+    if (!isBankImport && selected.length === 0) {
       setModalError('Select at least one row before saving.');
       return;
     }
-    if (meta?.needs_location && !selectedLocationId) {
-      setModalError('Please select a Site Location before importing.');
+    if (isBankImport && rows.length === 0) {
+      setModalError('No rows available to process.');
+      return;
+    }
+    const needsLoc = Boolean(meta?.needs_location ?? meta?.needsLocation);
+    if (needsLoc && !selectedLocationId) {
+      setModalError('Please select a Site Location before saving.');
       return;
     }
 
     setCommitting(true);
     setModalError(null);
     setModalSuccess(null);
+    setImportResult(null);
 
     try {
-      const cleanedRows = selected.map((r) => {
-        const copy: Record<string, unknown> = {};
+      // For bank-accounts: submit all rows EXCEPT valid rows the user explicitly unchecked.
+      // Server strictly enforces INSERT-only and classifies/skips duplicates, manual-review, and invalid rows safely.
+      const rowsToSubmit = isBankImport
+        ? rows.filter((r) => (r._status === 'NEW_VALID' ? r._selected : true))
+        : selected;
+
+      if (rowsToSubmit.length === 0) {
+        setModalError('Select at least one valid new account row before saving.');
+        setCommitting(false);
+        return;
+      }
+
+      const cleanedRows = rowsToSubmit.map((r, idx) => {
+        const copy: Record<string, unknown> = { _row_no: r._row_no || idx + 1 };
         for (const f of fields) {
           copy[f.key] = r[f.key] ?? '';
         }
         return copy;
       });
 
-      const res = await apiFetch<{ ok: boolean; inserted: number; skipped: number; errors: string[] }>(
-        '/api/universal-io/commit',
-        {
-          method: 'POST',
-          body: {
-            module_id: moduleId,
-            location_id: selectedLocationId ? Number(selectedLocationId) : null,
-            contract_id: selectedContractId ? Number(selectedContractId) : null,
-            confirm_import: true,
-            rows: cleanedRows,
-          },
-          skipActiveWorkOrder: true,
-        }
-      );
+      const res = await apiFetch<{
+        ok: boolean;
+        inserted: number;
+        skipped: number;
+        errors: string[];
+        import_result?: BankImportCommitResult;
+      }>('/api/universal-io/commit', {
+        method: 'POST',
+        body: {
+          module_id: moduleId,
+          location_id: selectedLocationId ? Number(selectedLocationId) : null,
+          contract_id: selectedContractId ? Number(selectedContractId) : null,
+          source_filename: sourceInfo?.filename || selectedFile?.name || '',
+          source_type: sourceInfo?.type || '',
+          confirm_import: true,
+          rows: cleanedRows,
+        },
+        skipActiveWorkOrder: true,
+      });
 
-      if (res.errors && res.errors.length > 0) {
-        setWarnings(res.errors);
-      }
-      setModalSuccess(
-        `Saved ${res.inserted} record(s) into ${moduleLabel}${res.skipped > 0 ? ` (${res.skipped} duplicate/skipped)` : ''}.`
-      );
-      if (res.inserted > 0) {
-        onImported();
+      if (res.import_result) {
+        setImportResult(res.import_result);
+        setWarnings([]);
+        const ir = res.import_result;
+        setModalSuccess(
+          `Bank Account Import complete (INSERT-only): ${ir.added_count} new record(s) added, ${ir.skipped_existing_count} existing record(s) skipped, ${ir.manual_review_count} flagged for manual review, ${ir.invalid_count} invalid, ${ir.failed_count} failed. Existing database records were not modified.`
+        );
+        if (ir.added_count > 0) {
+          await refreshSavedImports();
+          onImported();
+        }
+        // Re-validate preview against live DB so newly inserted records immediately show as Existing Duplicate
+        await handleRevalidateBankPreview(rows);
+      } else {
+        if (res.errors && res.errors.length > 0) {
+          setWarnings(res.errors);
+        }
+        setModalSuccess(
+          `Saved ${res.inserted} record(s) into ${moduleLabel}${res.skipped > 0 ? ` (${res.skipped} duplicate/skipped)` : ''}.`
+        );
+        if (res.inserted > 0) {
+          await refreshSavedImports();
+          onImported();
+        }
       }
     } catch (err: unknown) {
       setModalError(err instanceof Error ? err.message : 'Failed to save imported records.');
@@ -367,10 +575,44 @@ export function UniversalImportExportBar({
     }
   }
 
+  async function handleDeleteSavedImport(id: number) {
+    try {
+      await apiFetch(`/api/universal-io/saved/${id}`, { method: 'DELETE', skipActiveWorkOrder: true });
+      await refreshSavedImports();
+    } catch (err: unknown) {
+      setExportError(err instanceof Error ? err.message : 'Could not delete imported record.');
+    }
+  }
+
+  async function handleExportSavedImports(format: ExportFormat) {
+    if (savedImports.length === 0) return;
+    const { exportStructuredReport } = await import('../lib/exportUtils');
+    await exportStructuredReport({
+      format,
+      filenameBase: `saved-imports-${moduleId}-${new Date().toISOString().slice(0, 10)}`,
+      title: `${moduleLabel} — Saved Imported Records`,
+      subtitle: `${savedImports.length} record(s) saved from PDF / JPG / Excel imports`,
+      sheetName: 'Saved Imports',
+      columns: ['Date', 'Title / Name', 'Reference', 'Description', 'Amount / Qty', 'Status', 'Source File', 'Site', 'Saved By'],
+      rows: savedImports.map((rec) => [
+        rec.record_date || '',
+        rec.title || '',
+        rec.reference_no || '',
+        rec.description || '',
+        rec.amount_or_qty || 0,
+        rec.status || '',
+        rec.source_filename || '',
+        rec.location_name || '',
+        rec.imported_by_name || '',
+      ]),
+    });
+  }
+
   async function handleExportExtracted(format: ExportFormat) {
     const activeRows = rows.filter((r) => r._selected);
     const targetRows = activeRows.length > 0 ? activeRows : rows;
     if (targetRows.length === 0 || fields.length === 0) return;
+    const { exportStructuredReport } = await import('../lib/exportUtils');
     await exportStructuredReport({
       format,
       filenameBase: `extracted-${moduleId}-${new Date().toISOString().slice(0, 10)}`,
@@ -383,21 +625,63 @@ export function UniversalImportExportBar({
   }
 
   function updateCell(rowId: string, key: string, value: string) {
-    setRows((prev) => prev.map((r) => (r._rowId === rowId ? { ...r, [key]: value } : r)));
+    const nextVal = moduleId === 'bank-accounts' && key === 'ifsc_code'
+      ? value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 11)
+      : value;
+
+    setRows((prev) => prev.map((r) => (r._rowId === rowId ? { ...r, [key]: nextVal } : r)));
+
+    // Auto-detect branch (and bank name if blank) immediately when a valid 11-char IFSC is entered
+    if (moduleId === 'bank-accounts' && key === 'ifsc_code' && isValidClientIfsc(nextVal)) {
+      void lookupIfscClient(nextVal).then((info) => {
+        if (!info) return;
+        setRows((prev) =>
+          prev.map((r) => {
+            if (r._rowId !== rowId) return r;
+            if (String(r.ifsc_code || '').toUpperCase() !== info.ifsc_code) return r;
+            const currentBranch = String(r.branch_name || '').trim();
+            const currentBank = String(r.bank_name || '').trim();
+            return {
+              ...r,
+              branch_name: info.branch_name || currentBranch,
+              bank_name: currentBank || info.bank_name,
+              _branch_auto_detected: Boolean(info.branch_name),
+            };
+          })
+        );
+      });
+    }
   }
 
   function toggleRow(rowId: string) {
-    setRows((prev) => prev.map((r) => (r._rowId === rowId ? { ...r, _selected: !r._selected } : r)));
+    setRows((prev) =>
+      prev.map((r) => {
+        if (r._rowId !== rowId) return r;
+        if (moduleId === 'bank-accounts' && r._status && r._status !== 'NEW_VALID') {
+          return r; // Protected: non-insertable rows stay unchecked
+        }
+        return { ...r, _selected: !r._selected };
+      })
+    );
   }
 
   function toggleAllRows(checked: boolean) {
-    setRows((prev) => prev.map((r) => ({ ...r, _selected: checked })));
+    setRows((prev) =>
+      prev.map((r) => {
+        if (moduleId === 'bank-accounts' && r._status && r._status !== 'NEW_VALID') {
+          return { ...r, _selected: false };
+        }
+        return { ...r, _selected: checked };
+      })
+    );
   }
 
   function addBlankRow() {
     const blank: ExtractedRow = {
       _rowId: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      _selected: true,
+      _row_no: rows.length + 1,
+      _selected: moduleId !== 'bank-accounts',
+      ...(moduleId === 'bank-accounts' ? { _status: 'INVALID' as BankImportRowStatus, _status_label: 'Enter Details & Re-Check' } : {}),
     };
     for (const f of fields) {
       blank[f.key] = f.type === 'date' ? new Date().toISOString().slice(0, 10) : '';
@@ -409,7 +693,18 @@ export function UniversalImportExportBar({
     setRows((prev) => prev.filter((r) => r._rowId !== rowId));
   }
 
-  const allSelected = rows.length > 0 && selectedRowCount === rows.length;
+  const selectableRowCount = useMemo(
+    () =>
+      moduleId === 'bank-accounts'
+        ? rows.filter((r) => !r._status || r._status === 'NEW_VALID').length
+        : rows.length,
+    [rows, moduleId]
+  );
+  const allSelected = selectableRowCount > 0 && selectedRowCount === selectableRowCount;
+  const canCommitData = Boolean(meta?.can_commit ?? meta?.canCommit);
+  const commitKind = meta?.commit_kind ?? meta?.commitKind ?? 'table';
+  const needsLocation = Boolean(meta?.needs_location ?? meta?.needsLocation);
+  const needsContract = Boolean(meta?.needs_contract ?? meta?.needsContract);
 
   return (
     <>
@@ -437,6 +732,18 @@ export function UniversalImportExportBar({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {savedImports.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowSavedImports((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md transition-colors whitespace-nowrap"
+            >
+              <Database className="w-3.5 h-3.5 shrink-0" />
+              <span>Saved Imports ({savedImports.length})</span>
+              {showSavedImports ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setImportOpen(true)}
@@ -455,6 +762,81 @@ export function UniversalImportExportBar({
           />
         </div>
       </div>
+
+      {showSavedImports && savedImports.length > 0 && (
+        <div className="mb-4 bg-white border border-emerald-200 rounded-lg overflow-hidden shadow-xs">
+          <div className="px-4 py-2.5 bg-emerald-50/70 border-b border-emerald-200 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-950">
+              <Database className="w-4 h-4 text-emerald-700" />
+              <span>Saved Imported Data — {moduleLabel} ({savedImports.length})</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleExportSavedImports('excel')}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-emerald-800 bg-white border border-emerald-300 hover:bg-emerald-50 rounded"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                Excel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleExportSavedImports('pdf')}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#0B4EA2] bg-white border border-slate-300 hover:bg-slate-50 rounded"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                PDF
+              </button>
+            </div>
+          </div>
+          <div className="overflow-x-auto max-h-64">
+            <table className="min-w-full text-xs border-collapse">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                <tr>
+                  <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">Date</th>
+                  <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">Title / Name</th>
+                  <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">Ref / ID</th>
+                  <th className="px-3 py-2 text-left font-semibold">Details</th>
+                  <th className="px-3 py-2 text-right font-semibold whitespace-nowrap">Amount / Qty</th>
+                  <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">Source</th>
+                  {user.role === 'admin' && <th className="px-2 py-2 w-8" />}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {savedImports.map((rec) => (
+                  <tr key={rec.id} className="hover:bg-slate-50/80">
+                    <td className="px-3 py-2 whitespace-nowrap font-mono text-[11px] text-slate-600">{rec.record_date}</td>
+                    <td className="px-3 py-2 font-medium text-slate-900">{rec.title}</td>
+                    <td className="px-3 py-2 whitespace-nowrap text-slate-600">{rec.reference_no || '—'}</td>
+                    <td className="px-3 py-2 text-slate-700 max-w-xs truncate" title={rec.description}>
+                      {rec.description || '—'}
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-900">
+                      {rec.amount_or_qty ? rec.amount_or_qty.toLocaleString('en-IN') : '—'}
+                    </td>
+                    <td className="px-3 py-2 text-[11px] text-slate-500 whitespace-nowrap">
+                      {rec.source_filename || rec.source_type || 'Import'}
+                    </td>
+                    {user.role === 'admin' && (
+                      <td className="px-2 py-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteSavedImport(rec.id)}
+                          className="p-1 text-slate-400 hover:text-red-600 rounded"
+                          title="Delete saved imported record"
+                          aria-label="Delete saved imported record"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {exportError && (
         <div className="mb-4 px-3.5 py-2.5 rounded-md bg-red-50 border border-red-200 text-xs text-red-800 flex items-center justify-between gap-2">
@@ -487,11 +869,11 @@ export function UniversalImportExportBar({
         ) : (
           <div className="space-y-5">
             {/* Site & Work Order target selectors */}
-            {user.role !== 'staff' && (meta?.needs_location || meta?.needs_contract || meta?.commit_kind === 'document') && (
+            {user.role !== 'staff' && (needsLocation || needsContract || commitKind === 'document') && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Site Location {meta?.needs_location ? <span className="text-red-600">*</span> : '(Optional)'}
+                    Site Location {needsLocation ? <span className="text-red-600">*</span> : '(Optional)'}
                   </label>
                   <select
                     value={selectedLocationId}
@@ -512,7 +894,7 @@ export function UniversalImportExportBar({
 
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Work Order / Contract {meta?.needs_contract ? <span className="text-red-600">*</span> : '(Optional)'}
+                    Work Order / Contract {needsContract ? <span className="text-red-600">*</span> : '(Optional)'}
                   </label>
                   <select
                     value={selectedContractId}
@@ -593,7 +975,7 @@ export function UniversalImportExportBar({
               </div>
 
               {/* Direct Document Upload option for document modules */}
-              {meta?.commit_kind === 'document' && meta.can_commit && (
+              {commitKind === 'document' && canCommitData && (
                 <div className="mt-4 pt-4 border-t border-slate-200 space-y-3">
                   <div className="text-xs font-semibold text-slate-800">
                     Or Upload File Directly into {moduleLabel} Archive
@@ -641,6 +1023,114 @@ export function UniversalImportExportBar({
               </div>
             )}
 
+            {strictInsertOnly && (
+              <div className="p-3 rounded-md bg-blue-50/80 border border-blue-200 text-xs text-slate-800 flex items-start gap-2">
+                <ShieldCheck className="w-4 h-4 text-[#0B4EA2] shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold text-slate-900">Strict Existing Data Protection (INSERT-Only):</span>{' '}
+                  Existing worker bank accounts, worker IDs, IFSC codes, verification statuses, uploaded documents, timestamps, and audit history are never modified, overwritten, or deleted during import. Branch names are auto-detected from valid 11-character IFSC codes.
+                </div>
+              </div>
+            )}
+
+            {previewSummary && (
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200">
+                  <div className="text-[11px] text-slate-500 font-medium">Total Rows Detected</div>
+                  <div className="text-lg font-bold text-slate-900 tabular-nums mt-0.5">{previewSummary.total_rows}</div>
+                </div>
+                <div className="p-2.5 rounded-md bg-emerald-50 border border-emerald-200">
+                  <div className="text-[11px] text-emerald-800 font-medium">New Valid Accounts</div>
+                  <div className="text-lg font-bold text-emerald-900 tabular-nums mt-0.5">{previewSummary.new_valid}</div>
+                </div>
+                <div className="p-2.5 rounded-md bg-blue-50 border border-blue-200">
+                  <div className="text-[11px] text-blue-800 font-medium">Existing Duplicates</div>
+                  <div className="text-lg font-bold text-blue-900 tabular-nums mt-0.5">{previewSummary.existing_duplicates}</div>
+                </div>
+                <div className="p-2.5 rounded-md bg-red-50 border border-red-200">
+                  <div className="text-[11px] text-red-800 font-medium">Invalid / Incomplete</div>
+                  <div className="text-lg font-bold text-red-900 tabular-nums mt-0.5">{previewSummary.invalid_rows}</div>
+                </div>
+                <div className="p-2.5 rounded-md bg-amber-50 border border-amber-200">
+                  <div className="text-[11px] text-amber-800 font-medium">Manual Review</div>
+                  <div className="text-lg font-bold text-amber-900 tabular-nums mt-0.5">{previewSummary.manual_review}</div>
+                </div>
+              </div>
+            )}
+
+            {importResult && (
+              <div className="p-3.5 rounded-lg bg-white border border-slate-300 space-y-3 shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                  <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+                    Import Results Summary (INSERT-Only)
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    Processed {importResult.total_submitted} row(s) · Existing records preserved untouched
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                  <div className="px-2.5 py-2 rounded bg-emerald-50 border border-emerald-200">
+                    <div className="text-[11px] text-emerald-800">New Records Added</div>
+                    <div className="text-base font-bold text-emerald-900 tabular-nums">{importResult.added_count}</div>
+                  </div>
+                  <div className="px-2.5 py-2 rounded bg-blue-50 border border-blue-200">
+                    <div className="text-[11px] text-blue-800">Existing Skipped</div>
+                    <div className="text-base font-bold text-blue-900 tabular-nums">{importResult.skipped_existing_count}</div>
+                  </div>
+                  <div className="px-2.5 py-2 rounded bg-amber-50 border border-amber-200">
+                    <div className="text-[11px] text-amber-800">Manual Review</div>
+                    <div className="text-base font-bold text-amber-900 tabular-nums">{importResult.manual_review_count}</div>
+                  </div>
+                  <div className="px-2.5 py-2 rounded bg-red-50 border border-red-200">
+                    <div className="text-[11px] text-red-800">Invalid Rows</div>
+                    <div className="text-base font-bold text-red-900 tabular-nums">{importResult.invalid_count}</div>
+                  </div>
+                  <div className="px-2.5 py-2 rounded bg-slate-100 border border-slate-300">
+                    <div className="text-[11px] text-slate-700">Failed Rows</div>
+                    <div className="text-base font-bold text-slate-900 tabular-nums">{importResult.failed_count}</div>
+                  </div>
+                </div>
+
+                {(importResult.failed_rows.length > 0 ||
+                  importResult.manual_review_rows.length > 0 ||
+                  importResult.invalid_rows.length > 0 ||
+                  importResult.skipped_rows.length > 0) && (
+                  <div className="max-h-40 overflow-y-auto border border-slate-200 rounded divide-y divide-slate-100 text-[11px]">
+                    {[
+                      ...importResult.failed_rows,
+                      ...importResult.manual_review_rows,
+                      ...importResult.invalid_rows,
+                      ...importResult.skipped_rows,
+                    ].map((item, idx) => (
+                      <div key={`${item.row_no}-${idx}`} className="px-2.5 py-1.5 flex items-start justify-between gap-2 bg-slate-50/50">
+                        <div className="min-w-0">
+                          <span className="font-semibold text-slate-800">
+                            Row #{item.row_no} ({item.worker_name || item.staff_code || 'Unknown'}):
+                          </span>{' '}
+                          <span className="text-slate-600">{item.reason}</span>
+                        </div>
+                        <span
+                          className={`shrink-0 px-1.5 py-0.5 rounded font-semibold uppercase text-[10px] ${
+                            item.status === 'FAILED'
+                              ? 'bg-red-100 text-red-800'
+                              : item.status === 'INVALID'
+                              ? 'bg-red-50 text-red-700'
+                              : item.status === 'MANUAL_REVIEW'
+                              ? 'bg-amber-100 text-amber-900'
+                              : 'bg-blue-100 text-blue-800'
+                          }`}
+                        >
+                          {item.status.replace('_', ' ')}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {warnings.length > 0 && (
               <div className="p-3 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
                 <div className="font-semibold">Review Notes:</div>
@@ -657,7 +1147,7 @@ export function UniversalImportExportBar({
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs font-semibold text-slate-800">
-                    Preview &amp; Edit Rows ({selectedRowCount} of {rows.length} selected)
+                    Preview &amp; Edit Rows ({selectedRowCount} of {rows.length} ready to insert)
                     {sourceInfo && (
                       <span className="ml-2 font-normal text-slate-500">
                         Source: {sourceInfo.filename} ({sourceInfo.type.toUpperCase()})
@@ -665,10 +1155,47 @@ export function UniversalImportExportBar({
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
+                    {moduleId === 'bank-accounts' && rows.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={revalidating}
+                        onClick={() => void handleRevalidateBankPreview()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0B4EA2] bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-md disabled:opacity-50"
+                      >
+                        {revalidating ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        Re-Check &amp; Detect Branches
+                      </button>
+                    )}
+                    {canCommitData && (
+                      <button
+                        type="button"
+                        disabled={(moduleId !== 'bank-accounts' ? selectedRowCount === 0 : rows.length === 0) || committing}
+                        onClick={handleCommitRows}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md disabled:opacity-50 shadow-xs"
+                      >
+                        {committing ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            Saving...
+                          </>
+                        ) : (
+                          <>
+                            <Save className="w-3.5 h-3.5" />
+                            {moduleId === 'bank-accounts'
+                              ? `Save Valid New Accounts (${selectedRowCount})`
+                              : `Save Imported Data (${selectedRowCount})`}
+                          </>
+                        )}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={addBlankRow}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md"
                     >
                       <Plus className="w-3.5 h-3.5" />
                       Add Row
@@ -678,7 +1205,7 @@ export function UniversalImportExportBar({
                         <button
                           type="button"
                           onClick={() => handleExportExtracted('excel')}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md"
                         >
                           <FileSpreadsheet className="w-3.5 h-3.5" />
                           Export Excel
@@ -686,7 +1213,7 @@ export function UniversalImportExportBar({
                         <button
                           type="button"
                           onClick={() => handleExportExtracted('pdf')}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#0B4EA2] bg-[#0B4EA2]/8 border border-[#0B4EA2]/20 hover:bg-[#0B4EA2]/15 rounded-md"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#0B4EA2] bg-[#0B4EA2]/8 border border-[#0B4EA2]/20 hover:bg-[#0B4EA2]/15 rounded-md"
                         >
                           <FileText className="w-3.5 h-3.5" />
                           Export PDF
@@ -705,7 +1232,7 @@ export function UniversalImportExportBar({
                             type="checkbox"
                             checked={allSelected}
                             onChange={(e) => toggleAllRows(e.target.checked)}
-                            aria-label="Select all rows"
+                            aria-label="Select all eligible rows"
                           />
                         </th>
                         {fields.map((f) => (
@@ -719,51 +1246,100 @@ export function UniversalImportExportBar({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 bg-white">
-                      {rows.map((row) => (
-                        <tr key={row._rowId} className={row._selected ? 'bg-white' : 'bg-slate-50/60 opacity-60'}>
-                          <td className="px-2.5 py-1.5 align-top">
-                            <input
-                              type="checkbox"
-                              checked={Boolean(row._selected)}
-                              onChange={() => toggleRow(row._rowId)}
-                              aria-label="Select row"
-                            />
-                          </td>
-                          {fields.map((f) => (
-                            <td key={f.key} className="px-2 py-1.5 align-top min-w-[120px]">
+                      {rows.map((row) => {
+                        const rowStatus = row._status;
+                        const isProtectedNonInsertable =
+                          moduleId === 'bank-accounts' && Boolean(rowStatus) && rowStatus !== 'NEW_VALID';
+                        const rowBgClass =
+                          rowStatus === 'MANUAL_REVIEW'
+                            ? 'bg-amber-50/50'
+                            : rowStatus === 'INVALID'
+                            ? 'bg-red-50/40'
+                            : rowStatus === 'EXISTING_DUPLICATE'
+                            ? 'bg-blue-50/40'
+                            : row._selected
+                            ? 'bg-white'
+                            : 'bg-slate-50/60 opacity-65';
+
+                        return (
+                          <tr key={row._rowId} className={rowBgClass}>
+                            <td className="px-2.5 py-1.5 align-top">
                               <input
-                                type={f.type === 'number' ? 'text' : f.type === 'date' ? 'date' : 'text'}
-                                value={String(row[f.key] ?? '')}
-                                onChange={(e) => updateCell(row._rowId, f.key, e.target.value)}
-                                className="w-full px-2 py-1 text-xs border border-slate-200 rounded focus:outline-none focus:border-[#0B4EA2]"
+                                type="checkbox"
+                                checked={Boolean(row._selected)}
+                                disabled={isProtectedNonInsertable}
+                                onChange={() => toggleRow(row._rowId)}
+                                title={
+                                  isProtectedNonInsertable
+                                    ? 'Protected: only New Valid rows can be inserted. Fix row details and click Re-Check if needed.'
+                                    : 'Include row in import'
+                                }
+                                aria-label="Select row"
                               />
                             </td>
-                          ))}
-                          <td className="px-2.5 py-1.5 align-top text-[11px] text-slate-500 min-w-[160px]">
-                            {row._note || 'Ready'}
-                          </td>
-                          <td className="px-2 py-1.5 align-top">
-                            <button
-                              type="button"
-                              onClick={() => removeRow(row._rowId)}
-                              className="p-1 text-slate-400 hover:text-red-600 rounded"
-                              aria-label="Remove row"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
+                            {fields.map((f) => (
+                              <td key={f.key} className="px-2 py-1.5 align-top min-w-[120px]">
+                                <input
+                                  type={f.type === 'number' ? 'text' : f.type === 'date' ? 'date' : 'text'}
+                                  value={String(row[f.key] ?? '')}
+                                  onChange={(e) => updateCell(row._rowId, f.key, e.target.value)}
+                                  className={`w-full px-2 py-1 text-xs border border-slate-200 rounded focus:outline-none focus:border-[#0B4EA2] ${
+                                    f.key === 'ifsc_code' || f.key === 'account_number' ? 'font-mono' : ''
+                                  }`}
+                                />
+                                {moduleId === 'bank-accounts' && f.key === 'branch_name' && row._branch_auto_detected && (
+                                  <div className="text-[10px] text-emerald-700 mt-0.5">Auto-detected from IFSC</div>
+                                )}
+                              </td>
+                            ))}
+                            <td className="px-2.5 py-1.5 align-top text-[11px] min-w-[210px]">
+                              {rowStatus ? (
+                                <div className="space-y-1">
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                      rowStatus === 'NEW_VALID'
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : rowStatus === 'EXISTING_DUPLICATE'
+                                        ? 'bg-blue-100 text-blue-800'
+                                        : rowStatus === 'MANUAL_REVIEW'
+                                        ? 'bg-amber-100 text-amber-900'
+                                        : 'bg-red-100 text-red-800'
+                                    }`}
+                                  >
+                                    {rowStatus === 'MANUAL_REVIEW' && <AlertTriangle className="w-3 h-3" />}
+                                    {row._status_label || rowStatus}
+                                  </span>
+                                  <div className="text-slate-600 leading-snug">{row._reason || row._note || ''}</div>
+                                </div>
+                              ) : (
+                                <span className="text-slate-500">{row._note || 'Ready'}</span>
+                              )}
+                            </td>
+                            <td className="px-2 py-1.5 align-top">
+                              <button
+                                type="button"
+                                onClick={() => removeRow(row._rowId)}
+                                className="p-1 text-slate-400 hover:text-red-600 rounded"
+                                aria-label="Remove row"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
 
-                {/* Action Footer */}
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200">
+                {/* Sticky Action Footer */}
+                <div className="sticky bottom-0 bg-white flex flex-wrap items-center justify-between gap-3 pt-3 pb-1 border-t border-slate-200">
                   <div className="text-[11px] text-slate-500">
-                    {meta?.can_commit && meta.commit_kind === 'table'
-                      ? 'Only checked rows will be saved. Existing records are never deleted or overwritten.'
-                      : 'This module supports previewing & exporting extracted PDF/JPG/Excel data directly.'}
+                    {canCommitData
+                      ? moduleId === 'bank-accounts'
+                        ? 'Strict INSERT-only mode: only New Valid accounts are added. Existing duplicates, manual review conflicts, and invalid rows are safely skipped.'
+                        : 'Only checked rows will be saved to the database. Existing records are never deleted or overwritten.'
+                      : 'Sign in as Admin or authorized Manager to save imported rows.'}
                   </div>
                   <div className="flex items-center gap-2">
                     <button
@@ -773,22 +1349,24 @@ export function UniversalImportExportBar({
                     >
                       Close
                     </button>
-                    {meta?.can_commit && meta.commit_kind === 'table' && (
+                    {canCommitData && (
                       <button
                         type="button"
-                        disabled={selectedRowCount === 0 || committing}
+                        disabled={(moduleId !== 'bank-accounts' ? selectedRowCount === 0 : rows.length === 0) || committing}
                         onClick={handleCommitRows}
-                        className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md disabled:opacity-50"
+                        className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md disabled:opacity-50 shadow-xs"
                       >
                         {committing ? (
                           <>
                             <Loader2 className="w-4 h-4 animate-spin" />
-                            Saving...
+                            Saving Imported Data...
                           </>
                         ) : (
                           <>
-                            <CheckCircle2 className="w-4 h-4" />
-                            Import Selected ({selectedRowCount}) into {moduleLabel}
+                            <Save className="w-4 h-4" />
+                            {moduleId === 'bank-accounts'
+                              ? `Save Valid New Accounts (${selectedRowCount})`
+                              : `Save Imported Data (${selectedRowCount})`}
                           </>
                         )}
                       </button>

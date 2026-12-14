@@ -56,6 +56,7 @@ import {
   getGoogleDriveConnectedEmail,
 } from '../lib/firebase';
 import { exportPayslipPDF, formatBytes, formatINR, TODAY_ISO } from '../lib/exportUtils';
+import { isValidClientIfsc, lookupIfscClient } from '../lib/ifscLookup';
 import {
   EmptyState,
   FileInputWithRemove,
@@ -1442,12 +1443,24 @@ export function StaffPortalModule({ user }: { user: AuthUser }) {
                 required
                 maxLength={11}
                 value={bankReqForm.ifsc_code}
-                onChange={(e) =>
-                  setBankReqForm({
-                    ...bankReqForm,
-                    ifsc_code: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''),
-                  })
-                }
+                onChange={(e) => {
+                  const clean = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 11);
+                  setBankReqForm((prev) => ({ ...prev, ifsc_code: clean }));
+                  if (isValidClientIfsc(clean)) {
+                    void lookupIfscClient(clean).then((info) => {
+                      if (!info || info.ifsc_code !== clean) return;
+                      setBankReqForm((prev) =>
+                        prev.ifsc_code === clean
+                          ? {
+                              ...prev,
+                              branch_name: info.branch_name || prev.branch_name,
+                              bank_name: prev.bank_name.trim() || info.bank_name,
+                            }
+                          : prev
+                      );
+                    });
+                  }
+                }}
                 placeholder="e.g. SBIN0001234"
                 className={`${inputCls} font-mono uppercase`}
               />
@@ -1459,6 +1472,7 @@ export function StaffPortalModule({ user }: { user: AuthUser }) {
                 required
                 value={bankReqForm.branch_name}
                 onChange={(e) => setBankReqForm({ ...bankReqForm, branch_name: e.target.value })}
+                placeholder="Auto-filled from IFSC or type manually"
                 className={inputCls}
               />
             </div>
@@ -5034,7 +5048,7 @@ export function OwnerProfileModal({
             {!mfaEnabled && !mfaSetupSecret && (
               <div className="space-y-2">
                 <p className="text-[11px] text-slate-500">
-                  Protect Admin login at <code className="font-mono">/gk-admin-access</code> with Google Authenticator, Microsoft Authenticator, or Authy. You must verify a live 6-digit code before activation.
+                  Protect the restricted Admin Login (<code className="font-mono">/gk-admin-access</code>) with Google Authenticator, Microsoft Authenticator, or Authy. You must verify a live 6-digit code before activation.
                 </p>
                 <button
                   type="button"

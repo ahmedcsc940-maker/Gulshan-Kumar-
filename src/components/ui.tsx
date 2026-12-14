@@ -13,7 +13,7 @@ import {
   Table2,
   Check,
 } from 'lucide-react';
-import { getReportCompanyHeader, type ExportFormat } from '../lib/exportUtils';
+import { getReportCompanyHeader, type ExportFormat } from '../lib/reportHeader';
 
 export function SectionHeader({
   title,

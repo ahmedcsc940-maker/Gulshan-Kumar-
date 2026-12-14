@@ -791,8 +791,31 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
       return a.person_name.localeCompare(b.person_name);
     });
 
+    // Load active multi-device punching machine registry health (honest status, never fabricates attendance)
+    const registeredDevices = db
+      .prepare(
+        `SELECT id, device_code, device_name, device_serial, protocol, connection_status, last_heartbeat_at, last_sync_at, last_error
+         FROM biometric_devices WHERE is_active = 1 ORDER BY id ASC`
+      )
+      .all() as Array<{
+      id: number;
+      device_code: string;
+      device_name: string;
+      device_serial: string;
+      protocol: string;
+      connection_status: string;
+      last_heartbeat_at: string;
+      last_sync_at: string;
+      last_error: string;
+    }>;
+    const onlineDeviceCount = registeredDevices.filter((d) => d.connection_status === 'online').length;
+    const offlineOrErrorDevices = registeredDevices.filter(
+      (d) => d.connection_status === 'offline' || d.connection_status === 'error'
+    );
+
     // Determine honest sync status
-    const hasDeviceCredentials = Boolean(deviceCfg?.corporate_id && deviceCfg?.api_username);
+    const hasDeviceCredentials =
+      Boolean(deviceCfg?.corporate_id && deviceCfg?.api_username) || registeredDevices.length > 0;
     const hasMachineOrImportDataForDate =
       machinePunchEventCount > 0 || importedPunchEventCount > 0 || Boolean(latestSyncForDate);
 
@@ -803,13 +826,18 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
       syncStatus = 'synced';
       syncMessage =
         machinePunchEventCount > 0
-          ? 'Biometric punching data synced'
+          ? offlineOrErrorDevices.length > 0
+            ? `Biometric punching data synced (${offlineOrErrorDevices.length} registered machine(s) currently offline/error)`
+            : 'Biometric punching data synced'
           : importedPunchEventCount > 0
           ? 'Imported biometric punching data available'
           : 'Biometric sync completed for this date (0 machine punches recorded)';
-    } else if (deviceCfg?.connection_status === 'error') {
+    } else if (deviceCfg?.connection_status === 'error' || offlineOrErrorDevices.length > 0) {
       syncStatus = 'disconnected';
-      syncMessage = 'Punching data not synced — Biometric machine is disconnected or reported an error.';
+      const firstErr = offlineOrErrorDevices[0]?.last_error || deviceCfg?.last_error || '';
+      syncMessage = firstErr
+        ? `Punching machine offline / disconnected — ${firstErr.slice(0, 140)}`
+        : 'Punching data not synced — Biometric machine is offline or disconnected.';
     } else if (!hasDeviceCredentials || deviceCfg?.connection_status === 'not_configured') {
       syncStatus = 'not_synced';
       syncMessage = 'Punching data not synced — Biometric machine is not configured or connected yet.';
@@ -851,7 +879,13 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
       absentNote = 'Day in progress — workers may still punch in.';
     }
 
-    const lastDataSyncRaw = latestSyncForDate?.completed_at || deviceCfg?.last_sync_at || latestAnySync?.completed_at || null;
+    const latestDeviceSyncRaw = registeredDevices
+      .map((d) => d.last_sync_at || d.last_heartbeat_at)
+      .filter(Boolean)
+      .sort()
+      .pop();
+    const lastDataSyncRaw =
+      latestSyncForDate?.completed_at || latestDeviceSyncRaw || deviceCfg?.last_sync_at || latestAnySync?.completed_at || null;
 
     // Scoped filter options for UI dropdowns
     const scopedLocations = locationsRows.filter((l) => isAdmin || allowedLocationIds === null || allowedLocationIds.includes(l.id));
@@ -875,11 +909,19 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
       sync_status: syncStatus,
       sync_message: syncMessage,
       device_status: {
-        device_model: deviceCfg?.device_model || 'ZK902',
-        device_serial: deviceCfg?.device_serial || '',
-        connection_status: deviceCfg?.connection_status || 'not_configured',
+        device_model: registeredDevices[0]?.device_name || deviceCfg?.device_model || 'ZK902',
+        device_serial: registeredDevices[0]?.device_serial || deviceCfg?.device_serial || '',
+        connection_status:
+          onlineDeviceCount > 0
+            ? 'connected'
+            : offlineOrErrorDevices.length > 0
+            ? 'error'
+            : deviceCfg?.connection_status || 'not_configured',
+        active_device_count: registeredDevices.length,
+        online_device_count: onlineDeviceCount,
+        offline_device_count: offlineOrErrorDevices.length,
         last_sync_at_ist: formatUtcOrLocalTimestampToIst(lastDataSyncRaw),
-        last_error: deviceCfg?.last_error || '',
+        last_error: offlineOrErrorDevices[0]?.last_error || deviceCfg?.last_error || '',
       },
       summary: {
         unique_workers_punched: uniqueWorkersPunched,

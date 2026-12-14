@@ -95,14 +95,11 @@ interface CommitResponse {
 
 const UNIT_OPTIONS = ['Litre', 'KG', 'Piece', 'Nos', 'Drum', 'Bag', 'Box', 'Set', 'Metre', 'Sqm', 'MT', 'Roll'];
 const CATEGORY_OPTIONS = [
-  'Paints & Primers',
-  'Thinner & Solvents',
-  'Abrasives & Grit',
-  'Scaffolding',
-  'PPE & Safety',
-  'Tools & Consumables',
-  'Hardware',
-  'General',
+  'PAINTING MATERIAL',
+  'SCAFFOLDING MATERIAL',
+  'SAFETY ITEMS',
+  'SURFACE PREPARATION ITEMS',
+  'OTHER MATERIALS',
 ];
 
 export function MaterialInvoiceAutoImportModal({

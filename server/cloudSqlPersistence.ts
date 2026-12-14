@@ -111,9 +111,13 @@ function verifySqliteBuffer(buf: Buffer): {
   }
 }
 
-function applyVerifiedSqliteSnapshotInPlace(tmpPath: string): string[] {
+function applyVerifiedSqliteSnapshotInPlace(
+  tmpPath: string,
+  options: { preserveActiveSessions?: boolean } = {}
+): string[] {
   const srcDb = new Database(tmpPath, { readonly: true });
   const restoredTables: string[] = [];
+  const preserveActiveSessions = Boolean(options.preserveActiveSessions);
   try {
     const destTables = new Set(
       (
@@ -133,6 +137,23 @@ function applyVerifiedSqliteSnapshotInPlace(tmpPath: string): string[] {
     db.pragma('foreign_keys = OFF');
     try {
       db.transaction(() => {
+        const activeLocalSessions =
+          preserveActiveSessions && destTables.has('sessions')
+            ? (db
+                .prepare(
+                  `SELECT token_hash, user_id, role, expires_at, created_at
+                   FROM sessions
+                   WHERE expires_at > ?`
+                )
+                .all(new Date().toISOString()) as Array<{
+                token_hash: string;
+                user_id: number;
+                role: string;
+                expires_at: string;
+                created_at: string;
+              }>)
+            : [];
+
         for (const table of ALL_SYNC_TABLES) {
           if (!destTables.has(table) || !srcTables.has(table)) continue;
           const destCols = new Set(
@@ -157,6 +178,17 @@ function applyVerifiedSqliteSnapshotInPlace(tmpPath: string): string[] {
             }
           }
           restoredTables.push(table);
+        }
+
+        // Preserve any active sessions created on this instance while startup hydration finished in the background
+        if (activeLocalSessions.length > 0) {
+          const restoreSessStmt = db.prepare(
+            `INSERT OR IGNORE INTO sessions (token_hash, user_id, role, expires_at, created_at)
+             VALUES (?, ?, ?, ?, ?)`
+          );
+          for (const s of activeLocalSessions) {
+            restoreSessStmt.run(s.token_hash, s.user_id, s.role, s.expires_at, s.created_at);
+          }
         }
       })();
     } finally {
@@ -634,7 +666,9 @@ export async function ensureContainerHydratedFromCloudSql(): Promise<{
       const verified = verifySqliteBuffer(buf);
       let restoredTables: string[] = [];
       try {
-        restoredTables = applyVerifiedSqliteSnapshotInPlace(verified.tmpPath);
+        restoredTables = applyVerifiedSqliteSnapshotInPlace(verified.tmpPath, {
+          preserveActiveSessions: true,
+        });
       } finally {
         try {
           if (fs.existsSync(verified.tmpPath)) fs.unlinkSync(verified.tmpPath);
@@ -662,6 +696,28 @@ export async function ensureContainerHydratedFromCloudSql(): Promise<{
       hydrationPromise = null;
     }
   })();
+
+  const hasLocalAdmin = (() => {
+    try {
+      const row = db
+        .prepare(`SELECT 1 as ok FROM users WHERE role = 'admin' AND is_active = 1 LIMIT 1`)
+        .get() as { ok?: number } | undefined;
+      return Boolean(row?.ok);
+    } catch {
+      return false;
+    }
+  })();
+
+  if (hasLocalAdmin) {
+    // Do not stall Admin Login behind a slow cold-start Cloud SQL connection; finish hydration in background if > 350ms
+    const timeoutResult = new Promise<{ status: string; restoredTables: number; restoredFiles: number }>((resolve) => {
+      const t = setTimeout(() => {
+        resolve({ status: 'background-hydrating', restoredTables: 0, restoredFiles: 0 });
+      }, 350);
+      t.unref?.();
+    });
+    return Promise.race([hydrationPromise, timeoutResult]);
+  }
 
   return hydrationPromise;
 }

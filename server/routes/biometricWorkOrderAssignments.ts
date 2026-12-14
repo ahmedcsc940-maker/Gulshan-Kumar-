@@ -7,6 +7,14 @@ import {
   getDeviceConfigRow,
   postCalculatedToAttendanceRegister,
 } from './biometricAttendance.ts';
+import {
+  evaluateWorkerDuplicateAgainstDb,
+  normalizeWorkerDob,
+  upsertWorkerDuplicateReview,
+  type DuplicateCheckStatus,
+  type DuplicateWarningLabel,
+  type DuplicateWorkerMatch,
+} from '../workerDuplicateDetector.ts';
 
 export const biometricWorkOrderAssignmentsRouter = Router();
 
@@ -1835,8 +1843,10 @@ function saveSingleMachineWorkerToManpower(input: {
   work_type?: string;
   daily_wage?: number;
   mobile?: string;
+  date_of_birth?: string;
   joining_date?: string;
   remarks?: string;
+  confirm_duplicate_review?: boolean;
   actorId: number;
   actorName: string;
 }):
@@ -1850,7 +1860,15 @@ function saveSingleMachineWorkerToManpower(input: {
       location_id: number;
       work_order_number: string;
     }
-  | { ok: false; status: number; error: string } {
+  | {
+      ok: false;
+      status: number;
+      error: string;
+      duplicate_status?: DuplicateCheckStatus;
+      warning_label?: DuplicateWarningLabel | null;
+      duplicate_matches?: DuplicateWorkerMatch[];
+      requires_confirmation?: boolean;
+    } {
   const empCode = String(input.device_emp_code || '').trim().slice(0, 64);
   const cleanName = String(input.name || '').trim().replace(/\s+/g, ' ').slice(0, 120);
   const contractId = Number(input.contract_id);
@@ -1916,18 +1934,39 @@ function saveSingleMachineWorkerToManpower(input: {
   const workType = String(input.work_type || 'General').trim().slice(0, 60);
   const dailyWage = Math.max(0, Number(input.daily_wage) || 0);
   const mobile = String(input.mobile || '').trim().slice(0, 20);
+  const dateOfBirth = normalizeWorkerDob(input.date_of_birth);
   const nowIso = new Date().toISOString();
+
+  // Smart duplicate check (Name + DOB + Mobile). Same name with different DOB & mobile is allowed without warning.
+  const dupEval = evaluateWorkerDuplicateAgainstDb({
+    name: cleanName,
+    date_of_birth: dateOfBirth,
+    mobile,
+  });
+  if (dupEval.status !== 'NONE' && !input.confirm_duplicate_review) {
+    const top = dupEval.matches[0];
+    return {
+      ok: false,
+      status: 409,
+      error: `${dupEval.warning_label}: ${top?.reason || 'Matching worker details found'} (${top?.name} ${top?.staff_code || `#${top?.worker_id}`}).`,
+      duplicate_status: dupEval.status,
+      warning_label: dupEval.warning_label,
+      duplicate_matches: dupEval.matches,
+      requires_confirmation: true,
+    };
+  }
 
   const newWorkerId = db.transaction(() => {
     const insertRes = db
       .prepare(
         `INSERT INTO workers
-         (staff_code, name, designation, skill_category, mobile, daily_wage, location_id, contract_id, work_type, joining_date, is_active, created_by, updated_by)
-         VALUES (?, ?, ?, 'Unskilled', ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+         (staff_code, name, date_of_birth, designation, skill_category, mobile, daily_wage, location_id, contract_id, work_type, joining_date, is_active, created_by, updated_by)
+         VALUES (?, ?, ?, ?, 'Unskilled', ?, ?, ?, ?, ?, ?, 1, ?, ?)`
       )
       .run(
         staffCode,
         cleanName,
+        dateOfBirth,
         designation,
         mobile,
         dailyWage,
@@ -1940,6 +1979,19 @@ function saveSingleMachineWorkerToManpower(input: {
       );
 
     const workerId = Number(insertRes.lastInsertRowid);
+    if (dupEval.status !== 'NONE' && dupEval.matches.length > 0) {
+      for (const m of dupEval.matches) {
+        upsertWorkerDuplicateReview({
+          worker_a_id: workerId,
+          worker_b_id: m.worker_id,
+          match_type: m.match_type,
+          match_reason: m.reason,
+          review_status: 'Pending',
+          review_notes: `Saved from biometric machine (${empCode}) by ${input.actorName} after review confirmation (${m.reason})`,
+          reviewer: null,
+        });
+      }
+    }
 
     db.prepare(
       `INSERT INTO biometric_employee_mappings
@@ -2040,14 +2092,26 @@ biometricWorkOrderAssignmentsRouter.post(
       work_type: b.work_type ? String(b.work_type) : undefined,
       daily_wage: b.daily_wage !== undefined ? Number(b.daily_wage) : 0,
       mobile: b.mobile ? String(b.mobile) : '',
+      date_of_birth: b.date_of_birth ? String(b.date_of_birth) : '',
       joining_date: b.joining_date ? String(b.joining_date) : undefined,
       remarks: b.remarks ? String(b.remarks) : undefined,
+      confirm_duplicate_review: Boolean(b.confirm_duplicate_review),
       actorId: req.user!.id,
       actorName,
     });
 
     if (!result.ok) {
-      res.status(result.status).json({ error: result.error });
+      res.status(result.status).json({
+        error: result.error,
+        ...(result.duplicate_status
+          ? {
+              duplicate_status: result.duplicate_status,
+              warning_label: result.warning_label,
+              duplicate_matches: result.duplicate_matches,
+              requires_confirmation: result.requires_confirmation,
+            }
+          : {}),
+      });
       return;
     }
 
@@ -2106,6 +2170,8 @@ biometricWorkOrderAssignmentsRouter.post(
         work_type: item.work_type ? String(item.work_type) : defaultWorkType,
         daily_wage: item.daily_wage !== undefined ? Number(item.daily_wage) : defaultDailyWage,
         mobile: item.mobile ? String(item.mobile) : '',
+        date_of_birth: item.date_of_birth ? String(item.date_of_birth) : '',
+        confirm_duplicate_review: Boolean(item.confirm_duplicate_review) || Boolean(b.confirm_duplicate_review),
         actorId: req.user!.id,
         actorName,
       });

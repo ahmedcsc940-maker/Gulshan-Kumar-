@@ -69,6 +69,8 @@ export const ALLOWED_EXTENSIONS: Record<string, string[]> = {
     '.rtf',
   ],
   material_doc: ['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.xls', '.xlsx', '.csv'],
+  material_letterhead: ['.pdf', '.jpg', '.jpeg', '.png'],
+  material_application_pdf: ['.pdf'],
   accommodation_receipt: ['.pdf', '.jpg', '.jpeg', '.png', '.webp'],
   office_doc: ['.xlsx', '.xls', '.docx', '.doc'],
 };
@@ -307,6 +309,8 @@ export function resolveAuthorizedFile(
   } else if (user.role === 'manager') {
     if (record.module === 'iocl_template' && !record.location_id) {
       // Shared approved IOCL templates are accessible to Staff
+    } else if (record.module === 'material_letterhead') {
+      // Uploaded company letterheads are reusable by authorized Admin / Managers / Supervisors
     } else if (record.module === 'email_attachment') {
       if (record.uploaded_by !== user.id) {
         const userEmail = (user.email || '').trim().toLowerCase();

@@ -118,6 +118,7 @@ let status: CloudSyncStatus = {
 const listeners = new Set<(s: CloudSyncStatus) => void>();
 let firestoreQuotaPaused = false;
 let initialStartupCheckDone = false;
+let adminSessionActive = false;
 let hydratedCallback: ((mergedCount: number, source: string) => void) | null = null;
 let autoPersistTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingIncludeFiles = false;
@@ -129,6 +130,14 @@ let activeHydrationPromise: Promise<{
 }> | null = null;
 let activeSavePromise: Promise<{ syncedCount: number; totalServerRecords: number }> | null = null;
 const uploadedFileChunkIds = new Set<string>();
+
+export function setCloudSyncAdminSessionActive(active: boolean): void {
+  adminSessionActive = active;
+}
+
+function hasAdminApiAuth(): boolean {
+  return Boolean(getAuthToken() || adminSessionActive);
+}
 
 export function isFirestoreQuotaError(err: unknown): boolean {
   const code =
@@ -363,11 +372,11 @@ async function fetchServerSyncStatus(user?: FirebaseUser | null): Promise<Server
         const idToken = await user.getIdToken();
         headers['X-Firebase-Id-Token'] = idToken;
       } catch {
-        // fallback to cmdToken
+        // fallback to cmdToken/cookie
       }
     }
-    if (!headers['Authorization'] && !headers['X-Firebase-Id-Token']) return null;
-    const res = await fetch('/api/sync/status', { headers, cache: 'no-store' });
+    if (!headers['Authorization'] && !headers['X-Firebase-Id-Token'] && !adminSessionActive) return null;
+    const res = await fetch('/api/sync/status', { headers, credentials: 'include', cache: 'no-store' });
     if (!res.ok) return null;
     return (await res.json()) as ServerSyncStatusResponse;
   } catch {
@@ -387,10 +396,11 @@ async function markServerSynced(revision: string, source: string, user?: Firebas
         // ignore
       }
     }
-    if (!headers['Authorization'] && !headers['X-Firebase-Id-Token']) return;
+    if (!headers['Authorization'] && !headers['X-Firebase-Id-Token'] && !adminSessionActive) return;
     await fetch('/api/sync/mark-synced', {
       method: 'POST',
       headers,
+      credentials: 'include',
       body: JSON.stringify({ revision, source }),
     });
   } catch {
@@ -522,9 +532,12 @@ async function upsertSyncMetaDoc(params: {
   }
 }
 
-async function syncUploadedFilesToCloud(user: FirebaseUser, cmdToken: string): Promise<void> {
+async function syncUploadedFilesToCloud(user: FirebaseUser, cmdToken?: string | null): Promise<void> {
+  const headers: Record<string, string> = {};
+  if (cmdToken) headers['Authorization'] = `Bearer ${cmdToken}`;
   const res = await fetch('/api/sync/files-export', {
-    headers: { Authorization: `Bearer ${cmdToken}` },
+    headers,
+    credentials: 'include',
     cache: 'no-store',
   });
   if (!res.ok) return;
@@ -695,7 +708,7 @@ export async function saveLiveCloudSnapshot(opts?: { includeFiles?: boolean }): 
 
   activeSavePromise = (async () => {
     const cmdToken = getAuthToken();
-    if (!cmdToken) {
+    if (!hasAdminApiAuth()) {
       return { syncedCount: 0, totalServerRecords: status.cloudRecordCount };
     }
 
@@ -715,8 +728,11 @@ export async function saveLiveCloudSnapshot(opts?: { includeFiles?: boolean }): 
     emit({ syncing: true, saveState: 'saving', saveLabel: 'Saving to Cloud...', lastError: '' });
 
     try {
+      const exportHeaders: Record<string, string> = {};
+      if (cmdToken) exportHeaders['Authorization'] = `Bearer ${cmdToken}`;
       const res = await fetch('/api/sync/export', {
-        headers: { Authorization: `Bearer ${cmdToken}` },
+        headers: exportHeaders,
+        credentials: 'include',
         cache: 'no-store',
       });
       if (!res.ok) {
@@ -857,8 +873,7 @@ export function notifyMutationConfirmed(apiPath: string): void {
     pendingIncludeFiles = false;
     // Wait if cold-start hydration is currently restoring data so we never overwrite newer cloud data
     if (activeHydrationPromise) return;
-    const cmdToken = getAuthToken();
-    if (!cmdToken) return;
+    if (!hasAdminApiAuth()) return;
     void saveLiveCloudSnapshot({ includeFiles });
   }, 3000);
 }
@@ -958,6 +973,7 @@ export async function hydrateServerFromCloud(opts?: { force?: boolean }): Promis
           const res = await fetch('/api/sync/hydrate', {
             method: 'POST',
             headers,
+            credentials: 'include',
             body: JSON.stringify({
               records,
               files,
@@ -977,9 +993,9 @@ export async function hydrateServerFromCloud(opts?: { force?: boolean }): Promis
         }
 
         // If local SQLite had newer records or live_snapshot didn't exist yet, push them to Permanent Cloud
-        if (cmdToken && (!cloudRevision || (serverStatus && serverStatus.totalRecordCount > records.length))) {
+        if (hasAdminApiAuth() && (!cloudRevision || (serverStatus && serverStatus.totalRecordCount > records.length))) {
           await saveLiveCloudSnapshot({ includeFiles: true });
-        } else if (cmdToken) {
+        } else if (hasAdminApiAuth()) {
           // Keep Browser Safety Vault in sync with restored data
           await saveLocalVaultSnapshot(cmdToken, { revision: cloudRevision || new Date().toISOString() }).catch(() => {});
         }
@@ -1024,7 +1040,7 @@ export async function hydrateServerFromCloud(opts?: { force?: boolean }): Promis
     }
 
     // Path B: Browser IndexedDB Safety Vault fallback (works even without Google sign-in or if Firestore quota paused!)
-    if (cmdToken) {
+    if (hasAdminApiAuth()) {
       const vaultRes = await autoRecoverFromLocalVaultIfNeeded(cmdToken);
       if (vaultRes.recovered) {
         const banner = `Server restart detected — automatically restored ${vaultRes.mergedCount} saved record(s)${vaultRes.restoredFilesCount > 0 ? ` & ${vaultRes.restoredFilesCount} document(s)` : ''} from Browser Safety Vault.`;
@@ -1066,12 +1082,15 @@ export async function createDailyCloudBackup(customLabel?: string): Promise<Dail
   if (!user || !user.emailVerified) {
     throw new Error('Google Cloud sign-in is required to create a permanent daily cloud backup.');
   }
-  if (!cmdToken) {
+  if (!hasAdminApiAuth()) {
     throw new Error('Admin CMD session is required to export database records.');
   }
 
+  const exportHeaders: Record<string, string> = {};
+  if (cmdToken) exportHeaders['Authorization'] = `Bearer ${cmdToken}`;
   const res = await fetch('/api/sync/export', {
-    headers: { Authorization: `Bearer ${cmdToken}` },
+    headers: exportHeaders,
+    credentials: 'include',
     cache: 'no-store',
   });
   if (!res.ok) {
@@ -1212,19 +1231,19 @@ export async function restoreDailyCloudBackup(
   if (!user || !user.emailVerified) {
     throw new Error('Google Cloud sign-in is required to restore a cloud backup.');
   }
-  if (!cmdToken) {
+  if (!hasAdminApiAuth()) {
     throw new Error('Admin CMD session is required.');
   }
 
   const allRecords = await readShardsFromBackupDoc(user, backupIdOrDate);
   const allFiles = await readCloudFileChunks(user).catch(() => []);
 
+  const restoreHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (cmdToken) restoreHeaders['Authorization'] = `Bearer ${cmdToken}`;
   const res = await fetch('/api/sync/restore-cloud-backup', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${cmdToken}`,
-    },
+    headers: restoreHeaders,
+    credentials: 'include',
     body: JSON.stringify({
       backupDate: backupIdOrDate,
       confirmation,
@@ -1261,7 +1280,7 @@ export async function connectGoogleCloudAndSync(): Promise<{
   firestoreQuotaPaused = false;
   const signedIn = await signInWithGoogleCloud();
   const res = await hydrateServerFromCloud({ force: true });
-  if (getAuthToken()) {
+  if (hasAdminApiAuth()) {
     await saveLiveCloudSnapshot({ includeFiles: true });
     await ensureTodayDailyCloudBackup();
   }
@@ -1288,7 +1307,7 @@ export async function switchGoogleCloudAccount(): Promise<{
   const signedIn = await signInWithGoogleCloud();
   const hydrated = await hydrateServerFromCloud({ force: true });
   let syncedCount = 0;
-  if (getAuthToken()) {
+  if (hasAdminApiAuth()) {
     const pushed = await saveLiveCloudSnapshot({ includeFiles: true });
     syncedCount = pushed.syncedCount;
     await createDailyCloudBackup(`Account Switched Backup (${new Date().toISOString().slice(0, 10)})`).catch(() => {});

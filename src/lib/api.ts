@@ -143,6 +143,28 @@ export interface AuthUser {
 
 // Keep auth token strictly in memory (never localStorage/sessionStorage)
 let memoryToken: string | null = null;
+const sessionExpiredListeners = new Set<() => void>();
+let lastSessionExpiredNotifyMs = 0;
+
+export function subscribeSessionExpired(listener: () => void): () => void {
+  sessionExpiredListeners.add(listener);
+  return () => {
+    sessionExpiredListeners.delete(listener);
+  };
+}
+
+function notifySessionExpired(): void {
+  const now = Date.now();
+  if (now - lastSessionExpiredNotifyMs < 3000) return;
+  lastSessionExpiredNotifyMs = now;
+  for (const fn of sessionExpiredListeners) {
+    try {
+      fn();
+    } catch {
+      // keep listeners isolated
+    }
+  }
+}
 
 // Active Work Order workspace context (synchronized by WorkOrderProvider)
 export interface GlobalActiveWorkOrderRef {
@@ -360,6 +382,7 @@ export async function apiFetch<T = unknown>(
     allowOfflineQueue?: boolean;
     extraHeaders?: Record<string, string>;
     skipActiveWorkOrder?: boolean;
+    timeoutMs?: number;
   } = {}
 ): Promise<T> {
   const method = (options.method || 'GET').toUpperCase();
@@ -436,19 +459,37 @@ export async function apiFetch<T = unknown>(
 
   const executeRequest = async (): Promise<T> => {
     let res: Response;
+    const timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : 25000;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutHandle =
+      controller && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
       res = await fetch(path, {
         method,
         headers,
         body,
         cache: 'no-store',
+        credentials: 'include',
+        ...(controller ? { signal: controller.signal } : {}),
       });
     } catch (networkErr: unknown) {
-      if (canQueueOffline && idempotencyKey) {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      const isTimeout =
+        (networkErr instanceof DOMException && networkErr.name === 'AbortError') ||
+        (networkErr instanceof Error && networkErr.name === 'AbortError');
+      if (!isTimeout && canQueueOffline && idempotencyKey) {
         await enqueueOfflineMutation(path, method, options.body, idempotencyKey);
         return { ok: true, queued_offline: true } as T;
       }
-      const msg = networkErr instanceof Error ? networkErr.message : 'Network connection failed';
+      const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      const rawNetMsg = networkErr instanceof Error ? networkErr.message : '';
+      const msg = isTimeout
+        ? `Request timed out after ${Math.round(timeoutMs / 1000)}s. Please check your connection and try again.`
+        : isOffline
+        ? 'You appear to be offline. Please check your internet connection and try again.'
+        : /failed to fetch|networkerror|load failed/i.test(rawNetMsg)
+        ? 'Unable to reach the server right now. Please check your connection and try again.'
+        : rawNetMsg || 'Network connection failed. Please try again.';
       if (tracked && !isFormData) {
         lastFailedMutation = {
           path,
@@ -459,16 +500,27 @@ export async function apiFetch<T = unknown>(
         };
       }
       if (tracked) markMutationFailed(msg);
-      throw new Error(msg);
+      const netErrObj = new Error(msg) as Error & { status?: number; code?: string };
+      netErrObj.code = isTimeout ? 'TIMEOUT' : isOffline ? 'OFFLINE' : 'NETWORK_ERROR';
+      throw netErrObj;
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
     }
 
     if (!res.ok) {
-      let errMsg = `Request failed (${res.status})`;
+      let errMsg =
+        res.status === 503
+          ? 'Database or server is temporarily unavailable. Please wait a moment and try again.'
+          : res.status >= 500
+          ? 'Server encountered an unexpected error. Please try again in a moment.'
+          : `Request failed (${res.status})`;
       let errPayload: unknown = undefined;
+      let errCode: string | undefined = undefined;
       try {
         const data = await res.json();
         errPayload = data;
-        if (data && typeof data.error === 'string') errMsg = data.error;
+        if (data && typeof data.error === 'string' && data.error.trim()) errMsg = data.error;
+        if (data && typeof data.code === 'string' && data.code.trim()) errCode = data.code;
       } catch {
         // Ignore JSON parse errors on error response
       }
@@ -482,9 +534,17 @@ export async function apiFetch<T = unknown>(
           extraHeaders: options.extraHeaders,
         };
       }
+      if (
+        res.status === 401 &&
+        !path.startsWith('/api/auth/') &&
+        !path.startsWith('/api/public/')
+      ) {
+        notifySessionExpired();
+      }
       if (tracked) markMutationFailed(errMsg);
-      const errObj = new Error(errMsg) as Error & { status?: number; payload?: unknown };
+      const errObj = new Error(errMsg) as Error & { status?: number; code?: string; payload?: unknown };
       errObj.status = res.status;
+      errObj.code = errCode;
       errObj.payload = errPayload;
       throw errObj;
     }
@@ -533,7 +593,7 @@ export async function downloadPrivateFile(
   if (includeArchived) params.set('archived', '1');
   const qs = params.toString();
   const url = `/api/files/${encodeURIComponent(fileId)}${qs ? `?${qs}` : ''}`;
-  const res = await fetch(url, { headers });
+  const res = await fetch(url, { headers, credentials: 'include' });
   if (!res.ok) {
     let msg = 'Could not access private file';
     try {
@@ -566,7 +626,7 @@ export async function fetchPrivateFileArrayBuffer(fileId: string): Promise<Array
   if (memoryToken) {
     headers['Authorization'] = `Bearer ${memoryToken}`;
   }
-  const res = await fetch(`/api/files/${encodeURIComponent(fileId)}`, { headers });
+  const res = await fetch(`/api/files/${encodeURIComponent(fileId)}`, { headers, credentials: 'include' });
   if (!res.ok) {
     let msg = 'Could not load PDF file';
     try {
@@ -578,6 +638,39 @@ export async function fetchPrivateFileArrayBuffer(fileId: string): Promise<Array
     throw new Error(msg);
   }
   return res.arrayBuffer();
+}
+
+export async function apiFetchBlob(
+  url: string,
+  options: { method?: 'GET' | 'POST'; body?: unknown } = {}
+): Promise<{ blob: Blob; headers: Headers }> {
+  const headers: Record<string, string> = {};
+  if (memoryToken) {
+    headers['Authorization'] = `Bearer ${memoryToken}`;
+  }
+  const method = options.method || 'GET';
+  let bodyInit: BodyInit | undefined;
+  if (options.body !== undefined) {
+    if (options.body instanceof FormData) {
+      bodyInit = options.body;
+    } else {
+      headers['Content-Type'] = 'application/json';
+      bodyInit = JSON.stringify(options.body);
+    }
+  }
+  const res = await fetch(url, { method, headers, body: bodyInit, credentials: 'include' });
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.error) msg = String(data.error);
+    } catch {
+      // fallback
+    }
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  return { blob, headers: res.headers };
 }
 
 export async function softDeletePrivateFile(fileId: string, reason: string): Promise<void> {
@@ -592,7 +685,7 @@ export async function downloadBackupJson(): Promise<void> {
   if (memoryToken) {
     headers['Authorization'] = `Bearer ${memoryToken}`;
   }
-  const res = await fetch('/api/admin/backup', { headers });
+  const res = await fetch('/api/admin/backup', { headers, credentials: 'include' });
   if (!res.ok) {
     throw new Error('Failed to export database backup');
   }
@@ -612,7 +705,10 @@ export async function downloadAuthorizedBackup(filename: string): Promise<void> 
   if (memoryToken) {
     headers['Authorization'] = `Bearer ${memoryToken}`;
   }
-  const res = await fetch(`/api/admin/backups/${encodeURIComponent(filename)}/download`, { headers });
+  const res = await fetch(`/api/admin/backups/${encodeURIComponent(filename)}/download`, {
+    headers,
+    credentials: 'include',
+  });
   if (!res.ok) {
     let msg = 'Failed to download SQLite backup file';
     try {
@@ -639,7 +735,7 @@ export async function downloadFilesArchive(): Promise<void> {
   if (memoryToken) {
     headers['Authorization'] = `Bearer ${memoryToken}`;
   }
-  const res = await fetch('/api/admin/backups/files-archive', { headers });
+  const res = await fetch('/api/admin/backups/files-archive', { headers, credentials: 'include' });
   if (!res.ok) {
     throw new Error('Failed to export uploaded files archive');
   }

@@ -43,7 +43,7 @@ const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
 export const cloudSyncRouter = Router();
 
 const ALLOWED_TABLES_SET = new Set<string>(BACKUP_DATA_TABLES);
-const BOOTSTRAP_ADMIN_EMAILS = new Set<string>([
+export const BOOTSTRAP_ADMIN_EMAILS = new Set<string>([
   'siddiquealiahmed123@gmail.com',
   'ahmedcsc940@gmail.com',
 ]);
@@ -76,7 +76,7 @@ interface VerifiedFirebaseUser {
   emailVerified: boolean;
 }
 
-async function verifyFirebaseIdToken(rawToken: string): Promise<VerifiedFirebaseUser | null> {
+export async function verifyFirebaseIdToken(rawToken: string): Promise<VerifiedFirebaseUser | null> {
   try {
     const decoded = await adminAuth.verifyIdToken(rawToken);
     if (decoded && decoded.uid) {
@@ -140,7 +140,7 @@ async function verifyFirebaseIdToken(rawToken: string): Promise<VerifiedFirebase
   }
 }
 
-function isAuthorizedAdminEmail(email: string): boolean {
+export function isAuthorizedAdminEmail(email: string): boolean {
   const lower = email.trim().toLowerCase();
   if (!lower) return false;
   if (BOOTSTRAP_ADMIN_EMAILS.has(lower)) return true;
@@ -712,3 +712,44 @@ cloudSyncRouter.post(
     }
   }
 );
+
+// 6. Manual Save-Now commit endpoint (available to any authenticated user from the top Save button)
+cloudSyncRouter.post('/sync/save-now', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  try {
+    checkpointDatabase();
+    const summary = getDatabaseVerificationSummary(db);
+    const totalRecords = Object.values(summary.counts).reduce((a, b) => a + b, 0);
+    const savedAt = new Date().toISOString();
+    let cloudSynced = false;
+
+    if (user.role === 'admin') {
+      const liveSync = await persistNowToCloudSql({
+        snapshotType: 'live',
+        actorEmail: user.email,
+      }).catch(() => null);
+      cloudSynced = Boolean(liveSync?.ok);
+    } else {
+      scheduleCloudSqlPersist(user.email);
+    }
+
+    logActivity(
+      user,
+      'MANUAL_SAVE_COMMITTED',
+      'System',
+      user.id,
+      `Manual Save confirmed (${totalRecords} total records, cloudSynced=${cloudSynced})`
+    );
+
+    res.json({
+      ok: true,
+      savedAt,
+      totalRecords,
+      cloudSynced,
+      integrity: summary.integrity,
+    });
+  } catch (err: unknown) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Manual save failed' });
+  }
+});
+

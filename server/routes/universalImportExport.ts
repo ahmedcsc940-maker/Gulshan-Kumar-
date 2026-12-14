@@ -8,6 +8,7 @@ import {
   buildWorkOrderScopeSql,
   canAccessContract,
   getManagerLocationIds,
+  isSupervisorUser,
   logActivity,
   requireAuth,
   requireRole,
@@ -19,23 +20,48 @@ import { DEFAULT_GEMINI_MODEL, extractGeminiErrorDetails, getGeminiClient } from
 import { buildExpenseFingerprint } from '../expenseExtractor.ts';
 import { savePrivateFile } from '../fileStorage.ts';
 import {
-  encryptBankSecret,
-  extractAccountLast4,
-  hashBankAccountNumber,
-  isValidAccountNumber,
-  isValidIfscCode,
-  maskAccountNumber,
-  maskUpiId,
-  normalizeAccountNumber,
-  normalizeIfscCode,
-  normalizeUpiId,
-} from '../bankCrypto.ts';
+  compareWorkerIdentity,
+  evaluateWorkerDuplicateAgainstDb,
+  normalizeWorkerDob,
+  upsertWorkerDuplicateReview,
+} from '../workerDuplicateDetector.ts';
+import { commitBankAccountImportRows, previewBankAccountImportRows } from '../bankAccountImporter.ts';
 
 export const universalImportExportRouter = Router();
 universalImportExportRouter.use('/universal-io', requireAuth);
 
 const MAX_IMPORT_BYTES = 15 * 1024 * 1024;
 const ALLOWED_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.xlsx', '.xls', '.csv']);
+
+let universalImportedTableReady = false;
+function ensureUniversalImportedRecordsTable() {
+  if (universalImportedTableReady) return;
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS universal_imported_records (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      module_id TEXT NOT NULL,
+      module_label TEXT NOT NULL DEFAULT '',
+      location_id INTEGER,
+      contract_id INTEGER,
+      source_filename TEXT NOT NULL DEFAULT '',
+      source_type TEXT NOT NULL DEFAULT '',
+      record_date TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL DEFAULT '',
+      reference_no TEXT NOT NULL DEFAULT '',
+      description TEXT NOT NULL DEFAULT '',
+      amount_or_qty REAL NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT '',
+      row_json TEXT NOT NULL DEFAULT '{}',
+      row_fingerprint TEXT NOT NULL DEFAULT '',
+      imported_by INTEGER,
+      imported_by_name TEXT NOT NULL DEFAULT '',
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_uir_module_active ON universal_imported_records(module_id, is_deleted, created_at);
+  `);
+  universalImportedTableReady = true;
+}
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -168,6 +194,7 @@ const MODULE_SPECS: Record<string, ModuleIoSpec> = {
     needsLocation: true,
     fields: [
       { key: 'name', label: 'Worker Name', type: 'text', required: true, synonyms: ['name', 'worker name', 'employee name', 'staff name', 'labour name'], example: 'Ramesh Kumar' },
+      { key: 'date_of_birth', label: 'Date of Birth (YYYY-MM-DD)', type: 'date', synonyms: ['dob', 'date of birth', 'birth date', 'birthdate', 'd.o.b'], example: '1992-05-14' },
       { key: 'mobile', label: 'Mobile Number', type: 'text', synonyms: ['mobile', 'phone', 'contact', 'mobile no'], example: '9876543210' },
       { key: 'father_name', label: 'Father Name', type: 'text', synonyms: ['father', 'father name', 's/o'], example: 'Suresh Kumar' },
       { key: 'work_type', label: 'Work Type', type: 'text', synonyms: ['work type', 'trade', 'department', 'category'], example: 'Painting' },
@@ -176,7 +203,7 @@ const MODULE_SPECS: Record<string, ModuleIoSpec> = {
       { key: 'joining_date', label: 'Joining Date', type: 'date', synonyms: ['joining', 'joining date', 'doj', 'date'], example: '2026-12-01' },
       { key: 'gate_pass_number', label: 'Gate Pass No', type: 'text', synonyms: ['gate pass', 'pass no', 'gp no'], example: 'GP-2026-102' },
     ],
-    aiHint: 'Extract worker/labour roster rows with Name, Mobile, Father Name, Work Type (Painting/Scaffolding/Blasting/Helper), Designation, Daily Wage, Joining Date, and Gate Pass Number.',
+    aiHint: 'Extract worker/labour roster rows with Name, Date of Birth (DOB), Mobile, Father Name, Work Type (Painting/Scaffolding/Blasting/Helper), Designation, Daily Wage, Joining Date, and Gate Pass Number.',
   },
   'bank-accounts': {
     id: 'bank-accounts',
@@ -432,11 +459,12 @@ const MODULE_SPECS: Record<string, ModuleIoSpec> = {
 function getModuleSpec(moduleId: string): ModuleIoSpec {
   const found = MODULE_SPECS[moduleId];
   if (found) return found;
-  // Generic fallback for any other option/module in GK CMS: supports PDF/JPG/Excel extraction + export!
+  // Generic fallback for any other option/module in GK CMS: supports PDF/JPG/Excel extraction, saving & export!
   return {
     id: moduleId,
     label: moduleId.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
-    canCommit: false,
+    canCommit: true,
+    commitKind: 'table',
     fields: [
       { key: 'date', label: 'Date', type: 'date', synonyms: ['date', 'day'], example: '2026-12-10' },
       { key: 'title', label: 'Title / Name', type: 'text', synonyms: ['name', 'title', 'item', 'worker', 'party'], example: 'Record Name' },
@@ -773,15 +801,24 @@ universalImportExportRouter.get('/universal-io/meta/:moduleId', (req: AuthedRequ
   const canCommitForUser =
     spec.canCommit &&
     user.role !== 'staff' &&
-    (!spec.adminOnlyCommit || user.role === 'admin');
+    (!spec.adminOnlyCommit || user.role === 'admin') &&
+    !(spec.id === 'bank-accounts' && isSupervisorUser(user));
 
   res.json({
+    ok: true,
     id: spec.id,
+    module_id: spec.id,
     label: spec.label,
+    module_label: spec.label,
     canCommit: canCommitForUser,
-    commitKind: spec.commitKind || 'preview_only',
+    can_commit: canCommitForUser,
+    commitKind: spec.commitKind || 'table',
+    commit_kind: spec.commitKind || 'table',
     needsLocation: Boolean(spec.needsLocation),
+    needs_location: Boolean(spec.needsLocation),
     needsContract: Boolean(spec.needsContract),
+    needs_contract: Boolean(spec.needsContract),
+    accepted_formats: ['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.xlsx', '.xls', '.csv'],
     fields: spec.fields.map((f) => ({
       key: f.key,
       label: f.label,
@@ -821,10 +858,15 @@ universalImportExportRouter.post(
     }
 
     const spec = getModuleSpec(moduleId);
+    if (spec.id === 'bank-accounts' && (user.role === 'staff' || isSupervisorUser(user))) {
+      res.status(403).json({ error: 'Access denied: Only authorized Admin or Manager accounts can import worker bank accounts.' });
+      return;
+    }
     const canCommitForUser =
       spec.canCommit &&
       user.role !== 'staff' &&
-      (!spec.adminOnlyCommit || user.role === 'admin');
+      (!spec.adminOnlyCommit || user.role === 'admin') &&
+      !(spec.id === 'bank-accounts' && isSupervisorUser(user));
 
     try {
       let sourceType: 'excel' | 'csv' | 'pdf' | 'image' = 'excel';
@@ -870,26 +912,93 @@ universalImportExportRouter.post(
         extracted = await extractWithGeminiMultimodal(file.buffer, mime, spec);
       }
 
-      // Enrich worker-based modules with matched existing worker IDs
-      const workerModules = new Set(['attendance', 'labour-payments', 'bank-accounts', 'leave-management']);
+      // Dedicated strict INSERT-only Bank Account Import preview with duplicate/manual-review detection & IFSC branch auto-detect
+      if (spec.id === 'bank-accounts') {
+        const bankPreview = await previewBankAccountImportRows(user, extracted.rows);
+        res.json({
+          ok: true,
+          module_id: spec.id,
+          module_label: spec.label,
+          source_type: sourceType,
+          filename: file.originalname,
+          can_commit: canCommitForUser,
+          commit_kind: spec.commitKind || 'table',
+          strict_insert_only: true,
+          needs_location: false,
+          needs_contract: false,
+          fields: spec.fields.map((f) => ({ key: f.key, label: f.label, type: f.type, required: Boolean(f.required) })),
+          rows: bankPreview.rows,
+          import_summary: bankPreview.summary,
+          warnings: [...extracted.warnings, ...bankPreview.warnings],
+        });
+        return;
+      }
+
+      // Enrich worker-based modules with matched existing worker IDs, and run smart duplicate check for manpower
+      const workerModules = new Set(['attendance', 'labour-payments', 'leave-management']);
+      const seenSheetWorkers: Array<{ rowNum: number; name: string; date_of_birth: string; mobile: string }> = [];
       const enrichedRows = extracted.rows.map((row, idx) => {
         let matchNote = '';
+        let duplicateStatus: string | undefined;
+        let warningLabel: string | null | undefined;
+        let defaultSelected = true;
+
         if (workerModules.has(spec.id)) {
           const code = String(row.staff_code || row.worker_id_or_code || '');
           const name = String(row.worker_name || '');
           const matched = resolveWorkerByIdOrName(user, code, name);
           if (matched) {
-            if ('staff_code' in row || spec.id !== 'bank-accounts') row.staff_code = matched.staff_code;
+            if ('staff_code' in row) row.staff_code = matched.staff_code;
             if ('worker_id_or_code' in row) row.worker_id_or_code = matched.staff_code;
             matchNote = `Matched existing worker ${matched.staff_code} (${matched.name})`;
           } else {
             matchNote = 'Worker not matched — verify Worker ID or exact Name before importing';
           }
+        } else if (spec.id === 'manpower') {
+          const cleanName = String(row.name || '').trim();
+          const cleanDob = normalizeWorkerDob(row.date_of_birth);
+          const cleanMob = String(row.mobile || '').replace(/\D/g, '').slice(-10);
+          if (cleanDob) row.date_of_birth = cleanDob;
+
+          const dbEval = evaluateWorkerDuplicateAgainstDb({ name: cleanName });
+          duplicateStatus = dbEval.status;
+          warningLabel = dbEval.warning_label;
+
+          const notes: string[] = [];
+          if (dbEval.matches.length > 0) {
+            const summaryList = dbEval.matches
+              .map(
+                (m) =>
+                  `${m.staff_code} | ${m.name} | DOB: ${m.date_of_birth || '—'} | Mobile: ${m.mobile || '—'} | ${m.location_name}`
+              )
+              .join('; ');
+            notes.push(`${dbEval.warning_label} (${dbEval.matches.length} match): ${summaryList}`);
+          }
+
+          for (const prev of seenSheetWorkers) {
+            const cmp = compareWorkerIdentity({ name: cleanName }, prev);
+            if (cmp.match_type !== 'NONE') {
+              duplicateStatus = cmp.match_type;
+              warningLabel = cmp.warning_label;
+              notes.push(`${cmp.warning_label}: Matches Sheet Row #${prev.rowNum} (${prev.name})`);
+              break;
+            }
+          }
+
+          seenSheetWorkers.push({ rowNum: idx + 1, name: cleanName, date_of_birth: cleanDob, mobile: cleanMob });
+          if (notes.length > 0) {
+            matchNote = notes.join(' | ');
+          }
+          if (duplicateStatus === 'POSSIBLE_DUPLICATE') {
+            defaultSelected = false;
+          }
         }
+
         return {
           _rowId: `row-${idx + 1}`,
-          _selected: true,
+          _selected: defaultSelected,
           _note: matchNote,
+          ...(duplicateStatus ? { _duplicate_status: duplicateStatus, _warning_label: warningLabel ?? null } : {}),
           ...row,
         };
       });
@@ -911,6 +1020,40 @@ universalImportExportRouter.post(
     } catch (err: unknown) {
       const detail = extractGeminiErrorDetails(err);
       res.status(detail.status).json({ error: detail.message });
+    }
+  }
+);
+
+// ==================== 2B. RE-VALIDATE EDITED BANK ACCOUNT IMPORT PREVIEW ====================
+
+universalImportExportRouter.post(
+  '/universal-io/bank-accounts/preview-rows',
+  requireRole('admin', 'manager'),
+  async (req: AuthedRequest, res: Response) => {
+    const user = req.user!;
+    if (isSupervisorUser(user)) {
+      res.status(403).json({ error: 'Access denied: Supervisors cannot import worker bank accounts.' });
+      return;
+    }
+    const rows = Array.isArray(req.body?.rows) ? (req.body.rows as Array<Record<string, unknown>>) : [];
+    if (rows.length === 0) {
+      res.status(400).json({ error: 'No rows provided for preview validation.' });
+      return;
+    }
+    if (rows.length > 500) {
+      res.status(400).json({ error: 'Maximum 500 rows can be validated in one batch.' });
+      return;
+    }
+    try {
+      const bankPreview = await previewBankAccountImportRows(user, rows);
+      res.json({
+        ok: true,
+        rows: bankPreview.rows,
+        import_summary: bankPreview.summary,
+        warnings: bankPreview.warnings,
+      });
+    } catch (err: unknown) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to validate bank import preview' });
     }
   }
 );
@@ -1040,17 +1183,21 @@ universalImportExportRouter.post(
 universalImportExportRouter.post(
   '/universal-io/commit',
   requireRole('admin', 'manager'),
-  (req: AuthedRequest, res: Response) => {
+  async (req: AuthedRequest, res: Response) => {
     const user = req.user!;
     const moduleId = String(req.body?.module_id || '').trim();
     const spec = getModuleSpec(moduleId);
 
-    if (!spec.canCommit || spec.commitKind !== 'table') {
-      res.status(400).json({ error: `Direct row import is not enabled for "${spec.label}". Use document upload or export instead.` });
+    if (!spec.canCommit) {
+      res.status(400).json({ error: `Saving imported rows is not enabled for "${spec.label}".` });
       return;
     }
     if (spec.adminOnlyCommit && user.role !== 'admin') {
-      res.status(403).json({ error: `Only Admin can bulk-import records into ${spec.label}.` });
+      res.status(403).json({ error: `Only Admin can save imported records into ${spec.label}.` });
+      return;
+    }
+    if (moduleId === 'bank-accounts' && isSupervisorUser(user)) {
+      res.status(403).json({ error: 'Access denied: Supervisors cannot import worker bank accounts.' });
       return;
     }
     if (req.body?.confirm_import !== true) {
@@ -1065,6 +1212,42 @@ universalImportExportRouter.post(
     }
     if (rows.length > 500) {
       res.status(400).json({ error: 'Maximum 500 rows can be imported in one batch.' });
+      return;
+    }
+
+    // Strict INSERT-only Bank Account Import path (never overwrites, updates, or deletes existing bank records)
+    if (moduleId === 'bank-accounts') {
+      try {
+        const bankResult = await commitBankAccountImportRows(user, rows, {
+          source_filename: String(req.body?.source_filename || '').trim(),
+          source_type: String(req.body?.source_type || '').trim(),
+        });
+        if (bankResult.added_count > 0) {
+          checkpointDatabase();
+        }
+        logActivity(
+          user,
+          'BANK_ACCOUNT_IMPORT_COMPLETED',
+          'Worker Bank Accounts',
+          undefined,
+          `Bank Account Import (INSERT-only): ${bankResult.added_count} added, ${bankResult.skipped_existing_count} existing skipped, ${bankResult.manual_review_count} manual review, ${bankResult.invalid_count} invalid, ${bankResult.failed_count} failed`
+        );
+        const combinedIssues = [
+          ...bankResult.failed_rows.map((r) => `Row #${r.row_no} (Failed): ${r.reason}`),
+          ...bankResult.invalid_rows.map((r) => `Row #${r.row_no} (Invalid): ${r.reason}`),
+          ...bankResult.manual_review_rows.map((r) => `Row #${r.row_no} (Manual Review): ${r.reason}`),
+        ];
+        res.status(bankResult.added_count > 0 ? 201 : 200).json({
+          ok: true,
+          strict_insert_only: true,
+          inserted: bankResult.added_count,
+          skipped: bankResult.skipped_existing_count + bankResult.manual_review_count + bankResult.invalid_count,
+          errors: combinedIssues,
+          import_result: bankResult,
+        });
+      } catch (err: unknown) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Bank account import failed safely' });
+      }
       return;
     }
 
@@ -1225,18 +1408,26 @@ universalImportExportRouter.post(
           } else if (moduleId === 'manpower') {
             const name = String(r.name || '').trim();
             if (!name) { skipped++; continue; }
+            const dob = normalizeWorkerDob(r.date_of_birth);
             const mobile = String(r.mobile || '').replace(/\D/g, '').slice(-10);
-            if (mobile) {
-              const dup = db.prepare(`SELECT id FROM workers WHERE is_deleted = 0 AND LOWER(TRIM(name)) = LOWER(?) AND mobile = ? LIMIT 1`).get(name, mobile);
-              if (dup) { skipped++; continue; }
+            const dupEval = evaluateWorkerDuplicateAgainstDb({ name });
+            const allowFlagged = Boolean(req.body?.confirm_duplicates) || Boolean(r._confirm_duplicate);
+            if (dupEval.status !== 'NONE' && !allowFlagged) {
+              const top = dupEval.matches[0];
+              errors.push(
+                `Row #${rowNo}: ${dupEval.warning_label} — "${name}" matches ${dupEval.matches.length} existing worker(s) (e.g. ${top?.staff_code || `#${top?.worker_id}`} · ${top?.location_name || 'Site'}). Skipped safely without altering existing data.`
+              );
+              skipped++;
+              continue;
             }
             const staffCode = generateNextStaffCode();
-            db.prepare(
-              `INSERT INTO workers (staff_code, name, mobile, father_name, work_type, designation, daily_wage, location_id, contract_id, joining_date, gate_pass_number, is_active, created_by)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+            const ins = db.prepare(
+              `INSERT INTO workers (staff_code, name, date_of_birth, mobile, father_name, work_type, designation, daily_wage, location_id, contract_id, joining_date, gate_pass_number, is_active, created_by)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
             ).run(
               staffCode,
               name,
+              dob,
               mobile,
               String(r.father_name || '').trim(),
               String(r.work_type || 'General').trim() || 'General',
@@ -1248,39 +1439,20 @@ universalImportExportRouter.post(
               String(r.gate_pass_number || '').trim(),
               user.id
             );
-            inserted++;
-          } else if (moduleId === 'bank-accounts') {
-            const worker = resolveWorkerByIdOrName(user, String(r.worker_id_or_code || ''), String(r.worker_name || ''));
-            const acctNorm = normalizeAccountNumber(String(r.account_number || ''));
-            const ifscNorm = normalizeIfscCode(String(r.ifsc_code || ''));
-            if (!worker) { errors.push(`Row #${rowNo}: Existing worker not found for "${r.worker_name || r.worker_id_or_code}"`); skipped++; continue; }
-            if (!isValidAccountNumber(acctNorm) || !isValidIfscCode(ifscNorm)) {
-              errors.push(`Row #${rowNo}: Invalid account number or 11-char IFSC for "${worker.name}"`);
-              skipped++;
-              continue;
+            const createdWorkerId = Number(ins.lastInsertRowid);
+            if (dupEval.status !== 'NONE' && dupEval.matches.length > 0) {
+              for (const m of dupEval.matches) {
+                upsertWorkerDuplicateReview({
+                  worker_a_id: createdWorkerId,
+                  worker_b_id: m.worker_id,
+                  match_type: m.match_type,
+                  match_reason: m.reason,
+                  review_status: 'Pending',
+                  review_notes: `Flagged during Universal Import (${m.reason})`,
+                  reviewer: user,
+                });
+              }
             }
-            const hash = hashBankAccountNumber(acctNorm);
-            const dup = db.prepare(`SELECT id FROM worker_bank_accounts WHERE worker_id = ? AND account_number_hash = ? AND is_deleted = 0 LIMIT 1`).get(worker.id, hash);
-            if (dup) { skipped++; continue; }
-            const upiNorm = normalizeUpiId(String(r.upi_id || ''));
-            db.prepare(
-              `INSERT INTO worker_bank_accounts (worker_id, location_id, bank_name, account_holder_name, account_number_enc, account_number_masked, account_last4, account_number_hash, ifsc_code, branch_name, upi_id_enc, upi_id_masked, verification_status, created_by)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?)`
-            ).run(
-              worker.id,
-              worker.location_id,
-              String(r.bank_name || '').trim() || 'Bank',
-              String(r.worker_name || worker.name).trim(),
-              encryptBankSecret(acctNorm),
-              maskAccountNumber(acctNorm),
-              extractAccountLast4(acctNorm),
-              hash,
-              ifscNorm,
-              String(r.branch_name || '').trim(),
-              upiNorm ? encryptBankSecret(upiNorm) : '',
-              upiNorm ? maskUpiId(upiNorm) : '',
-              user.id
-            );
             inserted++;
           } else if (moduleId === 'attendance') {
             const worker = resolveWorkerByIdOrName(user, String(r.staff_code || ''), String(r.worker_name || ''));
@@ -1539,6 +1711,62 @@ universalImportExportRouter.post(
               user.full_name
             );
             inserted++;
+          } else {
+            // Save imported rows for document/report/overview/custom modules into universal_imported_records
+            ensureUniversalImportedRecordsTable();
+            const sourceFilename = String(req.body?.source_filename || '').trim().slice(0, 200);
+            const sourceType = String(req.body?.source_type || '').trim().slice(0, 30);
+            const recDate = normalizeIsoDate(
+              r.date || r.expiry_date || r.work_date || r.expense_date || r.attendance_date || '',
+              true
+            );
+            const titleVal = String(
+              r.title || r.worker_name || r.document_type || r.sheet_title || r.file_category || r.display_name || r.name || ''
+            )
+              .trim()
+              .slice(0, 200);
+            const refVal = String(r.reference || r.document_number || r.work_type || '').trim().slice(0, 120);
+            const descVal = String(r.description || r.remarks || r.notes || '').trim().slice(0, 500);
+            const amtVal = parseNumeric(r.amount_or_qty ?? r.amount ?? 0);
+            const statusVal = String(r.status || 'Imported').trim().slice(0, 80);
+            const rowJson = JSON.stringify(r);
+            const fp = `${moduleId}|${locId || 0}|${conId || 0}|${recDate}|${titleVal.toLowerCase()}|${refVal.toLowerCase()}|${descVal.toLowerCase()}|${amtVal}`;
+            if (!titleVal && !descVal && !refVal && amtVal === 0) {
+              skipped++;
+              continue;
+            }
+            const dup = db
+              .prepare(
+                `SELECT id FROM universal_imported_records WHERE module_id = ? AND row_fingerprint = ? AND is_deleted = 0 LIMIT 1`
+              )
+              .get(moduleId, fp);
+            if (dup) {
+              skipped++;
+              continue;
+            }
+            db.prepare(
+              `INSERT INTO universal_imported_records
+                 (module_id, module_label, location_id, contract_id, source_filename, source_type, record_date, title, reference_no, description, amount_or_qty, status, row_json, row_fingerprint, imported_by, imported_by_name)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ).run(
+              moduleId,
+              spec.label,
+              locId,
+              conId,
+              sourceFilename,
+              sourceType,
+              recDate,
+              titleVal || spec.label,
+              refVal,
+              descVal,
+              amtVal,
+              statusVal,
+              rowJson,
+              fp,
+              user.id,
+              user.full_name
+            );
+            inserted++;
           }
         }
       })();
@@ -1549,12 +1777,88 @@ universalImportExportRouter.post(
         'UNIVERSAL_ROWS_IMPORTED',
         spec.label,
         moduleId,
-        `Imported ${inserted} row(s) (${skipped} skipped) into ${spec.label} via Universal PDF/JPG/Excel Import`
+        `Saved ${inserted} imported row(s) (${skipped} skipped) into ${spec.label} via Universal PDF/JPG/Excel Import`
       );
       res.status(201).json({ ok: true, inserted, skipped, errors: errors.slice(0, 15) });
     } catch (err: unknown) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to commit imported rows' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save imported rows' });
     }
+  }
+);
+
+// ==================== 4B. VIEW & MANAGE SAVED IMPORTED RECORDS ====================
+
+universalImportExportRouter.get('/universal-io/saved/:moduleId', (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const moduleId = String(req.params.moduleId || '').trim();
+  const reqConId = req.query.contract_id ? Number(req.query.contract_id) : null;
+  if (user.role === 'staff') {
+    res.json({ ok: true, records: [] });
+    return;
+  }
+  if (user.role !== 'admin' && reqConId && !canAccessContract(user, reqConId)) {
+    res.status(403).json({ error: 'Access denied to this work order.' });
+    return;
+  }
+
+  ensureUniversalImportedRecordsTable();
+  const params: unknown[] = [moduleId];
+  let where = `r.module_id = ? AND r.is_deleted = 0`;
+  if (user.role !== 'admin') {
+    const allowedLocs = getManagerLocationIds(user.id);
+    if (allowedLocs.length > 0) {
+      where += ` AND (r.location_id IS NULL OR r.location_id IN (${allowedLocs.map(() => '?').join(',')}))`;
+      params.push(...allowedLocs);
+    } else {
+      where += ` AND r.imported_by = ?`;
+      params.push(user.id);
+    }
+  }
+  if (reqConId) {
+    where += ` AND (r.contract_id = ? OR r.contract_id IS NULL)`;
+    params.push(reqConId);
+  }
+
+  const records = db
+    .prepare(
+      `SELECT r.id, r.module_id, r.module_label, r.location_id, l.name as location_name,
+              r.contract_id, c.work_order_number, r.source_filename, r.source_type,
+              r.record_date, r.title, r.reference_no, r.description, r.amount_or_qty,
+              r.status, r.row_json, r.imported_by_name, r.created_at
+       FROM universal_imported_records r
+       LEFT JOIN locations l ON l.id = r.location_id
+       LEFT JOIN contracts c ON c.id = r.contract_id
+       WHERE ${where}
+       ORDER BY r.id DESC
+       LIMIT 300`
+    )
+    .all(...params);
+
+  res.json({ ok: true, records });
+});
+
+universalImportExportRouter.delete(
+  '/universal-io/saved/:id',
+  requireRole('admin'),
+  (req: AuthedRequest, res: Response) => {
+    const user = req.user!;
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid record ID.' });
+      return;
+    }
+    ensureUniversalImportedRecordsTable();
+    const row = db
+      .prepare(`SELECT id, module_label, title FROM universal_imported_records WHERE id = ? AND is_deleted = 0`)
+      .get(id) as { id: number; module_label: string; title: string } | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Imported record not found.' });
+      return;
+    }
+    db.prepare(`UPDATE universal_imported_records SET is_deleted = 1 WHERE id = ?`).run(id);
+    checkpointDatabase();
+    logActivity(user, 'UNIVERSAL_IMPORT_DELETED', row.module_label || 'Import', id, `Deleted saved import "${row.title}"`);
+    res.json({ ok: true });
   }
 );
 
