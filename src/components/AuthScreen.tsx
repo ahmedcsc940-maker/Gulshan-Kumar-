@@ -15,7 +15,6 @@ import {
   FolderCheck,
 } from 'lucide-react';
 import { apiFetch, getRoleLabel, setAuthToken, type AuthUser, type LoginPortal, type UserRole } from '../lib/api';
-import { signInAdminWithGoogleToken } from '../lib/firebase';
 import { isAdminLoginRoute } from '../lib/publicSiteConfig';
 import { InlineAlert, inputCls, labelCls, primaryBtnCls, secondaryBtnCls, StatusText } from './ui';
 import { COMPANY_BRAND, CompanyLogoMark } from './CompanyBrand';
@@ -131,7 +130,6 @@ export function AuthScreen({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState('');
   const [suggestedPortal, setSuggestedPortal] = useState<LoginPortal | null>(null);
   const [success, setSuccess] = useState('');
@@ -364,6 +362,7 @@ export function AuthScreen({
       setError('Please enter your email or mobile number and password.');
       return;
     }
+    const effectivePortal: LoginPortal = isAdminPortal ? 'admin' : portal;
     submittingRef.current = true;
     setError('');
     setSuggestedPortal(null);
@@ -377,7 +376,7 @@ export function AuthScreen({
         mfa_challenge_token?: string;
       }>('/api/auth/login', {
         method: 'POST',
-        body: { email: cleanIdentifier, password, portal },
+        body: { email: cleanIdentifier, password, portal: effectivePortal },
         timeoutMs: 15000,
       });
       if (res.mfa_required && res.mfa_challenge_token) {
@@ -412,6 +411,8 @@ export function AuthScreen({
           errWithMeta.message ||
             'Authentication service encountered a temporary server error. Please try again.'
         );
+      } else if (isAdminPortal && errWithMeta?.code === 'INVALID_CREDENTIALS') {
+        setError('Invalid Admin User ID or password. Please check spelling and Caps Lock, then try again.');
       } else {
         setError(err instanceof Error && err.message ? err.message : 'Sign in failed. Please try again.');
       }
@@ -443,62 +444,6 @@ export function AuthScreen({
     } finally {
       submittingRef.current = false;
       setLoading(false);
-    }
-  }
-
-  async function handleAdminGoogleLogin() {
-    if (!isAdminPortal || submittingRef.current) return;
-    submittingRef.current = true;
-    setError('');
-    setSuggestedPortal(null);
-    setSuccess('');
-    setGoogleLoading(true);
-    try {
-      const googleAuth = await signInAdminWithGoogleToken();
-      const res = await apiFetch<{
-        token?: string;
-        user?: AuthUser;
-        mfa_required?: boolean;
-        mfa_challenge_token?: string;
-      }>('/api/auth/google-admin-login', {
-        method: 'POST',
-        body: { id_token: googleAuth.idToken },
-        timeoutMs: 15000,
-      });
-      if (res.mfa_required && res.mfa_challenge_token) {
-        setMfaChallengeToken(res.mfa_challenge_token);
-        setMfaCode('');
-        setSuccess('Google Admin identity verified. Enter the 6-digit code from your Authenticator App or a recovery code.');
-        return;
-      }
-      if (res.token && res.user) {
-        setAuthToken(res.token);
-        onAuthenticated(res.user);
-      } else {
-        setError('Google Admin sign-in did not return a valid session. Please try again.');
-      }
-    } catch (err: unknown) {
-      const fbErr = err as { code?: string; status?: number; message?: string };
-      if (fbErr?.code === 'auth/popup-closed-by-user' || fbErr?.code === 'auth/cancelled-popup-request') {
-        setError('Google sign-in popup was closed before completing verification.');
-      } else if (fbErr?.code === 'auth/popup-blocked') {
-        setError('Browser blocked the Google sign-in popup. Please allow popups for this site and try again.');
-      } else if (fbErr?.code === 'DB_UNAVAILABLE' || fbErr?.status === 503) {
-        setError(
-          fbErr.message ||
-            'Database is temporarily busy or unavailable. Please wait a moment and try again.'
-        );
-      } else if (fbErr?.code === 'SERVER_ERROR' || (fbErr?.status && fbErr.status >= 500)) {
-        setError(
-          fbErr.message ||
-            'Authentication service encountered a temporary server error. Please try again.'
-        );
-      } else {
-        setError(err instanceof Error && err.message ? err.message : 'Google Admin sign-in failed. Please try again.');
-      }
-    } finally {
-      submittingRef.current = false;
-      setGoogleLoading(false);
     }
   }
 
@@ -1210,7 +1155,7 @@ export function AuthScreen({
                   <div>
                     <label className={labelCls}>
                       {portal === 'admin'
-                        ? 'Admin Email or Mobile Number'
+                        ? 'Admin User ID, Email, or Mobile Number'
                         : portal === 'staff'
                         ? 'Worker ID, Mobile Number, or Email'
                         : 'Email or Mobile Number'}
@@ -1219,11 +1164,14 @@ export function AuthScreen({
                       type="text"
                       required
                       autoComplete="username"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       placeholder={
                         portal === 'admin'
-                          ? 'admin@company.in or 98XXXXXXXX'
+                          ? 'Admin email or mobile number'
                           : portal === 'hr'
                           ? 'hr@company.in or 98XXXXXXXX'
                           : portal === 'manager'
@@ -1277,7 +1225,7 @@ export function AuthScreen({
 
                   <button
                     type="submit"
-                    disabled={loading || googleLoading}
+                    disabled={loading}
                     className={`${
                       isAdminPortal
                         ? 'inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors disabled:opacity-50'
@@ -1287,27 +1235,6 @@ export function AuthScreen({
                     <Lock className="w-4 h-4" />
                     {loading ? 'Verifying Credentials...' : `Sign In to ${meta.title}`}
                   </button>
-
-                  {isAdminPortal && (
-                    <div className="pt-2 space-y-2.5">
-                      <div className="relative flex items-center py-1">
-                        <div className="flex-grow border-t border-slate-200" />
-                        <span className="mx-3 shrink-0 text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                          Or Authorized Admin Google Account
-                        </span>
-                        <div className="flex-grow border-t border-slate-200" />
-                      </div>
-                      <button
-                        type="button"
-                        disabled={loading || googleLoading}
-                        onClick={handleAdminGoogleLogin}
-                        className="inline-flex w-full items-center justify-center gap-2.5 rounded-md border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 shadow-xs transition-colors hover:bg-slate-50 hover:border-slate-400 disabled:opacity-50"
-                      >
-                        <ShieldCheck className="w-4 h-4 text-[#0B4EA2]" />
-                        {googleLoading ? 'Verifying Admin Google Account...' : 'Sign in with Authorized Admin Google Account'}
-                      </button>
-                    </div>
-                  )}
                 </form>
               )}
 

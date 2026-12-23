@@ -4,6 +4,8 @@ import { db } from '../db.ts';
 import { logActivity, requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { decryptBankSecret, encryptBankSecret } from '../bankCrypto.ts';
 import { buildPunchDedupKey } from './biometricAttendance.ts';
+import { broadcastPunchingUpdate, type LatestPunchSummary } from '../punchingEvents.ts';
+import { checkPunchCooldownStatus } from '../punchDeduplication.ts';
 
 export const biometricDevicesRouter = Router();
 export const biometricIclockRouter = Router();
@@ -392,6 +394,7 @@ function ingestMachinePunchesForDevice(
   const mappedWorkerIds = new Set<number>();
   let minDate = fromDate;
   let maxDate = toDate;
+  let lastInsertedPunch: LatestPunchSummary | null = null;
 
   const runTx = db.transaction(() => {
     for (const ev of events) {
@@ -414,6 +417,12 @@ function ingestMachinePunchesForDevice(
         device_emp_code: empClean,
         punch_timestamp: ev.punch_timestamp,
         punch_direction: ev.punch_direction,
+      });
+
+      const cooldownCheck = checkPunchCooldownStatus({
+        workerId: mappedWorkerId,
+        deviceEmpCode: empClean,
+        candidateTimestamp: ev.punch_timestamp,
       });
 
       const info = insertStmt.run(
@@ -441,8 +450,20 @@ function ingestMachinePunchesForDevice(
         ev.verify_mode
       );
 
-      if (info.changes > 0) inserted += 1;
-      else duplicates += 1;
+      if (info.changes > 0) {
+        inserted += 1;
+        if (!cooldownCheck.withinCooldown) {
+          lastInsertedPunch = {
+            person_name: ev.device_emp_name || empClean,
+            person_code: empClean,
+            punch_time: ev.punch_time,
+            direction: ev.punch_direction || 'PUNCH',
+            source: device.device_name || device.device_serial || 'Biometric Machine',
+          };
+        }
+      } else {
+        duplicates += 1;
+      }
     }
   });
   runTx();
@@ -464,6 +485,15 @@ function ingestMachinePunchesForDevice(
          updated_at = datetime('now')
      WHERE id = ?`
   ).run(device.id);
+
+  if (inserted > 0) {
+    broadcastPunchingUpdate({
+      reason: 'biometric_push',
+      punch_date: maxDate || minDate,
+      inserted_count: inserted,
+      latest_punch: lastInsertedPunch,
+    });
+  }
 
   return {
     sync_log_id: syncLogId,

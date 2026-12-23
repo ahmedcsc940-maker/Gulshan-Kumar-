@@ -14,6 +14,7 @@ import {
   type GranularPermissions,
 } from '../auth.ts';
 import { memoryUpload, savePrivateFile } from '../fileStorage.ts';
+import { enforceNoDuplicateEntity, findTableDuplicates } from '../duplicateGuard.ts';
 
 export const accommodationKitchenRouter = Router();
 
@@ -614,12 +615,47 @@ accommodationKitchenRouter.post(
       return;
     }
 
-    const dup = db
-      .prepare(`SELECT id FROM accommodation_rooms WHERE LOWER(TRIM(room_code)) = LOWER(TRIM(?)) AND is_deleted = 0`)
-      .get(roomCode) as { id: number } | undefined;
-    if (dup) {
-      res.status(409).json({ error: `Room "${roomCode}" already exists. Use a unique Room ID / Room Number.` });
+    const roomCodeMatches = findTableDuplicates({
+      table: 'accommodation_rooms',
+      column: 'room_code',
+      value: roomCode,
+      mode: 'code',
+      selectCols: ['room_name', 'status'],
+      formatDetails: (r) => [String(r.room_name || ''), String(r.status || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Accommodation',
+        entityLabel: 'Accommodation Room',
+        fieldLabel: 'Room Number / Code',
+        attemptedValue: roomCode,
+        matches: roomCodeMatches,
+        canAdminOverride: false,
+      })
+    ) {
       return;
+    }
+
+    if (roomName) {
+      const roomNameMatches = findTableDuplicates({
+        table: 'accommodation_rooms',
+        column: 'room_name',
+        value: roomName,
+        extraWhere: [{ sql: 'location_id = ?', params: [locationId] }],
+        selectCols: ['room_code', 'status'],
+        formatDetails: (r) => [String(r.room_code || ''), String(r.status || '')].filter(Boolean).join(' · '),
+      });
+      if (
+        !enforceNoDuplicateEntity(req, res, {
+          entityType: 'Accommodation',
+          entityLabel: 'Accommodation Room',
+          fieldLabel: 'Room Name',
+          attemptedValue: roomName,
+          matches: roomNameMatches,
+        })
+      ) {
+        return;
+      }
     }
 
     const locExists = db.prepare(`SELECT id, name FROM locations WHERE id = ? AND is_deleted = 0`).get(locationId) as
@@ -766,14 +802,49 @@ accommodationKitchenRouter.put(
       return;
     }
 
-    const dup = db
-      .prepare(
-        `SELECT id FROM accommodation_rooms WHERE LOWER(TRIM(room_code)) = LOWER(TRIM(?)) AND id != ? AND is_deleted = 0`
-      )
-      .get(roomCode, roomId) as { id: number } | undefined;
-    if (dup) {
-      res.status(409).json({ error: `Room "${roomCode}" already exists.` });
+    const editRoomCodeMatches = findTableDuplicates({
+      table: 'accommodation_rooms',
+      column: 'room_code',
+      value: roomCode,
+      mode: 'code',
+      excludeId: roomId,
+      selectCols: ['room_name', 'status'],
+      formatDetails: (r) => [String(r.room_name || ''), String(r.status || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Accommodation',
+        entityLabel: 'Accommodation Room',
+        fieldLabel: 'Room Number / Code',
+        attemptedValue: roomCode,
+        matches: editRoomCodeMatches,
+        canAdminOverride: false,
+      })
+    ) {
       return;
+    }
+
+    if (roomName) {
+      const editRoomNameMatches = findTableDuplicates({
+        table: 'accommodation_rooms',
+        column: 'room_name',
+        value: roomName,
+        excludeId: roomId,
+        extraWhere: [{ sql: 'location_id = ?', params: [locationId] }],
+        selectCols: ['room_code', 'status'],
+        formatDetails: (r) => [String(r.room_code || ''), String(r.status || '')].filter(Boolean).join(' · '),
+      });
+      if (
+        !enforceNoDuplicateEntity(req, res, {
+          entityType: 'Accommodation',
+          entityLabel: 'Accommodation Room',
+          fieldLabel: 'Room Name',
+          attemptedValue: roomName,
+          matches: editRoomNameMatches,
+        })
+      ) {
+        return;
+      }
     }
 
     db.prepare(
@@ -2086,6 +2157,26 @@ accommodationKitchenRouter.post(
       return;
     }
 
+    const kitchenMatches = findTableDuplicates({
+      table: 'kitchen_inventory_items',
+      column: 'item_name',
+      value: itemName,
+      extraWhere: [{ sql: 'location_id = ?', params: [locationId] }],
+      selectCols: ['category', 'unit', 'current_stock'],
+      formatDetails: (r) => `${r.category || ''} · Stock: ${r.current_stock ?? 0} ${r.unit || ''}`,
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Kitchen Inventory',
+        entityLabel: 'Kitchen Stock Item',
+        fieldLabel: 'Item Name',
+        attemptedValue: itemName,
+        matches: kitchenMatches,
+      })
+    ) {
+      return;
+    }
+
     const info = db
       .prepare(
         `INSERT INTO kitchen_inventory_items
@@ -2171,6 +2262,27 @@ accommodationKitchenRouter.put(
 
     if (!itemName) {
       res.status(400).json({ error: 'Item name is required.' });
+      return;
+    }
+
+    const editKitchenMatches = findTableDuplicates({
+      table: 'kitchen_inventory_items',
+      column: 'item_name',
+      value: itemName,
+      excludeId: id,
+      extraWhere: [{ sql: 'location_id = ?', params: [Number(existing.location_id)] }],
+      selectCols: ['category', 'unit', 'current_stock'],
+      formatDetails: (r) => `${r.category || ''} · Stock: ${r.current_stock ?? 0} ${r.unit || ''}`,
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Kitchen Inventory',
+        entityLabel: 'Kitchen Stock Item',
+        fieldLabel: 'Item Name',
+        attemptedValue: itemName,
+        matches: editKitchenMatches,
+      })
+    ) {
       return;
     }
 

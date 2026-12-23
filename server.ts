@@ -6,16 +6,18 @@ import {
   checkpointDatabase,
   ensureStartupAutoBackup,
   initDatabase,
-  registerPostBackupHook,
   scheduleDurableFlushAndAutoBackup,
   startDailyBackupScheduler,
 } from './server/db.ts';
-import { autoUploadScheduledBackupToDriveIfConfigured } from './server/googleDriveBackup.ts';
 import {
   ensureContainerHydratedFromCloudSql,
+  flushPendingCloudSqlPersistNow,
   scheduleCloudSqlPersist,
 } from './server/cloudSqlPersistence.ts';
-import { ensureEnvBootstrapAdmin } from './server/auth.ts';
+import { broadcastDataChange } from './server/dataChangeEvents.ts';
+import { ensureEnvBootstrapAdmin, resolveUserFromAuthHeader } from './server/auth.ts';
+import { ensureDisasterRecoveryTables, enqueueDurableBackupChange } from './server/disasterRecovery.ts';
+import { disasterRecoveryRouter } from './server/routes/disasterRecovery.ts';
 import { authUsersRouter } from './server/routes/authUsers.ts';
 import { operationsRouter } from './server/routes/operations.ts';
 import { financeDocsRouter } from './server/routes/financeDocs.ts';
@@ -31,6 +33,7 @@ import { materialApplicationsRouter } from './server/routes/materialApplications
 import { leaveRequestsRouter } from './server/routes/leaveRequests.ts';
 import { driveBackupsRouter } from './server/routes/driveBackups.ts';
 import { androidApkRouter, serveAndroidAssetLinks } from './server/routes/androidApk.ts';
+import { windowsAppRouter } from './server/routes/windowsApp.ts';
 import { cleanupAllPdfTemp, initPdfTempCleanup, pdfToolsRouter } from './server/routes/pdfTools.ts';
 import { permissionsAssignmentsRouter } from './server/routes/permissionsAssignments.ts';
 import { dailyFinanceRouter } from './server/routes/dailyFinance.ts';
@@ -47,31 +50,43 @@ import { todayPunchingRouter } from './server/routes/todayPunching.ts';
 import { aiPdfEditorRouter } from './server/routes/aiPdfEditor.ts';
 import { officeDocumentsRouter } from './server/routes/officeDocuments.ts';
 import { universalImportExportRouter } from './server/routes/universalImportExport.ts';
+import { gatePassAutoDetectRouter } from './server/routes/gatePassAutoDetect.ts';
+import { duplicateControlRouter } from './server/routes/duplicateControl.ts';
 import { idempotencyMiddleware } from './server/idempotency.ts';
 
 function registerGracefulDbShutdown() {
-  const flushAndExit = (signal: string) => {
+  const flushAndExit = async (signal: string) => {
     try {
       cleanupAllPdfTemp();
-      checkpointDatabase();
+      checkpointDatabase({ sync: true });
+      if (signal === 'SIGINT' || signal === 'SIGTERM') {
+        await Promise.race([
+          flushPendingCloudSqlPersistNow(),
+          new Promise((r) => setTimeout(r, 2500)),
+        ]);
+      }
     } finally {
       if (signal === 'SIGINT' || signal === 'SIGTERM') {
         process.exit(0);
       }
     }
   };
-  process.once('SIGINT', () => flushAndExit('SIGINT'));
-  process.once('SIGTERM', () => flushAndExit('SIGTERM'));
+  process.once('SIGINT', () => {
+    void flushAndExit('SIGINT');
+  });
+  process.once('SIGTERM', () => {
+    void flushAndExit('SIGTERM');
+  });
   process.once('beforeExit', () => {
     cleanupAllPdfTemp();
-    checkpointDatabase();
+    checkpointDatabase({ sync: true });
   });
 }
 
 async function startServer() {
   registerGracefulDbShutdown();
   initDatabase();
-  registerPostBackupHook(autoUploadScheduledBackupToDriveIfConfigured);
+  ensureDisasterRecoveryTables();
   ensureEnvBootstrapAdmin();
   initPdfTempCleanup();
   void ensureStartupAutoBackup();
@@ -86,12 +101,20 @@ async function startServer() {
   const configuredOrigins = new Set<string>(
     String(process.env.ALLOWED_ORIGINS || '')
       .split(',')
-      .map((s) => s.trim().replace(/\/+$/, ''))
+      .map((s) => s.trim().replace(/\/+$/, '').toLowerCase())
       .filter(Boolean)
   );
   if (process.env.APP_URL && /^https?:\/\//i.test(process.env.APP_URL.trim())) {
     try {
-      configuredOrigins.add(new URL(process.env.APP_URL.trim()).origin);
+      const appOrigin = new URL(process.env.APP_URL.trim()).origin.toLowerCase();
+      configuredOrigins.add(appOrigin);
+      // Also allow the exact paired AI Studio preview origin (ais-dev-* <-> ais-pre-*)
+      const pairedDevPre = appOrigin.includes('://ais-dev-')
+        ? appOrigin.replace('://ais-dev-', '://ais-pre-')
+        : appOrigin.includes('://ais-pre-')
+        ? appOrigin.replace('://ais-pre-', '://ais-dev-')
+        : '';
+      if (pairedDevPre) configuredOrigins.add(pairedDevPre);
     } catch {
       // Ignore malformed APP_URL
     }
@@ -105,7 +128,7 @@ async function startServer() {
     res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(), payment=(), usb=()');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self' 'unsafe-inline' https://apis.google.com https://accounts.google.com https://*.gstatic.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self' https://firestore.googleapis.com https://*.googleapis.com wss://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://*.firebaseapp.com https://*.gstatic.com https://accounts.google.com https://securetoken.googleapis.com https://identitytoolkit.googleapis.com; frame-src 'self' blob: https://accounts.google.com https://*.firebaseapp.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'"
+      "default-src 'self'; script-src 'self' 'unsafe-inline' https://apis.google.com https://accounts.google.com https://*.gstatic.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self' http://127.0.0.1:* http://localhost:* https://firestore.googleapis.com https://*.googleapis.com wss://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://*.firebaseapp.com https://*.gstatic.com https://accounts.google.com https://securetoken.googleapis.com https://identitytoolkit.googleapis.com; frame-src 'self' blob: https://accounts.google.com https://*.firebaseapp.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'"
     );
     const proto = String(req.headers['x-forwarded-proto'] || req.protocol || '');
     if (proto === 'https') {
@@ -132,7 +155,6 @@ async function startServer() {
       }
       const isAllowedOrigin =
         allowedSameOrigins.has(originLower) ||
-        configuredOrigins.has(originHeader) ||
         configuredOrigins.has(originLower);
 
       if (isAllowedOrigin) {
@@ -140,7 +162,8 @@ async function startServer() {
         res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Idempotency-Key, X-Firebase-Id-Token, X-Google-Drive-Token, X-Device-Token');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Idempotency-Key, X-Firebase-Id-Token, X-Google-Drive-Token, X-Device-Token, X-DR-Agent-Token, X-Allow-Duplicate-Override, X-Duplicate-Decision');
+        res.setHeader('Access-Control-Expose-Headers', 'X-Backup-SHA256, X-Backup-Size, X-Backup-Integrity, X-Change-Seq');
         if (req.method === 'OPTIONS') {
           res.status(204).end();
           return;
@@ -164,13 +187,22 @@ async function startServer() {
     res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
 
     if (req.path !== '/health') {
-      await ensureContainerHydratedFromCloudSql();
+      const isFastAuthPath =
+        req.path === '/auth/status' ||
+        req.path === '/auth/login' ||
+        req.path === '/auth/me' ||
+        req.path === '/auth/sync-state' ||
+        req.path.startsWith('/auth/mfa/login-verify');
+      await ensureContainerHydratedFromCloudSql({
+        nonBlockingIfLocalAdmin: isFastAuthPath,
+      });
     }
 
     const method = req.method.toUpperCase();
     const isWrite = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
     const isAuthTransient =
       req.path.startsWith('/auth/login') ||
+      req.path.startsWith('/auth/mfa/login-verify') ||
       req.path.startsWith('/auth/logout') ||
       req.path.startsWith('/auth/otp') ||
       req.path.startsWith('/auth/admin/') ||
@@ -178,12 +210,63 @@ async function startServer() {
       req.path.startsWith('/pdf-ai/');
     const isBackupSelfRoute = req.path.startsWith('/admin/backups/');
     const isWorkStateRoute = req.path.startsWith('/work/state');
+    const isDrRoute = req.path.startsWith('/dr/') || req.path.startsWith('/admin/dr/');
+    const lowerPath = req.path.toLowerCase();
+    const hasFileChange =
+      lowerPath.includes('/files') ||
+      lowerPath.includes('/documents') ||
+      lowerPath.includes('/bank-statements') ||
+      lowerPath.includes('/ra-bills') ||
+      lowerPath.includes('/measurements') ||
+      lowerPath.includes('/ration-files') ||
+      lowerPath.includes('/document-folders') ||
+      lowerPath.includes('/staff-registrations') ||
+      lowerPath.includes('/workers') ||
+      lowerPath.includes('/gate-pass') ||
+      lowerPath.includes('/selfie-punches') ||
+      lowerPath.includes('/material-applications');
 
     if (isWrite && !isAuthTransient) {
+      let durableCommitted = false;
+      const commitDurableQueueBeforeResponse = () => {
+        if (durableCommitted || isBackupSelfRoute || isWorkStateRoute || isDrRoute) return;
+        const status = res.statusCode || 200;
+        if (status >= 200 && status < 300 && !lowerPath.startsWith('/sync/')) {
+          durableCommitted = true;
+          try {
+            const actor = resolveUserFromAuthHeader(req);
+            enqueueDurableBackupChange(req.path, {
+              httpMethod: method,
+              requestPath: req.path,
+              actorEmail: actor?.email || '',
+              hasFileChange,
+              checkpointWal: true,
+            });
+          } catch {
+            // Non-blocking fallback: primary transaction already committed via synchronous=FULL
+          }
+        }
+      };
+
+      const origJson = res.json.bind(res);
+      res.json = ((body: unknown) => {
+        commitDurableQueueBeforeResponse();
+        return origJson(body);
+      }) as typeof res.json;
+
+      const origSend = res.send.bind(res);
+      res.send = ((body?: unknown) => {
+        commitDurableQueueBeforeResponse();
+        return origSend(body as Parameters<typeof origSend>[0]);
+      }) as typeof res.send;
+
       res.on('finish', () => {
         if (res.statusCode >= 200 && res.statusCode < 300) {
-          if (!isBackupSelfRoute && !isWorkStateRoute) {
+          if (!isBackupSelfRoute && !isWorkStateRoute && !isDrRoute) {
             scheduleDurableFlushAndAutoBackup();
+            if (!lowerPath.startsWith('/sync/')) {
+              broadcastDataChange(req.path, { hasFileChange });
+            }
           }
           if (!req.path.startsWith('/admin/backups/server-vault')) {
             scheduleCloudSqlPersist();
@@ -215,6 +298,7 @@ async function startServer() {
   app.use('/api', leaveRequestsRouter);
   app.use('/api', driveBackupsRouter);
   app.use('/api', androidApkRouter);
+  app.use('/api', windowsAppRouter);
   app.use('/api', permissionsAssignmentsRouter);
   app.use('/api', dailyFinanceRouter);
   app.use('/api', workerDocAiRouter);
@@ -231,6 +315,9 @@ async function startServer() {
   app.use('/api', todayPunchingRouter);
   app.use('/api', officeDocumentsRouter);
   app.use('/api', universalImportExportRouter);
+  app.use('/api', gatePassAutoDetectRouter);
+  app.use('/api', duplicateControlRouter);
+  app.use('/api', disasterRecoveryRouter);
   app.use('/api', cloudSyncRouter);
 
   app.get('/.well-known/assetlinks.json', async (req, res) => {

@@ -21,6 +21,7 @@ import {
   sanitizeOriginalFilename,
   savePrivateFile,
 } from '../fileStorage.ts';
+import { enforceNoDuplicateEntity, findTableDuplicates } from '../duplicateGuard.ts';
 import {
   buildExpenseFingerprint,
   EXPENSE_CATEGORIES,
@@ -392,6 +393,26 @@ officeDocumentsRouter.post(
     if (!allowedRoles.includes('admin')) allowedRoles.unshift('admin');
 
     const resolvedLoc = contractId && !locationId ? resolveContractLocationId(contractId) : locationId;
+
+    const officeFolderMatches = findTableDuplicates({
+      table: 'office_folders',
+      column: 'name',
+      value: name,
+      selectCols: ['description'],
+      formatDetails: (r) => String(r.description || ''),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Online Documents',
+        entityLabel: 'Online Document Folder',
+        fieldLabel: 'Folder Name',
+        attemptedValue: name,
+        matches: officeFolderMatches,
+      })
+    ) {
+      return;
+    }
+
     const info = db
       .prepare(
         `INSERT INTO office_folders (name, location_id, contract_id, allowed_roles, description, is_default, created_by, updated_by)
@@ -438,6 +459,26 @@ officeDocumentsRouter.patch(
     }
     if (!name || name.length < 2) {
       res.status(400).json({ error: 'Folder name must be at least 2 characters' });
+      return;
+    }
+
+    const editOfficeFolderMatches = findTableDuplicates({
+      table: 'office_folders',
+      column: 'name',
+      value: name,
+      excludeId: folderId,
+      selectCols: ['description'],
+      formatDetails: (r) => String(r.description || ''),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Online Documents',
+        entityLabel: 'Online Document Folder',
+        fieldLabel: 'Folder Name',
+        attemptedValue: name,
+        matches: editOfficeFolderMatches,
+      })
+    ) {
       return;
     }
 
@@ -653,6 +694,26 @@ officeDocumentsRouter.post(
 
     const category = String(req.body?.category || (template === 'site_expense_register' ? 'Site Expenses' : 'General')).trim().slice(0, 60);
     const description = String(req.body?.description || '').trim().slice(0, 500);
+
+    const docDupMatches = findTableDuplicates({
+      table: 'office_documents',
+      column: 'display_name',
+      value: displayName,
+      extraWhere: [{ sql: 'folder_id = ?', params: [folder.id] }],
+      selectCols: ['doc_type', 'category'],
+      formatDetails: (r) => [String(r.doc_type || '').toUpperCase(), String(r.category || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Online Documents',
+        entityLabel: 'Online Document',
+        fieldLabel: 'Document Name',
+        attemptedValue: displayName,
+        matches: docDupMatches,
+      })
+    ) {
+      return;
+    }
 
     try {
       let buffer: Buffer;
@@ -1169,6 +1230,27 @@ officeDocumentsRouter.patch(
     const category = req.body?.category !== undefined ? String(req.body.category).trim().slice(0, 60) : doc.category;
     const description = req.body?.description !== undefined ? String(req.body.description).trim().slice(0, 500) : doc.description;
     const locationId = req.body?.location_id !== undefined ? (req.body.location_id ? Number(req.body.location_id) : null) : doc.location_id;
+
+    const editDocMatches = findTableDuplicates({
+      table: 'office_documents',
+      column: 'display_name',
+      value: displayName,
+      excludeId: doc.id,
+      extraWhere: [{ sql: 'folder_id = ?', params: [nextFolderId] }],
+      selectCols: ['doc_type', 'category'],
+      formatDetails: (r) => [String(r.doc_type || '').toUpperCase(), String(r.category || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Online Documents',
+        entityLabel: 'Online Document',
+        fieldLabel: 'Document Name',
+        attemptedValue: displayName,
+        matches: editDocMatches,
+      })
+    ) {
+      return;
+    }
 
     db.prepare(
       `UPDATE office_documents

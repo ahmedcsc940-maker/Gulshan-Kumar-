@@ -895,7 +895,7 @@ cashbookImportRouter.post(
         const description = String(r.description || '').replace(/\s+/g, ' ').trim().slice(0, 300);
         const referenceNumber = String(r.reference_number || '').replace(/\s+/g, ' ').trim().slice(0, 100);
         const paymentMode = normalizePaymentMode(r.payment_mode);
-        const allowDupOverride = Boolean(r.allow_duplicate);
+        const allowDupOverride = user.role === 'admin' && Boolean(r.allow_duplicate);
 
         if (!entryDate) {
           errors.push({ row_index: i + 1, date: '', description: description || partyName, reason: 'Invalid or missing date (YYYY-MM-DD required)' });

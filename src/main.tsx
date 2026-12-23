@@ -1,13 +1,23 @@
-import React, { Suspense, lazy } from 'react';
+import React, { Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { lazyWithRetry } from './lib/lazyWithRetry';
 import './index.css';
 
-registerSW({ immediate: true });
+if (import.meta.env.DEV) {
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    void navigator.serviceWorker
+      .getRegistrations()
+      .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+      .catch(() => {});
+  }
+} else {
+  registerSW({ immediate: true });
+}
 
-const StandalonePdfToolsApp = lazy(() =>
+const StandalonePdfToolsApp = lazyWithRetry(() =>
   import('./pdf/PdfToolsApp.tsx').then((m) => ({ default: m.PdfToolsApp }))
 );
 

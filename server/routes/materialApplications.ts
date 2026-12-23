@@ -20,6 +20,7 @@ import {
   type LetterheadAssetInput,
   type MaterialApplicationPdfInput,
 } from '../materialApplicationPdfGenerator.ts';
+import { enforceNoDuplicateEntity, findTableDuplicates } from '../duplicateGuard.ts';
 
 export const materialApplicationsRouter = Router();
 
@@ -279,6 +280,25 @@ materialApplicationsRouter.post(
     const applyAll = req.body?.apply_on_all_pages === 'false' || req.body?.apply_on_all_pages === false ? 0 : 1;
     const isDefault = req.body?.is_default === 'true' || req.body?.is_default === true ? 1 : 0;
 
+    const lhMatches = findTableDuplicates({
+      table: 'material_letterheads',
+      column: 'name',
+      value: name,
+      selectCols: ['file_type', 'original_name'],
+      formatDetails: (r) => [String(r.file_type || '').toUpperCase(), String(r.original_name || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Material Application',
+        entityLabel: 'Company Letterhead',
+        fieldLabel: 'Letterhead Name',
+        attemptedValue: name,
+        matches: lhMatches,
+      })
+    ) {
+      return;
+    }
+
     let createdId = 0;
     db.transaction(() => {
       if (isDefault === 1) {
@@ -357,6 +377,26 @@ materialApplicationsRouter.patch(
     const applyAll =
       req.body?.apply_on_all_pages !== undefined ? (req.body.apply_on_all_pages ? 1 : 0) : existing.apply_on_all_pages;
     const isDefault = req.body?.is_default !== undefined ? (req.body.is_default ? 1 : 0) : existing.is_default;
+
+    const lhEditMatches = findTableDuplicates({
+      table: 'material_letterheads',
+      column: 'name',
+      value: name,
+      excludeId: id,
+      selectCols: ['file_type', 'original_name'],
+      formatDetails: (r) => [String(r.file_type || '').toUpperCase(), String(r.original_name || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Material Application',
+        entityLabel: 'Company Letterhead',
+        fieldLabel: 'Letterhead Name',
+        attemptedValue: name,
+        matches: lhEditMatches,
+      })
+    ) {
+      return;
+    }
 
     db.transaction(() => {
       if (isDefault === 1) {

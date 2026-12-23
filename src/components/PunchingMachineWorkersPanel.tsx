@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Briefcase,
   CheckCircle2,
   Fingerprint,
+  GitMerge,
   Pencil,
   RefreshCw,
   Search,
@@ -23,6 +25,22 @@ import {
   secondaryBtnCls,
 } from './ui';
 
+export interface ExistingManpowerMatch {
+  worker_id: number;
+  staff_code: string;
+  name: string;
+  mobile: string;
+  designation: string;
+  work_type: string;
+  daily_wage: number;
+  location_id: number | null;
+  contract_id: number | null;
+  location_name: string;
+  work_order_number: string;
+  client_name: string;
+  existing_device_codes?: string;
+}
+
 export interface MachineWorkerRow {
   device_emp_code: string;
   original_machine_name: string;
@@ -42,6 +60,7 @@ export interface MachineWorkerRow {
   work_order_number: string;
   client_name: string;
   is_saved_in_manpower: boolean;
+  same_name_matches?: ExistingManpowerMatch[];
 }
 
 export interface MachineContractOpt {
@@ -58,9 +77,27 @@ interface MachineWorkersResponse {
     total_machine_workers: number;
     saved_in_manpower: number;
     not_saved_unmatched: number;
+    same_name_match_count?: number;
   };
   workers: MachineWorkerRow[];
   contracts: MachineContractOpt[];
+  existing_workers?: ExistingManpowerMatch[];
+}
+
+interface BulkMergeDraftRow {
+  device_emp_code: string;
+  original_machine_name: string;
+  total_punches: number;
+  selected: boolean;
+  target_worker_id: number;
+  matches: ExistingManpowerMatch[];
+}
+
+function normalizeNameKey(raw: string): string {
+  return String(raw || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
 }
 
 const WORK_TYPES = ['Painting', 'Scaffolding', 'Helper', 'General', 'Rigger', 'Welder', 'Supervisor', 'Driver', 'Security'];
@@ -234,7 +271,7 @@ export function PunchingMachineWorkersPanel({
 }) {
   const { activeContractId, activeContract } = useActiveWorkOrder();
 
-  const [statusFilter, setStatusFilter] = useState<'all' | 'unsaved' | 'saved'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'unsaved' | 'same_name' | 'saved'>('all');
   const [woFilter, setWoFilter] = useState('');
   const [search, setSearch] = useState('');
 
@@ -263,6 +300,18 @@ export function PunchingMachineWorkersPanel({
     remarks: '',
   });
   const [savingSingle, setSavingSingle] = useState(false);
+  const [singleMergeWorkerId, setSingleMergeWorkerId] = useState<string>('');
+  const [singleMergeUpdateWo, setSingleMergeUpdateWo] = useState(false);
+  const [mergingSingle, setMergingSingle] = useState(false);
+
+  // Bulk merge modal state
+  const [bulkMergeOpen, setBulkMergeOpen] = useState(false);
+  const [bulkMergeRows, setBulkMergeRows] = useState<BulkMergeDraftRow[]>([]);
+  const [bulkMergeUpdateWo, setBulkMergeUpdateWo] = useState(false);
+  const [bulkMergeContractId, setBulkMergeContractId] = useState('');
+  const [bulkMergeRemarks, setBulkMergeRemarks] = useState('');
+  const [bulkMerging, setBulkMerging] = useState(false);
+  const [bulkMergeError, setBulkMergeError] = useState('');
 
   // Rename / change WO modal state
   const [renameTarget, setRenameTarget] = useState<QuickRenameTarget | null>(null);
@@ -311,16 +360,51 @@ export function PunchingMachineWorkersPanel({
 
   const workers = data?.workers || [];
   const contracts = data?.contracts || [];
+  const existingWorkers = data?.existing_workers || [];
   const summary = data?.summary || {
     total_machine_workers: 0,
     saved_in_manpower: 0,
     not_saved_unmatched: 0,
+    same_name_match_count: 0,
   };
+  const sameNameMatchCount = Number(summary.same_name_match_count || 0);
 
   const unsavedWorkers = useMemo(
     () => workers.filter((w) => !w.is_saved_in_manpower),
     [workers]
   );
+
+  const mergeReadyWorkers = useMemo(
+    () => unsavedWorkers.filter((w) => (w.same_name_matches?.length || 0) > 0),
+    [unsavedWorkers]
+  );
+
+  const selectedMergeReadyWorkers = useMemo(
+    () => mergeReadyWorkers.filter((w) => selectedCodes.has(w.device_emp_code)),
+    [mergeReadyWorkers, selectedCodes]
+  );
+
+  // Live same-name matches inside Single Save Modal (updates as Admin edits/renames the name!)
+  const liveSingleNameMatches = useMemo(() => {
+    if (!saveTarget) return [] as ExistingManpowerMatch[];
+    const key = normalizeNameKey(saveForm.name);
+    if (!key) return [];
+    if (existingWorkers.length > 0) {
+      return existingWorkers.filter((ew) => normalizeNameKey(ew.name) === key);
+    }
+    return (saveTarget.same_name_matches || []).filter((ew) => normalizeNameKey(ew.name) === key);
+  }, [saveTarget, saveForm.name, existingWorkers]);
+
+  useEffect(() => {
+    if (liveSingleNameMatches.length > 0) {
+      const stillValid = liveSingleNameMatches.some((m) => String(m.worker_id) === singleMergeWorkerId);
+      if (!stillValid) {
+        setSingleMergeWorkerId(String(liveSingleNameMatches[0].worker_id));
+      }
+    } else {
+      setSingleMergeWorkerId('');
+    }
+  }, [liveSingleNameMatches, singleMergeWorkerId]);
 
   const allUnsavedSelected =
     unsavedWorkers.length > 0 && unsavedWorkers.every((w) => selectedCodes.has(w.device_emp_code));
@@ -353,7 +437,123 @@ export function PunchingMachineWorkersPanel({
       mobile: '',
       remarks: '',
     });
+    setSingleMergeWorkerId(w.same_name_matches?.[0] ? String(w.same_name_matches[0].worker_id) : '');
+    setSingleMergeUpdateWo(false);
     setError('');
+  }
+
+  function openBulkMergeModal(rowsToReview: MachineWorkerRow[]) {
+    const drafts: BulkMergeDraftRow[] = rowsToReview
+      .filter((w) => !w.is_saved_in_manpower && (w.same_name_matches?.length || 0) > 0)
+      .map((w) => {
+        const matches = w.same_name_matches || [];
+        return {
+          device_emp_code: w.device_emp_code,
+          original_machine_name: w.original_machine_name || w.device_emp_code,
+          total_punches: w.total_punches,
+          selected: true,
+          target_worker_id: matches[0].worker_id,
+          matches,
+        };
+      });
+    if (drafts.length === 0) return;
+    setBulkMergeRows(drafts);
+    setBulkMergeUpdateWo(false);
+    setBulkMergeContractId(bulkContractId || activeContractId || (contracts[0] ? String(contracts[0].id) : ''));
+    setBulkMergeRemarks('');
+    setBulkMergeError('');
+    setBulkMergeOpen(true);
+  }
+
+  async function handleSingleMerge() {
+    if (!saveTarget) return;
+    const targetId = Number(singleMergeWorkerId);
+    if (!Number.isInteger(targetId) || targetId <= 0) {
+      setError('Select an existing Manpower worker to merge into.');
+      return;
+    }
+    setMergingSingle(true);
+    setError('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        merged: {
+          device_emp_code: string;
+          worker_name: string;
+          staff_code: string;
+          work_order_number: string;
+          linked_punches: number;
+        };
+      }>('/api/biometric/merge-to-manpower', {
+        method: 'POST',
+        body: JSON.stringify({
+          device_emp_code: saveTarget.device_emp_code,
+          original_machine_name: saveTarget.original_machine_name,
+          target_worker_id: targetId,
+          contract_id: saveForm.contract_id ? Number(saveForm.contract_id) : null,
+          update_work_order: singleMergeUpdateWo,
+          remarks: saveForm.remarks.trim(),
+        }),
+      });
+      setSaveTarget(null);
+      setSuccess(
+        `Merged Machine ID ${res.merged.device_emp_code} into existing Manpower "${res.merged.worker_name}" (${res.merged.staff_code || `#${targetId}`})${
+          res.merged.work_order_number ? ` · WO ${res.merged.work_order_number}` : ''
+        } (${res.merged.linked_punches} raw punch(es) linked & synced).`
+      );
+      await loadMachineWorkers();
+      onChanged?.();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to merge machine worker into existing Manpower.');
+    } finally {
+      setMergingSingle(false);
+    }
+  }
+
+  async function handleConfirmBulkMerge() {
+    const chosen = bulkMergeRows.filter((r) => r.selected && r.target_worker_id > 0);
+    if (chosen.length === 0) {
+      setBulkMergeError('Select at least one machine worker to merge.');
+      return;
+    }
+    setBulkMerging(true);
+    setBulkMergeError('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        merged_count: number;
+        skipped_count: number;
+        skipped: Array<{ device_emp_code: string; reason: string }>;
+      }>('/api/biometric/merge-to-manpower/bulk', {
+        method: 'POST',
+        body: JSON.stringify({
+          contract_id: bulkMergeContractId ? Number(bulkMergeContractId) : null,
+          update_work_order: bulkMergeUpdateWo,
+          remarks: bulkMergeRemarks.trim(),
+          items: chosen.map((r) => ({
+            device_emp_code: r.device_emp_code,
+            original_machine_name: r.original_machine_name,
+            target_worker_id: r.target_worker_id,
+          })),
+        }),
+      });
+      setBulkMergeOpen(false);
+      setSelectedCodes(new Set());
+      setSuccess(
+        `Merged ${res.merged_count} machine worker(s) into existing Manpower records without creating duplicates${
+          res.skipped_count > 0 ? ` (${res.skipped_count} skipped)` : ''
+        }.`
+      );
+      if (res.skipped_count > 0 && res.skipped?.length) {
+        setError(res.skipped.map((s) => `${s.device_emp_code}: ${s.reason}`).join(' | '));
+      }
+      await loadMachineWorkers();
+      onChanged?.();
+    } catch (err: unknown) {
+      setBulkMergeError(err instanceof Error ? err.message : 'Bulk merge failed.');
+    } finally {
+      setBulkMerging(false);
+    }
   }
 
   async function handleSingleSave(e: React.FormEvent) {
@@ -418,6 +618,24 @@ export function PunchingMachineWorkersPanel({
         ok: boolean;
         saved_count: number;
         skipped_count: number;
+        duplicate_conflict_count?: number;
+        duplicate_conflicts?: Array<{
+          device_emp_code: string;
+          original_machine_name: string;
+          attempted_name: string;
+          reason: string;
+          matches: Array<{
+            worker_id: number;
+            staff_code: string;
+            name: string;
+            mobile: string;
+            designation: string;
+            location_id: number;
+            location_name: string;
+            contract_id: number | null;
+            work_order_number: string | null;
+          }>;
+        }>;
       }>('/api/biometric/save-to-manpower/bulk', {
         method: 'POST',
         body: JSON.stringify({
@@ -434,11 +652,57 @@ export function PunchingMachineWorkersPanel({
       });
       setSelectedCodes(new Set());
       const woObj = contracts.find((c) => String(c.id) === bulkContractId);
-      setSuccess(
-        `Saved ${res.saved_count} machine worker(s) into Manpower${
-          woObj ? ` under WO ${woObj.work_order_number}` : ''
-        }${res.skipped_count > 0 ? ` (${res.skipped_count} skipped)` : ''}.`
-      );
+      const conflictCount = Number(res.duplicate_conflict_count || res.duplicate_conflicts?.length || 0);
+      if (res.saved_count > 0 || conflictCount === 0) {
+        setSuccess(
+          `Saved ${res.saved_count} machine worker(s) into Manpower${
+            woObj ? ` under WO ${woObj.work_order_number}` : ''
+          }${res.skipped_count > 0 ? ` (${res.skipped_count} skipped${conflictCount > 0 ? `, ${conflictCount} same-name match ready to merge` : ''})` : ''}.`
+        );
+      }
+
+      // If any selected workers matched existing Manpower names, immediately open Bulk Merge Review Modal
+      if (res.duplicate_conflicts && res.duplicate_conflicts.length > 0) {
+        const drafts: BulkMergeDraftRow[] = res.duplicate_conflicts
+          .filter((c) => c.matches && c.matches.length > 0)
+          .map((c) => {
+            const origRow = selectedRows.find((r) => r.device_emp_code === c.device_emp_code);
+            const normalizedMatches: ExistingManpowerMatch[] =
+              origRow?.same_name_matches && origRow.same_name_matches.length > 0
+                ? origRow.same_name_matches
+                : c.matches.map((m) => ({
+                    worker_id: m.worker_id,
+                    staff_code: m.staff_code || '',
+                    name: m.name,
+                    mobile: m.mobile || '',
+                    designation: m.designation || '',
+                    work_type: 'General',
+                    daily_wage: 0,
+                    location_id: m.location_id ?? null,
+                    contract_id: m.contract_id ?? null,
+                    location_name: m.location_name || '',
+                    work_order_number: m.work_order_number || '',
+                    client_name: '',
+                  }));
+            return {
+              device_emp_code: c.device_emp_code,
+              original_machine_name: c.original_machine_name || c.attempted_name,
+              total_punches: origRow?.total_punches || 0,
+              selected: true,
+              target_worker_id: normalizedMatches[0].worker_id,
+              matches: normalizedMatches,
+            };
+          });
+        if (drafts.length > 0) {
+          setBulkMergeRows(drafts);
+          setBulkMergeUpdateWo(false);
+          setBulkMergeContractId(bulkContractId);
+          setBulkMergeRemarks('');
+          setBulkMergeError('');
+          setBulkMergeOpen(true);
+        }
+      }
+
       await loadMachineWorkers();
       onChanged?.();
     } catch (err: unknown) {
@@ -483,7 +747,7 @@ export function PunchingMachineWorkersPanel({
       {error && <InlineAlert type="error" message={error} onDismiss={() => setError('')} />}
       {success && <InlineAlert type="success" message={success} onDismiss={() => setSuccess('')} />}
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <StatCell
           label="Total Machine Workers"
           value={summary.total_machine_workers}
@@ -501,7 +765,53 @@ export function PunchingMachineWorkersPanel({
           tone={summary.not_saved_unmatched > 0 ? 'warning' : 'default'}
           subtext="Ready to save Work Order-wise"
         />
+        <StatCell
+          label="Same-Name Matches"
+          value={sameNameMatchCount}
+          tone={sameNameMatchCount > 0 ? 'warning' : 'default'}
+          subtext="Ready to merge with existing Manpower"
+        />
       </div>
+
+      {/* Same-Name Bulk Merge Callout */}
+      {sameNameMatchCount > 0 && (
+        <div className="bg-amber-50 border border-amber-200 rounded-lg p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <GitMerge className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+            <div className="text-xs text-amber-900 space-y-0.5">
+              <div className="font-semibold text-sm">
+                {sameNameMatchCount} machine worker(s) already match existing Manpower names
+              </div>
+              <div className="text-amber-800">
+                Merge them directly into the existing Manpower records to avoid duplicates while preserving existing Worker IDs, bank details, wages &amp; history.
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setStatusFilter('same_name')}
+              className={secondaryBtnCls}
+            >
+              View Only ({sameNameMatchCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (mergeReadyWorkers.length > 0) {
+                  openBulkMergeModal(mergeReadyWorkers);
+                } else {
+                  setStatusFilter('same_name');
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-700 text-white transition-colors"
+            >
+              <GitMerge className="w-4 h-4" />
+              Bulk Merge ({mergeReadyWorkers.length > 0 ? mergeReadyWorkers.length : sameNameMatchCount})
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Filters */}
       <div className="bg-white border border-slate-200 rounded-lg p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
@@ -509,11 +819,12 @@ export function PunchingMachineWorkersPanel({
           <label className={labelCls}>Status</label>
           <select
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as 'all' | 'unsaved' | 'saved')}
+            onChange={(e) => setStatusFilter(e.target.value as 'all' | 'unsaved' | 'same_name' | 'saved')}
             className={inputCls}
           >
             <option value="all">All Machine Workers ({summary.total_machine_workers})</option>
             <option value="unsaved">Not Saved in Manpower ({summary.not_saved_unmatched})</option>
+            <option value="same_name">Same-Name Match — Merge Ready ({sameNameMatchCount})</option>
             <option value="saved">Saved in Manpower ({summary.saved_in_manpower})</option>
           </select>
         </div>
@@ -543,13 +854,18 @@ export function PunchingMachineWorkersPanel({
         </div>
       </div>
 
-      {/* Bulk Save Bar */}
+      {/* Bulk Save / Bulk Merge Bar */}
       {selectedCodes.size > 0 && (
         <div className="bg-slate-900 text-white rounded-lg p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-sm font-semibold">
+            <div className="flex items-center gap-2 text-sm font-semibold flex-wrap">
               <Users className="w-4 h-4 text-sky-400" />
               <span>{selectedCodes.size} unsaved punching machine worker(s) selected</span>
+              {selectedMergeReadyWorkers.length > 0 && (
+                <span className="text-xs font-medium text-amber-300">
+                  ({selectedMergeReadyWorkers.length} match existing Manpower names)
+                </span>
+              )}
             </div>
             <button
               type="button"
@@ -559,7 +875,7 @@ export function PunchingMachineWorkersPanel({
               Clear selection
             </button>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 items-end">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 items-end">
             <div className="lg:col-span-2">
               <label className="block text-[11px] font-medium text-slate-300 mb-1">
                 Target Work Order *
@@ -601,12 +917,23 @@ export function PunchingMachineWorkersPanel({
                 className="w-full rounded-md border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-white font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
               />
             </div>
-            <div>
+            <div className="lg:col-span-2 flex flex-wrap sm:flex-nowrap items-center gap-2">
+              {selectedMergeReadyWorkers.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => openBulkMergeModal(selectedMergeReadyWorkers)}
+                  disabled={bulkSaving || bulkMerging}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md bg-emerald-500 hover:bg-emerald-400 text-slate-950 disabled:opacity-50 transition-colors whitespace-nowrap"
+                >
+                  <GitMerge className="w-4 h-4" />
+                  Bulk Merge ({selectedMergeReadyWorkers.length})
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void handleBulkSave()}
                 disabled={bulkSaving || !bulkContractId}
-                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md bg-sky-500 hover:bg-sky-400 text-slate-950 disabled:opacity-50 transition-colors"
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md bg-sky-500 hover:bg-sky-400 text-slate-950 disabled:opacity-50 transition-colors whitespace-nowrap"
               >
                 <UserPlus className="w-4 h-4" />
                 {bulkSaving ? 'Saving...' : `Save ${selectedCodes.size} to Manpower`}
@@ -702,6 +1029,23 @@ export function PunchingMachineWorkersPanel({
                             {w.mobile ? ` · ${w.mobile}` : ''}
                           </div>
                         </div>
+                      ) : (w.same_name_matches?.length || 0) > 0 ? (
+                        <div className="space-y-0.5">
+                          <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">
+                            <GitMerge className="w-3 h-3 text-amber-700" />
+                            Same Name in Manpower
+                            {w.same_name_matches!.length > 1 ? ` (${w.same_name_matches!.length})` : ''}
+                          </div>
+                          <div className="text-[11px] text-slate-700">
+                            <span className="font-mono font-semibold text-[#0B4EA2]">
+                              {w.same_name_matches![0].staff_code || `#${w.same_name_matches![0].worker_id}`}
+                            </span>{' '}
+                            {w.same_name_matches![0].name}
+                            {w.same_name_matches![0].work_order_number
+                              ? ` · ${w.same_name_matches![0].work_order_number}`
+                              : ''}
+                          </div>
+                        </div>
                       ) : (
                         <span className="text-amber-700 font-medium">Not saved in Manpower yet</span>
                       )}
@@ -714,6 +1058,15 @@ export function PunchingMachineWorkersPanel({
                             {w.work_order_number || 'Unassigned WO'}
                           </div>
                           <div className="text-[11px] text-slate-500">{w.location_name || '—'}</div>
+                        </div>
+                      ) : (w.same_name_matches?.length || 0) > 0 ? (
+                        <div className="text-slate-600">
+                          <div className="font-mono text-[11px]">
+                            {w.same_name_matches![0].work_order_number || 'Unassigned WO'}
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            {w.same_name_matches![0].location_name || '—'}
+                          </div>
                         </div>
                       ) : (
                         <span className="text-slate-400">—</span>
@@ -732,14 +1085,27 @@ export function PunchingMachineWorkersPanel({
                     </td>
                     <td className="py-3 px-3 text-right whitespace-nowrap">
                       {!w.is_saved_in_manpower ? (
-                        <button
-                          type="button"
-                          onClick={() => openSaveModal(w)}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-[#0B4EA2] text-white hover:bg-[#093d80] transition-colors"
-                        >
-                          <UserPlus className="w-3.5 h-3.5" />
-                          Save to Manpower
-                        </button>
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {(w.same_name_matches?.length || 0) > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => openBulkMergeModal([w])}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md bg-emerald-600 text-white hover:bg-emerald-700 transition-colors"
+                              title="Merge with existing same-name Manpower worker"
+                            >
+                              <GitMerge className="w-3.5 h-3.5" />
+                              Merge
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openSaveModal(w)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-[#0B4EA2] text-white hover:bg-[#093d80] transition-colors"
+                          >
+                            <UserPlus className="w-3.5 h-3.5" />
+                            Save to Manpower
+                          </button>
+                        </div>
                       ) : (
                         <button
                           type="button"
@@ -812,6 +1178,66 @@ export function PunchingMachineWorkersPanel({
                 You can edit/rename the machine name here before saving. The original machine name stays stored for audit.
               </p>
             </div>
+
+            {/* Same-Name Merge Card inside Single Save Modal */}
+            {liveSingleNameMatches.length > 0 && (
+              <div className="bg-amber-50 border border-amber-300 rounded-lg p-3.5 space-y-2.5">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <div className="text-xs text-amber-900">
+                    <div className="font-semibold">
+                      Same-Name Manpower Worker Already Exists ({liveSingleNameMatches.length})
+                    </div>
+                    <div className="text-amber-800 mt-0.5">
+                      Instead of creating a duplicate worker, you can merge this punching machine ID directly into the existing Manpower record.
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-amber-900 mb-1">
+                    Select Existing Manpower Worker to Merge Into
+                  </label>
+                  <select
+                    value={singleMergeWorkerId}
+                    onChange={(e) => setSingleMergeWorkerId(e.target.value)}
+                    className={inputCls}
+                  >
+                    {liveSingleNameMatches.map((m) => (
+                      <option key={m.worker_id} value={m.worker_id}>
+                        {m.name} ({m.staff_code || `ID #${m.worker_id}`})
+                        {m.work_order_number ? ` — WO ${m.work_order_number}` : ''}
+                        {m.location_name ? ` · ${m.location_name}` : ''}
+                        {m.mobile ? ` · ${m.mobile}` : ''}
+                        {m.existing_device_codes ? ` [Machine ID: ${m.existing_device_codes}]` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-amber-900 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={singleMergeUpdateWo}
+                    onChange={(e) => setSingleMergeUpdateWo(e.target.checked)}
+                    className="rounded border-amber-400"
+                  />
+                  <span>Also update existing worker&apos;s Work Order to the selected WO below</span>
+                </label>
+
+                <div className="flex items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={() => void handleSingleMerge()}
+                    disabled={mergingSingle || savingSingle || !singleMergeWorkerId}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50 transition-colors"
+                  >
+                    <GitMerge className="w-3.5 h-3.5" />
+                    {mergingSingle ? 'Merging...' : 'Merge with Existing Manpower'}
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div>
               <label className={labelCls}>Work Order *</label>
@@ -895,17 +1321,222 @@ export function PunchingMachineWorkersPanel({
                 type="button"
                 onClick={() => setSaveTarget(null)}
                 className={secondaryBtnCls}
-                disabled={savingSingle}
+                disabled={savingSingle || mergingSingle}
               >
                 Cancel
               </button>
-              <button type="submit" className={primaryBtnCls} disabled={savingSingle}>
+              <button type="submit" className={primaryBtnCls} disabled={savingSingle || mergingSingle}>
                 <UserPlus className="w-4 h-4" />
-                {savingSingle ? 'Saving to Manpower...' : 'Save to Manpower List'}
+                {savingSingle ? 'Saving to Manpower...' : 'Save as Separate Worker'}
               </button>
             </div>
           </form>
         )}
+      </Modal>
+
+      {/* Bulk / Single Merge Confirmation Modal */}
+      <Modal
+        open={bulkMergeOpen}
+        title={
+          bulkMergeRows.length === 1
+            ? `Merge Machine Worker into Existing Manpower — ID ${bulkMergeRows[0].device_emp_code}`
+            : `Bulk Merge Machine Workers into Existing Manpower (${bulkMergeRows.filter((r) => r.selected).length} selected)`
+        }
+        onClose={() => !bulkMerging && setBulkMergeOpen(false)}
+        maxWidth="max-w-3xl"
+      >
+        <div className="space-y-4">
+          {bulkMergeError && (
+            <InlineAlert type="error" message={bulkMergeError} onDismiss={() => setBulkMergeError('')} />
+          )}
+
+          <div className="bg-emerald-50 border border-emerald-200 rounded-md p-3 text-xs text-emerald-900">
+            <strong>Safe Merge:</strong> Links each punching machine ID and syncs all raw punches &amp; attendance directly into the selected existing Manpower worker. Existing Worker ID, Staff Code, mobile, bank details, wages, documents, and audit history remain 100% preserved.
+          </div>
+
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="text-slate-600">
+              Selected: <strong>{bulkMergeRows.filter((r) => r.selected).length}</strong> / {bulkMergeRows.length}
+            </span>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setBulkMergeRows((prev) => prev.map((r) => ({ ...r, selected: true })))}
+                className="text-[#0B4EA2] hover:underline font-medium"
+              >
+                Select All
+              </button>
+              <button
+                type="button"
+                onClick={() => setBulkMergeRows((prev) => prev.map((r) => ({ ...r, selected: false })))}
+                className="text-slate-600 hover:underline font-medium"
+              >
+                Deselect All
+              </button>
+            </div>
+          </div>
+
+          <div className="border border-slate-200 rounded-lg overflow-x-auto max-h-80 overflow-y-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-600">
+                <tr>
+                  <th className="py-2.5 px-3 w-8">
+                    <input
+                      type="checkbox"
+                      checked={bulkMergeRows.length > 0 && bulkMergeRows.every((r) => r.selected)}
+                      onChange={(e) =>
+                        setBulkMergeRows((prev) => prev.map((r) => ({ ...r, selected: e.target.checked })))
+                      }
+                      className="rounded border-slate-300"
+                    />
+                  </th>
+                  <th className="py-2.5 px-3">Machine Worker</th>
+                  <th className="py-2.5 px-3">Merge Into Existing Manpower Worker</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {bulkMergeRows.map((row, idx) => {
+                  const chosenTarget =
+                    row.matches.find((m) => m.worker_id === row.target_worker_id) || row.matches[0];
+                  return (
+                    <tr key={row.device_emp_code} className={row.selected ? 'bg-emerald-50/30' : 'opacity-60'}>
+                      <td className="py-2.5 px-3 align-top">
+                        <input
+                          type="checkbox"
+                          checked={row.selected}
+                          onChange={(e) =>
+                            setBulkMergeRows((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, selected: e.target.checked } : item
+                              )
+                            )
+                          }
+                          className="rounded border-slate-300 mt-0.5"
+                        />
+                      </td>
+                      <td className="py-2.5 px-3 align-top">
+                        <div className="font-mono font-semibold text-[#0B4EA2]">{row.device_emp_code}</div>
+                        <div className="font-medium text-slate-900">{row.original_machine_name}</div>
+                        {row.total_punches > 0 && (
+                          <div className="text-[11px] text-slate-500 font-mono">{row.total_punches} punches</div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 align-top">
+                        {row.matches.length > 1 ? (
+                          <select
+                            value={row.target_worker_id}
+                            onChange={(e) => {
+                              const nextId = Number(e.target.value);
+                              setBulkMergeRows((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx ? { ...item, target_worker_id: nextId } : item
+                                )
+                              );
+                            }}
+                            className={inputCls}
+                          >
+                            {row.matches.map((m) => (
+                              <option key={m.worker_id} value={m.worker_id}>
+                                {m.name} ({m.staff_code || `ID #${m.worker_id}`})
+                                {m.work_order_number ? ` — WO ${m.work_order_number}` : ''}
+                                {m.location_name ? ` · ${m.location_name}` : ''}
+                                {m.mobile ? ` · ${m.mobile}` : ''}
+                                {m.existing_device_codes ? ` [Machine ID: ${m.existing_device_codes}]` : ''}
+                              </option>
+                            ))}
+                          </select>
+                        ) : chosenTarget ? (
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono font-semibold text-[#0B4EA2]">
+                                {chosenTarget.staff_code || `ID #${chosenTarget.worker_id}`}
+                              </span>
+                              <span className="font-semibold text-slate-900">{chosenTarget.name}</span>
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              {chosenTarget.work_order_number ? `WO ${chosenTarget.work_order_number}` : 'No WO'}
+                              {chosenTarget.location_name ? ` · ${chosenTarget.location_name}` : ''}
+                              {chosenTarget.mobile ? ` · ${chosenTarget.mobile}` : ''}
+                            </div>
+                            {chosenTarget.existing_device_codes && (
+                              <div className="text-[11px] text-amber-700 font-medium">
+                                Already linked to Machine ID: {chosenTarget.existing_device_codes}
+                              </div>
+                            )}
+                          </div>
+                        ) : null}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="bg-slate-50 border border-slate-200 rounded-md p-3 space-y-2.5">
+            <label className="flex items-center gap-2 text-xs text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={bulkMergeUpdateWo}
+                onChange={(e) => setBulkMergeUpdateWo(e.target.checked)}
+                className="rounded border-slate-300"
+              />
+              <span>
+                Also update merged workers&apos; Work Order (unchecked = keep each existing worker&apos;s current Work Order)
+              </span>
+            </label>
+            {bulkMergeUpdateWo && (
+              <select
+                value={bulkMergeContractId}
+                onChange={(e) => setBulkMergeContractId(e.target.value)}
+                className={inputCls}
+              >
+                <option value="">Select Work Order...</option>
+                {contracts.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.work_order_number} — {c.location_name} ({c.client_name})
+                  </option>
+                ))}
+              </select>
+            )}
+            <div>
+              <label className={labelCls}>Audit Remarks (Optional)</label>
+              <input
+                type="text"
+                value={bulkMergeRemarks}
+                onChange={(e) => setBulkMergeRemarks(e.target.value)}
+                placeholder="e.g. Linked punching machine IDs to existing Manpower workers"
+                className={inputCls}
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => setBulkMergeOpen(false)}
+              className={secondaryBtnCls}
+              disabled={bulkMerging}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleConfirmBulkMerge()}
+              disabled={
+                bulkMerging ||
+                bulkMergeRows.filter((r) => r.selected).length === 0 ||
+                (bulkMergeUpdateWo && !bulkMergeContractId)
+              }
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50 transition-colors"
+            >
+              <GitMerge className="w-4 h-4" />
+              {bulkMerging
+                ? 'Merging...'
+                : `Confirm Merge (${bulkMergeRows.filter((r) => r.selected).length})`}
+            </button>
+          </div>
+        </div>
       </Modal>
 
       {/* Rename / Change Work Order Modal */}

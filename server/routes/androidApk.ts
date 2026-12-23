@@ -204,20 +204,9 @@ function getResolvedAssetLinksConfig(): {
     };
   }
 
-  const envPkg = String(process.env.ANDROID_PACKAGE_NAME || '').trim();
-  const envFps = parseFingerprints(process.env.ANDROID_SHA256_FINGERPRINTS || '');
-  if (envPkg && ANDROID_PACKAGE_REGEX.test(envPkg) && envFps.length > 0) {
-    return {
-      package_name: envPkg,
-      fingerprints: envFps,
-      source: 'environment',
-      updated_at: '',
-    };
-  }
-
   return {
-    package_name: dbPkg || envPkg || '',
-    fingerprints: dbFps.length > 0 ? dbFps : envFps,
+    package_name: dbPkg || '',
+    fingerprints: dbFps,
     source: 'unconfigured',
     updated_at: cfg?.updated_at || '',
   };

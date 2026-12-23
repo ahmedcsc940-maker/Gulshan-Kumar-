@@ -5,7 +5,7 @@ import path from 'path';
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
 function loadOrCreateMfaKey(): Buffer {
-  const envKey = process.env.FIELD_ENCRYPTION_KEY?.trim() || process.env.MFA_ENCRYPTION_KEY?.trim();
+  const envKey = process.env.MFA_ENCRYPTION_KEY?.trim();
   if (envKey && envKey.length >= 16) {
     return crypto.createHash('sha256').update(`gk-cms-mfa:${envKey}`).digest();
   }

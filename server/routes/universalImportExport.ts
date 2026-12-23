@@ -26,6 +26,7 @@ import {
   upsertWorkerDuplicateReview,
 } from '../workerDuplicateDetector.ts';
 import { commitBankAccountImportRows, previewBankAccountImportRows } from '../bankAccountImporter.ts';
+import { findTableDuplicates, isAdminDuplicateOverrideAuthorized, normalizeEntityName } from '../duplicateGuard.ts';
 
 export const universalImportExportRouter = Router();
 universalImportExportRouter.use('/universal-io', requireAuth);
@@ -1292,8 +1293,8 @@ universalImportExportRouter.post(
           if (moduleId === 'locations') {
             const name = String(r.name || '').trim();
             if (!name) { skipped++; continue; }
-            const dup = db.prepare(`SELECT id FROM locations WHERE LOWER(TRIM(name)) = LOWER(?) AND is_deleted = 0 LIMIT 1`).get(name);
-            if (dup) { skipped++; continue; }
+            const locDups = findTableDuplicates({ table: 'locations', column: 'name', value: name });
+            if (locDups.length > 0) { skipped++; continue; }
             db.prepare(`INSERT INTO locations (name, address, work_type, is_active, created_by) VALUES (?, ?, ?, 1, ?)`)
               .run(name, String(r.address || '').trim(), String(r.work_type || 'Both').trim() || 'Both', user.id);
             inserted++;
@@ -1301,8 +1302,8 @@ universalImportExportRouter.post(
             const wo = String(r.work_order_number || '').trim();
             const client = String(r.client_name || '').trim();
             if (!wo || !client) { skipped++; continue; }
-            const dup = db.prepare(`SELECT id FROM contracts WHERE LOWER(TRIM(work_order_number)) = LOWER(?) AND is_deleted = 0 LIMIT 1`).get(wo);
-            if (dup) { skipped++; continue; }
+            const woDups = findTableDuplicates({ table: 'contracts', column: 'work_order_number', value: wo, mode: 'code' });
+            if (woDups.length > 0) { skipped++; continue; }
             const today = new Date().toISOString().slice(0, 10);
             db.prepare(
               `INSERT INTO contracts (location_id, work_order_number, client_name, contract_value, start_date, end_date, description, status, created_by)
@@ -1372,10 +1373,20 @@ universalImportExportRouter.post(
             const cat = String(r.category || 'General').trim() || 'General';
             const txRaw = String(r.transaction_type || 'Received').trim();
             const txType = ['Received', 'Issued', 'Returned'].includes(txRaw) ? txRaw : 'Received';
-            let item = db
-              .prepare(`SELECT id, unit FROM material_items WHERE is_deleted = 0 AND location_id = ? AND LOWER(TRIM(name)) = LOWER(?) LIMIT 1`)
-              .get(locId, name) as { id: number; unit: string } | undefined;
-            if (!item) {
+            const existingMatMatches = findTableDuplicates({
+              table: 'material_items',
+              column: 'name',
+              value: name,
+              extraWhere: [{ sql: 'location_id = ?', params: [locId] }],
+              selectCols: ['unit'],
+            });
+            let item =
+              existingMatMatches.length > 0
+                ? (db
+                    .prepare(`SELECT id, unit FROM material_items WHERE id = ? LIMIT 1`)
+                    .get(Number(existingMatMatches[0].id)) as { id: number; unit: string } | undefined)
+                : undefined;
+            if (!item && normalizeEntityName(name)) {
               const code = `MAT-${Date.now().toString().slice(-5)}-${idx + 1}`;
               const ins = db
                 .prepare(
@@ -1385,6 +1396,7 @@ universalImportExportRouter.post(
                 .run(code, name, cat, locId, conId, unit, user.id);
               item = { id: Number(ins.lastInsertRowid), unit };
             }
+            if (!item) { skipped++; continue; }
             const rate = parseNumeric(r.unit_rate);
             const amt = parseNumeric(r.amount) || Math.round(qty * rate * 100) / 100;
             db.prepare(
@@ -1411,11 +1423,16 @@ universalImportExportRouter.post(
             const dob = normalizeWorkerDob(r.date_of_birth);
             const mobile = String(r.mobile || '').replace(/\D/g, '').slice(-10);
             const dupEval = evaluateWorkerDuplicateAgainstDb({ name });
-            const allowFlagged = Boolean(req.body?.confirm_duplicates) || Boolean(r._confirm_duplicate);
+            // Only Admin is allowed to explicitly approve importing duplicate worker names; non-Admin can never override.
+            const allowFlagged =
+              user.role === 'admin' &&
+              (Boolean(req.body?.confirm_duplicates) ||
+                Boolean(r._confirm_duplicate) ||
+                isAdminDuplicateOverrideAuthorized(req));
             if (dupEval.status !== 'NONE' && !allowFlagged) {
               const top = dupEval.matches[0];
               errors.push(
-                `Row #${rowNo}: ${dupEval.warning_label} — "${name}" matches ${dupEval.matches.length} existing worker(s) (e.g. ${top?.staff_code || `#${top?.worker_id}`} · ${top?.location_name || 'Site'}). Skipped safely without altering existing data.`
+                `Row #${rowNo}: ${dupEval.warning_label} — "${name}" matches ${dupEval.matches.length} existing worker(s) (e.g. ${top?.staff_code || `#${top?.worker_id}`} · ${top?.location_name || 'Site'}). Skipped safely — only Admin can approve duplicate entries.`
               );
               skipped++;
               continue;

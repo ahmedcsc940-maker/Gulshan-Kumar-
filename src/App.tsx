@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   MapPin,
@@ -50,6 +50,9 @@ import {
   BedDouble,
   UtensilsCrossed,
   Flame,
+  GitMerge,
+  HardDrive,
+  Monitor,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -58,9 +61,12 @@ import {
   hasGranularPermission,
   isHrUser,
   isSupervisorUser,
+  registerAdminDuplicatePromptHandler,
   retryLastFailedSave,
   setAuthToken,
   subscribeSessionExpired,
+  type AdminDuplicatePromptDecision,
+  type AdminDuplicatePromptPayload,
   type AuthUser,
   type UserRole,
 } from './lib/api';
@@ -81,6 +87,30 @@ import { UniversalImportExportBar } from './components/UniversalImportExportBar'
 import { WorkOrderProvider, useActiveWorkOrder } from './lib/workOrderContext';
 import { COMPANY_BRAND, CompanyBrandLockup, CompanyLogoMark } from './components/CompanyBrand';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallBanner';
+import { lazyWithRetry as lazy } from './lib/lazyWithRetry';
+import {
+  getPcFolderState,
+  initPcFolderBackupState,
+  reauthorizePcBackupFolder,
+  startPcFolderRealtimeObserver,
+  stopPcFolderRealtimeObserver,
+  subscribePcFolderState,
+  type PcFolderBackupState,
+} from './lib/pcFolderBackup';
+import {
+  getDrDirectFolderState,
+  initDrDirectFolderState,
+  resumeDrDirectFolderPermission,
+  startDrDirectFolderRealtimeObserver,
+  stopDrDirectFolderRealtimeObserver,
+  subscribeDrDirectFolderState,
+  type DrDirectFolderState,
+} from './lib/drDirectFolderSync';
+import {
+  startOfflineDriveBufferObserver,
+  stopOfflineDriveBufferObserver,
+} from './lib/offlineDriveBuffer';
+import { consumeBridgeHashFromLocation } from './lib/windowsDesktopBridge';
 
 const AuthScreen = lazy(() => import('./components/AuthScreen').then((m) => ({ default: m.AuthScreen })));
 const PublicCompanyWebsite = lazy(() =>
@@ -197,6 +227,9 @@ const PermissionsAssignmentsModule = lazy(() =>
 const AndroidAppApkModule = lazy(() =>
   import('./components/AndroidAppApkModule').then((m) => ({ default: m.AndroidAppApkModule }))
 );
+const WindowsAppExeModule = lazy(() =>
+  import('./components/WindowsAppExeModule').then((m) => ({ default: m.WindowsAppExeModule }))
+);
 const BiometricAttendanceModule = lazy(() =>
   import('./components/BiometricAttendanceModule').then((m) => ({ default: m.BiometricAttendanceModule }))
 );
@@ -216,6 +249,9 @@ const AccommodationKitchenModule = lazy(() =>
 );
 const OnlineDocumentWorkspaceModule = lazy(() =>
   import('./components/OnlineDocumentWorkspaceModule').then((m) => ({ default: m.OnlineDocumentWorkspaceModule }))
+);
+const DuplicateControlCenterModule = lazy(() =>
+  import('./components/DuplicateControlCenterModule').then((m) => ({ default: m.DuplicateControlCenterModule }))
 );
 import {
   isAdminLoginRoute,
@@ -239,6 +275,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'staff-portal', label: 'My Worker Portal', group: 'Personal', roles: ['staff'], icon: <HardHat className="w-4 h-4" /> },
   { id: 'notifications', label: 'Notifications', group: 'Overview', roles: ['admin', 'manager', 'staff'], icon: <Bell className="w-4 h-4" /> },
   { id: 'android-app', label: 'Android App (APK)', group: 'Overview', roles: ['admin', 'manager', 'staff'], icon: <Smartphone className="w-4 h-4" /> },
+  { id: 'windows-app', label: 'Windows App (.exe)', group: 'Overview', roles: ['admin', 'manager', 'staff'], icon: <Monitor className="w-4 h-4" /> },
   { id: 'reports', label: 'Reports & Export', group: 'Overview', roles: ['admin', 'manager'], icon: <BarChart3 className="w-4 h-4" /> },
 
   { id: 'locations', label: 'Locations', group: 'Site Operations', roles: ['admin', 'manager'], icon: <MapPin className="w-4 h-4" /> },
@@ -285,6 +322,7 @@ const NAV_ITEMS: NavItem[] = [
 
   { id: 'users', label: 'User Accounts', group: 'Admin Control', roles: ['admin'], icon: <Shield className="w-4 h-4" /> },
   { id: 'permissions-assignments', label: 'Permissions & Assignments', group: 'Admin Control', roles: ['admin'], icon: <ShieldCheck className="w-4 h-4" /> },
+  { id: 'duplicate-control', label: 'Duplicate Control & Policy', group: 'Admin Control', roles: ['admin'], icon: <GitMerge className="w-4 h-4" /> },
   { id: 'audit-backup', label: 'Backup & Audit', group: 'Admin Control', roles: ['admin'], icon: <Database className="w-4 h-4" /> },
   { id: 'system-health', label: 'System Health', group: 'Admin Control', roles: ['admin'], icon: <Activity className="w-4 h-4" /> },
   { id: 'archived-files', label: 'Archived & Recovery', group: 'Admin Control', roles: ['admin'], icon: <Archive className="w-4 h-4" /> },
@@ -294,6 +332,7 @@ const HR_ALLOWED_MODULE_IDS = new Set([
   'dashboard',
   'notifications',
   'android-app',
+  'windows-app',
   'reports',
   'locations',
   'contracts',
@@ -434,6 +473,8 @@ export default function App() {
   const [pendingAttApprovalCount, setPendingAttApprovalCount] = useState(0);
   const [pendingLeaveCount, setPendingLeaveCount] = useState(0);
   const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus>(() => getCloudSyncStatus());
+  const [pcFolderStatus, setPcFolderStatus] = useState<PcFolderBackupState>(() => getPcFolderState());
+  const [drDirectStatus, setDrDirectStatus] = useState<DrDirectFolderState>(() => getDrDirectFolderState());
   const [signedOutNotice, setSignedOutNotice] = useState('');
   const [portalRecentWork, setPortalRecentWork] = useState<{
     last_module: string | null;
@@ -531,11 +572,30 @@ export default function App() {
   }
 
   useEffect(() => {
-    setCloudSyncAdminSessionActive(user?.role === 'admin');
+    const isAdmin = user?.role === 'admin';
+    setCloudSyncAdminSessionActive(isAdmin);
+    if (isAdmin) {
+      const stopPc = startPcFolderRealtimeObserver();
+      const stopDrDirect = startDrDirectFolderRealtimeObserver();
+      const stopOfflineDrive = startOfflineDriveBufferObserver();
+      return () => {
+        stopPc();
+        stopDrDirect();
+        stopOfflineDrive();
+      };
+    }
+    stopPcFolderRealtimeObserver();
+    stopDrDirectFolderRealtimeObserver();
+    stopOfflineDriveBufferObserver();
+    return undefined;
   }, [user?.role]);
 
   useEffect(() => {
     const unsubscribe = subscribeCloudSyncStatus(setCloudStatus);
+    const unsubscribePcFolder = subscribePcFolderState(setPcFolderStatus);
+    const unsubscribeDrDirect = subscribeDrDirectFolderState(setDrDirectStatus);
+    void initPcFolderBackupState();
+    void initDrDirectFolderState();
     const cleanupOffline = initOfflineQueueSync(getAuthToken);
     let checkingExpiry = false;
     const unsubscribeExpired = subscribeSessionExpired(() => {
@@ -563,13 +623,46 @@ export default function App() {
         setDataRefreshVersion((v) => v + 1);
       }
     });
+    consumeBridgeHashFromLocation();
     void checkAuthStatus();
+    // Quietly preload Dashboard chunk so login-to-dashboard transition renders immediately
+    const preloadTimer = window.setTimeout(() => {
+      void import('./components/DashboardReports').catch(() => {});
+    }, 350);
     return () => {
+      window.clearTimeout(preloadTimer);
       unsubscribe();
+      unsubscribePcFolder();
+      unsubscribeDrDirect();
       unsubscribeExpired();
       cleanupOffline();
     };
   }, []);
+
+  const [adminDuplicatePrompt, setAdminDuplicatePrompt] = useState<{
+    payload: AdminDuplicatePromptPayload;
+    resolve: (decision: AdminDuplicatePromptDecision) => void;
+  } | null>(null);
+  const [dupMergeTargetId, setDupMergeTargetId] = useState<number>(0);
+  const [dupDecisionNotes, setDupDecisionNotes] = useState<string>('');
+
+  useEffect(() => {
+    if (!user || (user.role !== 'admin' && user.role !== 'manager')) {
+      return registerAdminDuplicatePromptHandler(null);
+    }
+    return registerAdminDuplicatePromptHandler(
+      (payload) =>
+        new Promise<AdminDuplicatePromptDecision>((resolve) => {
+          const firstNumericId = Number(payload.existing_matches?.[0]?.id) || 0;
+          setDupMergeTargetId(firstNumericId);
+          setDupDecisionNotes('');
+          setAdminDuplicatePrompt((prev) => {
+            if (prev) prev.resolve({ action: 'skip' });
+            return { payload, resolve };
+          });
+        })
+    );
+  }, [user]);
 
   // Dynamically enforce search-engine indexing boundaries & per-page public SEO metadata:
   // Private/authenticated views, /login & /gk-admin-access -> noindex, nofollow, noarchive
@@ -630,7 +723,11 @@ export default function App() {
   useEffect(() => {
     if (!user) return;
     let cancelled = false;
-    void flushOfflineQueue(getAuthToken);
+    void flushOfflineQueue(getAuthToken).then((res) => {
+      if (!cancelled && res.synced > 0) {
+        setDataRefreshVersion((v) => v + 1);
+      }
+    });
     if (user.role === 'staff') {
       setActiveModule('staff-portal');
     } else if (isSupervisorUser(user)) {
@@ -645,7 +742,8 @@ export default function App() {
     setBootstrapAlerts(null);
 
     // Single consolidated post-login bootstrap request (replaces 5 separate startup requests)
-    apiFetch<{
+    let syncPollTimer: number | null = null;
+    const applyBootstrapPayload = (boot: {
       alerts?: Array<{
         id: string;
         category: string;
@@ -695,19 +793,72 @@ export default function App() {
         labour_license_no?: string;
         iocl_vendor_code?: string;
       } | null;
-    }>('/api/auth/bootstrap')
+      hydration?: {
+        done: boolean;
+        pending: boolean;
+        status: string;
+        revision: string;
+        restored_tables: number;
+        restored_files: number;
+      };
+    }) => {
+      if (cancelled) return;
+      if (boot.recent_work) setPortalRecentWork(boot.recent_work);
+      if (Array.isArray(boot.alerts)) setBootstrapAlerts(boot.alerts);
+      setAlertCount(boot.alert_count || 0);
+      setPendingAttApprovalCount(user.role === 'admin' ? boot.pending_attendance_approval_count || 0 : 0);
+      setPendingLeaveCount(user.role === 'admin' || user.role === 'manager' ? boot.pending_leave_count || 0 : 0);
+      if (boot.statutory_config) setReportCompanyHeader(boot.statutory_config);
+    };
+
+    apiFetch<Parameters<typeof applyBootstrapPayload>[0]>('/api/auth/bootstrap')
       .then((boot) => {
         if (cancelled) return;
-        if (boot.recent_work) setPortalRecentWork(boot.recent_work);
-        if (Array.isArray(boot.alerts)) setBootstrapAlerts(boot.alerts);
-        setAlertCount(boot.alert_count || 0);
-        setPendingAttApprovalCount(user.role === 'admin' ? boot.pending_attendance_approval_count || 0 : 0);
-        setPendingLeaveCount(user.role === 'admin' || user.role === 'manager' ? boot.pending_leave_count || 0 : 0);
-        if (boot.statutory_config) setReportCompanyHeader(boot.statutory_config);
+        applyBootstrapPayload(boot);
+
+        // If the server just restarted and is finishing background hydration of the last saved snapshot,
+        // wait briefly and seamlessly refresh the workspace as soon as restoration finishes.
+        if (boot.hydration?.pending) {
+          const initialRev = boot.hydration.revision || '';
+          let attempts = 0;
+          const pollHydration = () => {
+            if (cancelled || attempts >= 12) return;
+            attempts += 1;
+            syncPollTimer = window.setTimeout(() => {
+              if (cancelled) return;
+              apiFetch<{
+                hydration?: {
+                  done: boolean;
+                  pending: boolean;
+                  revision: string;
+                  restored_tables: number;
+                };
+              }>('/api/auth/sync-state', { timeoutMs: 5000 })
+                .then((st) => {
+                  if (cancelled) return;
+                  const h = st.hydration;
+                  if (h && !h.pending) {
+                    if (h.restored_tables > 0 || (h.revision && h.revision !== initialRev)) {
+                      setDataRefreshVersion((v) => v + 1);
+                      apiFetch<Parameters<typeof applyBootstrapPayload>[0]>('/api/auth/bootstrap')
+                        .then((freshBoot) => applyBootstrapPayload(freshBoot))
+                        .catch(() => {});
+                    }
+                    return;
+                  }
+                  pollHydration();
+                })
+                .catch(() => {
+                  pollHydration();
+                });
+            }, 800);
+          };
+          pollHydration();
+        }
       })
       .catch(() => {});
 
-    // Defer background cloud hydration so initial Admin login and dashboard render stay fast
+    // Defer background Firestore check so initial Admin login and dashboard render stay instant
     let hydrateTimer: number | null = null;
     if (user.role === 'admin') {
       hydrateTimer = window.setTimeout(() => {
@@ -723,12 +874,13 @@ export default function App() {
               .catch(() => {});
           }
         });
-      }, 2500);
+      }, 1500);
     }
 
     return () => {
       cancelled = true;
       if (hydrateTimer !== null) window.clearTimeout(hydrateTimer);
+      if (syncPollTimer !== null) window.clearTimeout(syncPollTimer);
     };
   }, [user?.id, user?.role]);
 
@@ -813,7 +965,7 @@ export default function App() {
     if (user.role === 'admin' || user.role === 'staff') return true;
 
     if (hasCustomGranular) {
-      if (item.id === 'notifications' || item.id === 'android-app') return true;
+      if (item.id === 'notifications' || item.id === 'android-app' || item.id === 'windows-app') return true;
       if (item.id === 'supervisor-dashboard') return userIsSupervisor && hasGranularPermission(user, 'dashboard_view');
       if (item.id === 'dashboard') return !userIsSupervisor && hasGranularPermission(user, 'dashboard_view');
       if (item.id === 'reports') return hasGranularPermission(user, 'reports_view') || hasGranularPermission(user, 'reports_export');
@@ -866,7 +1018,7 @@ export default function App() {
     }
 
     if (userIsSupervisor) {
-      if (item.id === 'supervisor-dashboard' || item.id === 'notifications' || item.id === 'android-app') return true;
+      if (item.id === 'supervisor-dashboard' || item.id === 'notifications' || item.id === 'android-app' || item.id === 'windows-app') return true;
       if (item.id === 'attendance' || item.id === 'selfie-punch') return Boolean(user.permissions?.can_submit_attendance);
       if (item.id === 'manpower') return Boolean(user.permissions?.can_view_workers);
       if (item.id === 'materials') return Boolean(user.permissions?.can_view_materials);
@@ -1029,6 +1181,8 @@ export default function App() {
         return user!.role === 'admin' ? <UsersModule /> : null;
       case 'permissions-assignments':
         return user!.role === 'admin' ? <PermissionsAssignmentsModule user={user!} /> : null;
+      case 'duplicate-control':
+        return user!.role === 'admin' ? <DuplicateControlCenterModule /> : null;
       case 'archived-files':
         return user!.role === 'admin' ? <ArchivedFilesModule /> : null;
       case 'audit-backup':
@@ -1041,6 +1195,13 @@ export default function App() {
         return <NotificationsModule onNavigate={navigateTo} />;
       case 'android-app':
         return <AndroidAppApkModule user={user!} />;
+      case 'windows-app':
+        return (
+          <WindowsAppExeModule
+            user={user!}
+            onOpenBackupBridge={user!.role === 'admin' ? () => navigateTo('audit-backup') : undefined}
+          />
+        );
       default:
         return null;
     }
@@ -1274,6 +1435,82 @@ export default function App() {
                   </span>
                 </span>
               ) : null}
+
+              {user.role === 'admin' && drDirectStatus.linked && drDirectStatus.autoSyncEnabled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (drDirectStatus.permissionState === 'prompt') {
+                      void resumeDrDirectFolderPermission().catch(() => {});
+                    } else {
+                      navigateTo('backup');
+                    }
+                  }}
+                  title={
+                    drDirectStatus.permissionState === 'prompt'
+                      ? `Click once to resume real-time DR auto-save to "${drDirectStatus.folderName}"`
+                      : drDirectStatus.lastVerifiedAt
+                      ? `DR Office Folder "${drDirectStatus.folderName}" · Seq #${drDirectStatus.lastVerifiedSeq} · Last verified ${new Date(drDirectStatus.lastVerifiedAt).toLocaleString('en-IN')}`
+                      : `DR Office Folder "${drDirectStatus.folderName}" connected`
+                  }
+                  className={`hidden xl:inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium whitespace-nowrap ${
+                    drDirectStatus.permissionState === 'prompt'
+                      ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                      : drDirectStatus.syncing
+                      ? 'bg-blue-50 text-[#0B4EA2] border-blue-200'
+                      : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                  }`}
+                >
+                  <HardDrive className="w-3 h-3" />
+                  <span>
+                    {drDirectStatus.permissionState === 'prompt'
+                      ? 'Resume PC Auto-Save'
+                      : drDirectStatus.syncing
+                      ? 'PC DR Saving...'
+                      : drDirectStatus.realtimeStreamConnected
+                      ? 'PC DR Sync · Live'
+                      : 'PC DR Sync'}
+                  </span>
+                </button>
+              )}
+
+              {user.role === 'admin' && !drDirectStatus.linked && pcFolderStatus.linked && pcFolderStatus.autoSyncEnabled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (pcFolderStatus.permissionState === 'prompt') {
+                      void reauthorizePcBackupFolder().catch(() => {});
+                    } else {
+                      navigateTo('backup');
+                    }
+                  }}
+                  title={
+                    pcFolderStatus.permissionState === 'prompt'
+                      ? `Click once to resume real-time auto-save to "${pcFolderStatus.folderName}"`
+                      : pcFolderStatus.lastBackupAt
+                      ? `Hard Disk Folder "${pcFolderStatus.folderName}" · Last saved ${new Date(pcFolderStatus.lastBackupAt).toLocaleString('en-IN')}`
+                      : `Hard Disk Folder "${pcFolderStatus.folderName}" connected`
+                  }
+                  className={`hidden xl:inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium whitespace-nowrap ${
+                    pcFolderStatus.permissionState === 'prompt'
+                      ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                      : pcFolderStatus.syncing
+                      ? 'bg-blue-50 text-[#0B4EA2] border-blue-200'
+                      : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                  }`}
+                >
+                  <HardDrive className="w-3 h-3" />
+                  <span>
+                    {pcFolderStatus.permissionState === 'prompt'
+                      ? 'Resume HD Auto-Save'
+                      : pcFolderStatus.syncing
+                      ? 'HD Saving...'
+                      : pcFolderStatus.realtimeStreamConnected
+                      ? 'HD Auto-Save · Live'
+                      : 'HD Auto-Save'}
+                  </span>
+                </button>
+              )}
             </div>
 
             <PWAInstallButton
@@ -1314,6 +1551,48 @@ export default function App() {
               </button>
             </div>
           )}
+
+          {user.role === 'admin' &&
+            drDirectStatus.linked &&
+            drDirectStatus.autoSyncEnabled &&
+            drDirectStatus.permissionState === 'prompt' && (
+              <div className="mb-4 px-4 py-2.5 bg-emerald-50 border border-emerald-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-slate-800">
+                <div className="flex items-center gap-2 font-medium">
+                  <HardDrive className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <span>
+                    Permanently Linked Office PC Folder (<strong>{drDirectStatus.folderName}</strong>) is ready — click once to resume real-time DR auto-save after browser restart.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void resumeDrDirectFolderPermission().catch(() => {})}
+                  className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold rounded text-xs"
+                >
+                  Resume Real-Time PC Auto-Save
+                </button>
+              </div>
+            )}
+
+          {user.role === 'admin' &&
+            pcFolderStatus.linked &&
+            pcFolderStatus.autoSyncEnabled &&
+            pcFolderStatus.permissionState === 'prompt' && (
+              <div className="mb-4 px-4 py-2.5 bg-blue-50 border border-blue-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-slate-800">
+                <div className="flex items-center gap-2 font-medium">
+                  <HardDrive className="w-4 h-4 text-[#0B4EA2] shrink-0" />
+                  <span>
+                    PC Hard Disk Auto-Save folder (<strong>{pcFolderStatus.folderName}</strong>) is ready — click once to resume automatic saving after browser restart.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void reauthorizePcBackupFolder().catch(() => {})}
+                  className="px-3 py-1.5 bg-[#0B4EA2] hover:bg-[#093d80] text-white font-semibold rounded text-xs"
+                >
+                  Resume Hard Disk Auto-Save
+                </button>
+              </div>
+            )}
 
           {currentNav.id !== 'dashboard' &&
             !dismissedPortalWorkCard &&
@@ -1482,6 +1761,175 @@ export default function App() {
             onUserUpdated={(updated) => setUser(updated)}
           />
         </Suspense>
+      )}
+      {(user.role === 'admin' || user.role === 'manager') && adminDuplicatePrompt && (
+        <div
+          className="fixed inset-0 z-[100] bg-slate-900/60 backdrop-blur-[1px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="admin-dup-modal-title"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl shadow-2xl max-w-xl w-full overflow-hidden">
+            <div className="px-5 py-4 bg-amber-50 border-b border-amber-200 flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-lg bg-amber-100 border border-amber-300 flex items-center justify-center shrink-0 mt-0.5">
+                  <Shield className="w-5 h-5 text-amber-800" />
+                </div>
+                <div>
+                  <h3 id="admin-dup-modal-title" className="text-sm font-bold text-slate-900">
+                    Duplicate {adminDuplicatePrompt.payload.entity_label || 'Record'} Detected
+                  </h3>
+                  <p className="text-xs text-amber-900 mt-0.5">
+                    Choose whether to Merge with Existing, Skip, Mark Ignored &amp; Save, or Allow Duplicate Entry.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const cur = adminDuplicatePrompt;
+                  setAdminDuplicatePrompt(null);
+                  cur.resolve({ action: 'skip' });
+                }}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded"
+                aria-label="Close duplicate warning"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="text-xs text-slate-700 leading-relaxed bg-slate-50 border border-slate-200 rounded-lg p-3">
+                <span className="font-semibold text-slate-900">
+                  {adminDuplicatePrompt.payload.field_label || 'Value'}:
+                </span>{' '}
+                <span className="font-mono text-slate-900">
+                  {adminDuplicatePrompt.payload.attempted_value || '—'}
+                </span>
+                <p className="mt-1.5 text-slate-600">{adminDuplicatePrompt.payload.error}</p>
+              </div>
+
+              {adminDuplicatePrompt.payload.existing_matches &&
+                adminDuplicatePrompt.payload.existing_matches.length > 0 && (
+                  <div>
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
+                      Existing Matching Record(s)
+                      {user.role === 'admin' && adminDuplicatePrompt.payload.can_merge_incoming
+                        ? ' — Select target to Merge'
+                        : ''}
+                    </div>
+                    <div className="max-h-44 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-100">
+                      {adminDuplicatePrompt.payload.existing_matches.map((m) => {
+                        const numId = Number(m.id) || 0;
+                        const selected = dupMergeTargetId === numId && numId > 0;
+                        return (
+                          <label
+                            key={`${m.id}-${m.label}`}
+                            className={`px-3 py-2 text-xs flex items-center justify-between gap-2 cursor-pointer ${
+                              selected ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-start gap-2 min-w-0">
+                              {user.role === 'admin' && adminDuplicatePrompt.payload.can_merge_incoming && numId > 0 && (
+                                <input
+                                  type="radio"
+                                  name="global-dup-merge-target"
+                                  checked={selected}
+                                  onChange={() => setDupMergeTargetId(numId)}
+                                  className="mt-0.5 text-[#0B4EA2]"
+                                />
+                              )}
+                              <div className="min-w-0">
+                                <div className="font-semibold text-slate-900 truncate">{m.label}</div>
+                                {m.details && <div className="text-slate-500 truncate mt-0.5">{m.details}</div>}
+                              </div>
+                            </div>
+                            <span className="text-[11px] font-mono text-slate-500 shrink-0">#{m.id}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Optional Remark / Audit Note
+                </label>
+                <input
+                  type="text"
+                  value={dupDecisionNotes}
+                  onChange={(e) => setDupDecisionNotes(e.target.value)}
+                  placeholder="e.g. Same person updated / Intentional second record"
+                  className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[#0B4EA2]/30"
+                />
+              </div>
+
+              <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
+                <ShieldCheck className="w-3.5 h-3.5 text-[#0B4EA2] shrink-0" />
+                <span>
+                  Every Merge, Ignore, or Allow Duplicate action is marked in Duplicate Control &amp; recorded in the Audit Trail.
+                </span>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const cur = adminDuplicatePrompt;
+                  setAdminDuplicatePrompt(null);
+                  cur.resolve({ action: 'skip' });
+                }}
+                className="px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-md transition-colors"
+              >
+                Skip (Do Not Save)
+              </button>
+              {user.role === 'admin' &&
+                adminDuplicatePrompt.payload.can_merge_incoming &&
+                dupMergeTargetId > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cur = adminDuplicatePrompt;
+                      const targetId = dupMergeTargetId;
+                      const notes = dupDecisionNotes.trim();
+                      setAdminDuplicatePrompt(null);
+                      cur.resolve({ action: 'merge', targetId, notes });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-md shadow-xs transition-colors"
+                  >
+                    <GitMerge className="w-3.5 h-3.5" />
+                    Merge with Existing (#{dupMergeTargetId})
+                  </button>
+                )}
+              <button
+                type="button"
+                onClick={() => {
+                  const cur = adminDuplicatePrompt;
+                  const notes = dupDecisionNotes.trim();
+                  setAdminDuplicatePrompt(null);
+                  cur.resolve({ action: 'ignore', notes });
+                }}
+                className="px-3 py-2 text-xs font-semibold text-amber-900 bg-amber-100 border border-amber-300 hover:bg-amber-200 rounded-md transition-colors"
+              >
+                Ignore &amp; Save
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const cur = adminDuplicatePrompt;
+                  const notes = dupDecisionNotes.trim();
+                  setAdminDuplicatePrompt(null);
+                  cur.resolve({ action: 'allow', notes });
+                }}
+                className="px-3.5 py-2 text-xs font-semibold text-white bg-[#0B4EA2] hover:bg-[#083B7D] rounded-md shadow-xs transition-colors"
+              >
+                Allow Duplicate &amp; Save
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
     </WorkOrderProvider>

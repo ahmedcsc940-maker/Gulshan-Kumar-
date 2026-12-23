@@ -10,6 +10,14 @@ import {
   type AuthedRequest,
 } from '../auth.ts';
 import { savePrivateFile } from '../fileStorage.ts';
+import { enforceNoDuplicateEntity, findTableDuplicates } from '../duplicateGuard.ts';
+import { broadcastPunchingUpdate } from '../punchingEvents.ts';
+import {
+  checkPunchCooldownStatus,
+  filterPunchesByCooldown,
+  getPunchCooldownMinutes,
+  parsePunchDateTimeToMs,
+} from '../punchDeduplication.ts';
 
 export const attendanceSuiteRouter = Router();
 
@@ -363,6 +371,7 @@ export function runAutoAttendanceForDateRange(params: {
   }> = [];
 
   const allDates = listDatesInRange(fromDate, toDate);
+  const cooldownMinutes = getPunchCooldownMinutes();
 
   const runTx = db.transaction(() => {
     for (const w of workers) {
@@ -415,9 +424,10 @@ export function runAutoAttendanceForDateRange(params: {
         byShiftDate.set(shiftDate, arr);
       }
 
-      for (const [shiftDate, punches] of byShiftDate.entries()) {
-        punches.sort((a, b) => a.ms - b.ms);
+      for (const [shiftDate, rawShiftPunches] of byShiftDate.entries()) {
+        const { accepted: punches, ignored: ignoredCooldown } = filterPunchesByCooldown(rawShiftPunches, cooldownMinutes);
         const totalPunches = punches.length;
+        if (totalPunches === 0) continue;
         const first = punches[0];
         const last = punches[totalPunches - 1];
         const firstIn = first.time.slice(0, 5);
@@ -470,6 +480,9 @@ export function runAutoAttendanceForDateRange(params: {
 
         if (lateMinutes > 0) notes.push(`Late ${lateMinutes}m`);
         if (rules.is_overnight && spanNextDay) notes.push('Overnight');
+        if (ignoredCooldown.length > 0) {
+          notes.push(`${ignoredCooldown.length} repeat <=${cooldownMinutes}m not counted`);
+        }
 
         const sources = new Set(punches.map((p) => p.src));
         const sourceLabel = sources.size > 1 ? 'Biometric+Selfie' : punches[0].src === 'Selfie' ? 'Selfie' : 'Biometric';
@@ -645,6 +658,48 @@ attendanceSuiteRouter.post('/attendance-suite/shifts', requireAuth, requireRole(
   const overtime_after_hours = Math.max(full_day_hours, Math.min(24, Number(b.overtime_after_hours ?? 8) || 8));
   const is_default = b.is_default ? 1 : 0;
 
+  const shiftCodeMatches = findTableDuplicates({
+    table: 'attendance_shifts',
+    column: 'shift_code',
+    value: shift_code,
+    mode: 'code',
+    hasIsDeleted: false,
+    selectCols: ['shift_name', 'start_time', 'end_time'],
+    formatDetails: (r) => `${r.shift_name || ''} (${r.start_time || ''}-${r.end_time || ''})`,
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Attendance Master',
+      entityLabel: 'Shift Master',
+      fieldLabel: 'Shift Code',
+      attemptedValue: shift_code,
+      matches: shiftCodeMatches,
+      canAdminOverride: false,
+    })
+  ) {
+    return;
+  }
+
+  const shiftNameMatches = findTableDuplicates({
+    table: 'attendance_shifts',
+    column: 'shift_name',
+    value: shift_name,
+    hasIsDeleted: false,
+    selectCols: ['shift_code', 'start_time', 'end_time'],
+    formatDetails: (r) => `${r.shift_code || ''} (${r.start_time || ''}-${r.end_time || ''})`,
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Attendance Master',
+      entityLabel: 'Shift Master',
+      fieldLabel: 'Shift Name',
+      attemptedValue: shift_name,
+      matches: shiftNameMatches,
+    })
+  ) {
+    return;
+  }
+
   try {
     const runTx = db.transaction(() => {
       if (is_default === 1) {
@@ -710,6 +765,50 @@ attendanceSuiteRouter.put('/attendance-suite/shifts/:id', requireAuth, requireRo
   const overtime_after_hours = Math.max(full_day_hours, Math.min(24, Number(b.overtime_after_hours ?? existing.overtime_after_hours) || 8));
   const is_default = b.is_default !== undefined ? (b.is_default ? 1 : 0) : existing.is_default;
   const is_active = b.is_active !== undefined ? (b.is_active ? 1 : 0) : existing.is_active;
+
+  const editShiftCodeMatches = findTableDuplicates({
+    table: 'attendance_shifts',
+    column: 'shift_code',
+    value: shift_code,
+    mode: 'code',
+    excludeId: id,
+    hasIsDeleted: false,
+    selectCols: ['shift_name'],
+    formatDetails: (r) => String(r.shift_name || ''),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Attendance Master',
+      entityLabel: 'Shift Master',
+      fieldLabel: 'Shift Code',
+      attemptedValue: shift_code,
+      matches: editShiftCodeMatches,
+      canAdminOverride: false,
+    })
+  ) {
+    return;
+  }
+
+  const editShiftNameMatches = findTableDuplicates({
+    table: 'attendance_shifts',
+    column: 'shift_name',
+    value: shift_name,
+    excludeId: id,
+    hasIsDeleted: false,
+    selectCols: ['shift_code'],
+    formatDetails: (r) => String(r.shift_code || ''),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Attendance Master',
+      entityLabel: 'Shift Master',
+      fieldLabel: 'Shift Name',
+      attemptedValue: shift_name,
+      matches: editShiftNameMatches,
+    })
+  ) {
+    return;
+  }
 
   try {
     db.transaction(() => {
@@ -802,6 +901,48 @@ attendanceSuiteRouter.post('/attendance-suite/policies', requireAuth, requireRol
   const require_selfie_gps = b.require_selfie_gps ? 1 : 0;
   const is_default = b.is_default ? 1 : 0;
 
+  const policyCodeMatches = findTableDuplicates({
+    table: 'attendance_policies',
+    column: 'policy_code',
+    value: policy_code,
+    mode: 'code',
+    hasIsDeleted: false,
+    selectCols: ['policy_name'],
+    formatDetails: (r) => String(r.policy_name || ''),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Attendance Master',
+      entityLabel: 'Attendance Policy',
+      fieldLabel: 'Policy Code',
+      attemptedValue: policy_code,
+      matches: policyCodeMatches,
+      canAdminOverride: false,
+    })
+  ) {
+    return;
+  }
+
+  const policyNameMatches = findTableDuplicates({
+    table: 'attendance_policies',
+    column: 'policy_name',
+    value: policy_name,
+    hasIsDeleted: false,
+    selectCols: ['policy_code'],
+    formatDetails: (r) => String(r.policy_code || ''),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Attendance Master',
+      entityLabel: 'Attendance Policy',
+      fieldLabel: 'Policy Name',
+      attemptedValue: policy_name,
+      matches: policyNameMatches,
+    })
+  ) {
+    return;
+  }
+
   try {
     const id = db.transaction(() => {
       if (is_default === 1) {
@@ -865,6 +1006,50 @@ attendanceSuiteRouter.put('/attendance-suite/policies/:id', requireAuth, require
   const require_selfie_gps = b.require_selfie_gps !== undefined ? (b.require_selfie_gps ? 1 : 0) : existing.require_selfie_gps;
   const is_default = b.is_default !== undefined ? (b.is_default ? 1 : 0) : existing.is_default;
   const is_active = b.is_active !== undefined ? (b.is_active ? 1 : 0) : existing.is_active;
+
+  const editPolicyCodeMatches = findTableDuplicates({
+    table: 'attendance_policies',
+    column: 'policy_code',
+    value: policy_code,
+    mode: 'code',
+    excludeId: id,
+    hasIsDeleted: false,
+    selectCols: ['policy_name'],
+    formatDetails: (r) => String(r.policy_name || ''),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Attendance Master',
+      entityLabel: 'Attendance Policy',
+      fieldLabel: 'Policy Code',
+      attemptedValue: policy_code,
+      matches: editPolicyCodeMatches,
+      canAdminOverride: false,
+    })
+  ) {
+    return;
+  }
+
+  const editPolicyNameMatches = findTableDuplicates({
+    table: 'attendance_policies',
+    column: 'policy_name',
+    value: policy_name,
+    excludeId: id,
+    hasIsDeleted: false,
+    selectCols: ['policy_code'],
+    formatDetails: (r) => String(r.policy_code || ''),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Attendance Master',
+      entityLabel: 'Attendance Policy',
+      fieldLabel: 'Policy Name',
+      attemptedValue: policy_name,
+      matches: editPolicyNameMatches,
+    })
+  ) {
+    return;
+  }
 
   try {
     db.transaction(() => {
@@ -1300,6 +1485,23 @@ attendanceSuiteRouter.post(
     const punchTime = istDate.toISOString().slice(11, 19);
     const punchTimestamp = `${punchDate} ${punchTime}`;
 
+    const cooldownCheck = checkPunchCooldownStatus({
+      workerId: worker.id,
+      candidateTimestamp: punchTimestamp,
+    });
+    if (cooldownCheck.withinCooldown) {
+      res.status(409).json({
+        error: `Same-time / repeat punch not counted: ${worker.name} already punched at ${
+          cooldownCheck.anchorTime || cooldownCheck.anchorTimestamp
+        }. Next punch will be counted after ${cooldownCheck.cooldownMinutes} minutes (wait ${cooldownCheck.remainingMinutes} min).`,
+        cooldown_blocked: true,
+        cooldown_minutes: cooldownCheck.cooldownMinutes,
+        anchor_time: cooldownCheck.anchorTime,
+        remaining_minutes: cooldownCheck.remainingMinutes,
+      });
+      return;
+    }
+
     let selfieFileId: string | null = null;
     if (req.file && req.file.buffer && req.file.buffer.length > 0) {
       try {
@@ -1362,6 +1564,19 @@ attendanceSuiteRouter.post(
       punchId,
       JSON.stringify({ worker_id: worker.id, punch_type: punchType, punch_timestamp: punchTimestamp, selfie_file_id: selfieFileId })
     );
+
+    broadcastPunchingUpdate({
+      reason: 'selfie_punch',
+      punch_date: punchDate,
+      inserted_count: 1,
+      latest_punch: {
+        person_name: worker.name,
+        person_code: `WRK-${worker.id}`,
+        punch_time: punchTime,
+        direction: punchType,
+        source: 'Mobile Selfie Punch',
+      },
+    });
 
     res.status(201).json({
       ok: true,
@@ -1692,20 +1907,19 @@ attendanceSuiteRouter.get('/attendance-suite/reports/daily', requireAuth, requir
     const workerId = mapped?.worker_id ?? null;
     const isUnmatched = !workerId;
 
-    // Detect rapid duplicate punches (<= 2 minutes apart) without deleting them
-    let duplicatePunchCount = 0;
-    const distinctTimes: Array<{ time: string; minutes: number }> = [];
-    for (const p of sorted) {
-      const hhmm = String(p.punch_time || '').slice(0, 5);
-      const mins = parseHhmmToMinutes(hhmm);
-      if (mins === null) continue;
-      const prev = distinctTimes[distinctTimes.length - 1];
-      if (prev && Math.abs(mins - prev.minutes) <= 2) {
-        duplicatePunchCount += 1;
-      } else {
-        distinctTimes.push({ time: hhmm, minutes: mins });
-      }
-    }
+    const cooldownMinutes = getPunchCooldownMinutes();
+    const timedList = sorted
+      .map((p) => {
+        const hhmm = String(p.punch_time || '').slice(0, 5);
+        const mins = parseHhmmToMinutes(hhmm);
+        const ms = parsePunchDateTimeToMs(p.punch_date || date, p.punch_time, p.punch_timestamp);
+        if (mins === null || ms === null) return null;
+        return { p, time: hhmm, minutes: mins, ms };
+      })
+      .filter((x): x is { p: (typeof sorted)[number]; time: string; minutes: number; ms: number } => Boolean(x));
+
+    const { accepted: distinctTimes, ignored: ignoredCooldown } = filterPunchesByCooldown(timedList, cooldownMinutes);
+    const duplicatePunchCount = ignoredCooldown.length;
 
     const firstIn = distinctTimes.length > 0 ? distinctTimes[0].time : String(sorted[0].punch_time || '').slice(0, 5);
     const hasDistinctOut = distinctTimes.length >= 2;
@@ -1745,7 +1959,7 @@ attendanceSuiteRouter.get('/attendance-suite/reports/daily', requireAuth, requir
     if (isUnmatched) reasons.push(`Unmatched machine ID "${empCode}" — map to an existing GK CMS worker`);
     if (isMissingPunch) reasons.push('Missing punch (only 1 valid punch recorded; working hours not invented)');
     if (duplicatePunchCount > 0) {
-      reasons.push(`Duplicate rapid punches detected (${duplicatePunchCount} repeat punch${duplicatePunchCount > 1 ? 'es' : ''} within 2 min)`);
+      reasons.push(`Repeat punches within ${cooldownMinutes} min ignored (${duplicatePunchCount} repeat punch${duplicatePunchCount > 1 ? 'es' : ''} not counted)`);
     }
 
     const linkedApp = workerId ? appRowByWorkerId.get(workerId) : undefined;
@@ -1823,7 +2037,7 @@ attendanceSuiteRouter.get('/attendance-suite/reports/daily', requireAuth, requir
       approval_status: hasSyncedApp ? String(linkedApp?.approval_status || 'Approved') : 'Pending Sync',
       first_in: firstIn,
       last_out: lastOut,
-      total_punches: sorted.length,
+      total_punches: distinctTimes.length || (sorted.length > 0 ? 1 : 0),
       late_minutes: lateMinutes,
       working_hours: workingHours,
       overtime_hours: overtimeHours,

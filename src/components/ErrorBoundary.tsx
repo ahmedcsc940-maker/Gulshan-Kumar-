@@ -48,7 +48,28 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
               </div>
               <button
                 type="button"
-                onClick={() => window.location.reload()}
+                onClick={() => {
+                  const reloadNow = () => window.location.reload();
+                  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+                    void navigator.serviceWorker
+                      .getRegistrations()
+                      .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+                      .catch(() => {})
+                      .finally(() => {
+                        if (typeof caches !== 'undefined') {
+                          void caches
+                            .keys()
+                            .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+                            .catch(() => {})
+                            .finally(reloadNow);
+                        } else {
+                          reloadNow();
+                        }
+                      });
+                  } else {
+                    reloadNow();
+                  }
+                }}
                 className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-[#0B4EA2] hover:bg-[#083B7D] rounded-md"
               >
                 <RefreshCw className="w-3.5 h-3.5" />

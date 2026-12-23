@@ -6,12 +6,13 @@ import {
   ChevronUp,
   Clock,
   Fingerprint,
+  Radio,
   RefreshCw,
   Search,
   ShieldCheck,
   Users,
 } from 'lucide-react';
-import { apiFetch, type AuthUser } from '../lib/api';
+import { apiFetch, getAuthToken, type AuthUser } from '../lib/api';
 import { exportStructuredReport, type ExportFormat } from '../lib/exportUtils';
 import { InlineAlert, ReportExportMenu, StatCell, inputCls, labelCls } from './ui';
 
@@ -46,6 +47,7 @@ interface RegisterRow {
   punch_out_date: string | null;
   punch_out_time: string | null;
   punch_count: number;
+  ignored_punch_count?: number;
   is_late: boolean | null;
   late_minutes: number | null;
   attendance_status: string;
@@ -54,6 +56,37 @@ interface RegisterRow {
   all_sources: Array<'Machine' | 'Imported File' | 'Manual Entry'>;
   has_actual_punch: boolean;
   punch_events: PunchEventDetail[];
+  ignored_punch_events?: Array<PunchEventDetail & { diff_minutes: number }>;
+}
+
+interface RecentLivePunch {
+  event_id: string;
+  person_key: string;
+  person_code: string;
+  person_name: string;
+  person_type: 'Worker' | 'Staff';
+  location_name: string;
+  work_order_number: string;
+  punch_date: string;
+  punch_date_display: string;
+  punch_time: string;
+  punch_direction: string;
+  punch_source: 'Machine' | 'Imported File' | 'Manual Entry';
+  source_detail: string;
+}
+
+interface PunchStreamEvent {
+  reason: string;
+  punch_date: string;
+  inserted_count: number;
+  emitted_at_ist: string;
+  latest_punch?: {
+    person_name: string;
+    person_code: string;
+    punch_time: string;
+    direction: string;
+    source: string;
+  } | null;
 }
 
 interface TodayPunchingResponse {
@@ -66,6 +99,7 @@ interface TodayPunchingResponse {
   is_today: boolean;
   generated_at_ist: string;
   can_view_mobile: boolean;
+  can_auto_fast_sync?: boolean;
   sync_status: 'synced' | 'not_synced' | 'disconnected';
   sync_message: string;
   device_status: {
@@ -80,6 +114,8 @@ interface TodayPunchingResponse {
     unique_staff_punched: number;
     total_unique_persons_punched: number;
     total_punch_events: number;
+    total_ignored_repeat_punches?: number;
+    punch_cooldown_minutes?: number;
     present_count: number | null;
     absent_count: number | null;
     absent_note: string;
@@ -88,6 +124,7 @@ interface TodayPunchingResponse {
     last_punch_out_time: string | null;
     last_data_sync_time: string | null;
   };
+  recent_live_punches?: RecentLivePunch[];
   register: RegisterRow[];
   filters: {
     locations: Array<{ id: number; name: string }>;
@@ -147,20 +184,30 @@ export function TodayPunchingDashboard({
   const [data, setData] = useState<TodayPunchingResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [fastSyncing, setFastSyncing] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<{ type: 'success' | 'info'; message: string } | null>(null);
   const [error, setError] = useState('');
   const [lastRefreshedClient, setLastRefreshedClient] = useState<string>('');
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const [autoLive, setAutoLive] = useState(true);
+  const [streamStatus, setStreamStatus] = useState<'live' | 'connecting' | 'polling'>('connecting');
+  const [liveToast, setLiveToast] = useState<string>('');
+  const [highlightedCode, setHighlightedCode] = useState<string>('');
 
   const selectedDateRef = useRef(selectedDate);
   const todayIstRef = useRef(todayIstIso);
   selectedDateRef.current = selectedDate;
   todayIstRef.current = todayIstIso;
+  const autoSyncedOnceRef = useRef(false);
+  const streamRefreshTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
 
   const loadPunchingData = useCallback(
     async (silent = false) => {
       if (silent) setRefreshing(true);
       else setLoading(true);
-      setError('');
+      if (!silent) setError('');
       try {
         const params = new URLSearchParams();
         if (selectedDate) params.set('date', selectedDate);
@@ -177,23 +224,223 @@ export function TodayPunchingDashboard({
         setData(res);
         setTodayIstIso(res.today_ist_iso);
         setLastRefreshedClient(res.generated_at_ist);
+        setError('');
+
+        // Trigger a one-time silent background cloud machine sync on dashboard open when configured
+        if (
+          !autoSyncedOnceRef.current &&
+          user.role === 'admin' &&
+          res.can_auto_fast_sync &&
+          res.is_today
+        ) {
+          autoSyncedOnceRef.current = true;
+          void apiFetch<{
+            ok: boolean;
+            sync_ok: boolean;
+            inserted_punches?: number;
+            dashboard?: TodayPunchingResponse;
+          }>('/api/dashboard/today-punching/fast-sync', {
+            method: 'POST',
+            body: {
+              date: selectedDateRef.current,
+              location_id: locationId || null,
+              contract_id: contractId || null,
+              person_type: personType,
+              shift_id: shiftId || null,
+              search: search.trim(),
+            },
+            timeoutMs: 12000,
+          })
+            .then((syncRes) => {
+              if (syncRes.dashboard) {
+                setData(syncRes.dashboard);
+                setTodayIstIso(syncRes.dashboard.today_ist_iso);
+                setLastRefreshedClient(syncRes.dashboard.generated_at_ist);
+              }
+            })
+            .catch(() => {
+              // Silent background sync: do not disturb dashboard UI if remote machine is unreachable
+            });
+        }
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to load Today's Punching data.");
+        if (!silent) {
+          setError(err instanceof Error ? err.message : "Failed to load Today's Punching data.");
+        }
       } finally {
         setLoading(false);
         setRefreshing(false);
       }
     },
-    [selectedDate, locationId, contractId, personType, shiftId, search]
+    [selectedDate, locationId, contractId, personType, shiftId, search, user.role]
   );
+
+  const loadPunchingDataRef = useRef(loadPunchingData);
+  loadPunchingDataRef.current = loadPunchingData;
 
   useEffect(() => {
     void loadPunchingData(false);
   }, [loadPunchingData]);
 
-  // Periodic auto-refresh (every 60s) + automatic IST midnight rollover detection
+  async function handleFastSync() {
+    if (fastSyncing) return;
+    setFastSyncing(true);
+    setError('');
+    setSyncNotice(null);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        sync_ok: boolean;
+        sync_message: string;
+        dashboard: TodayPunchingResponse;
+      }>('/api/dashboard/today-punching/fast-sync', {
+        method: 'POST',
+        body: {
+          date: selectedDate,
+          location_id: locationId || null,
+          contract_id: contractId || null,
+          person_type: personType,
+          shift_id: shiftId || null,
+          search: search.trim(),
+        },
+        timeoutMs: 12000,
+      });
+      if (res.dashboard) {
+        setData(res.dashboard);
+        setTodayIstIso(res.dashboard.today_ist_iso);
+        setLastRefreshedClient(res.dashboard.generated_at_ist);
+      }
+      setSyncNotice({
+        type: res.sync_ok ? 'success' : 'info',
+        message: res.sync_message,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Fast punching sync failed.');
+    } finally {
+      setFastSyncing(false);
+    }
+  }
+
+  // Real-time Server-Sent Events (SSE) stream for instantaneous Dashboard punch updates
   useEffect(() => {
-    const interval = window.setInterval(() => {
+    if (!autoLive) {
+      setStreamStatus('polling');
+      return;
+    }
+
+    let cancelled = false;
+    let activeController: AbortController | null = null;
+    let reconnectTimer: number | null = null;
+    let retryDelayMs = 2000;
+
+    const handleLivePunchEvent = (ev: PunchStreamEvent) => {
+      if (ev.latest_punch) {
+        const lp = ev.latest_punch;
+        const msg = `Live Punch: ${lp.person_name} (${lp.person_code}) · ${lp.direction || 'PUNCH'} at ${lp.punch_time} via ${lp.source}`;
+        setLiveToast(msg);
+        if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = window.setTimeout(() => setLiveToast(''), 8000);
+
+        if (lp.person_code) {
+          setHighlightedCode(lp.person_code.trim().toLowerCase());
+          if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+          highlightTimerRef.current = window.setTimeout(() => setHighlightedCode(''), 7000);
+        }
+      }
+
+      if (streamRefreshTimerRef.current) window.clearTimeout(streamRefreshTimerRef.current);
+      streamRefreshTimerRef.current = window.setTimeout(() => {
+        void loadPunchingDataRef.current(true);
+      }, 200);
+    };
+
+    const connectStream = async () => {
+      if (cancelled) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setStreamStatus('polling');
+        reconnectTimer = window.setTimeout(connectStream, 5000);
+        return;
+      }
+
+      setStreamStatus('connecting');
+      const controller = new AbortController();
+      activeController = controller;
+
+      try {
+        const headers: Record<string, string> = { Accept: 'text/event-stream' };
+        const token = getAuthToken();
+        if (token) headers.Authorization = `Bearer ${token}`;
+
+        const res = await fetch('/api/dashboard/today-punching/stream', {
+          method: 'GET',
+          headers,
+          credentials: 'include',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+
+        if (!res.ok || !res.body) {
+          throw new Error(`Stream status ${res.status}`);
+        }
+
+        retryDelayMs = 2000;
+        setStreamStatus('live');
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!cancelled) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const blocks = buffer.split(/\r?\n\r?\n/);
+          buffer = blocks.pop() || '';
+
+          for (const block of blocks) {
+            if (!block.trim() || block.trim().startsWith(':')) continue;
+            let eventName = 'message';
+            const dataLines: string[] = [];
+            for (const line of block.split(/\r?\n/)) {
+              if (line.startsWith('event:')) eventName = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+            }
+            if (eventName === 'punch_update' && dataLines.length > 0) {
+              try {
+                const parsed = JSON.parse(dataLines.join('\n')) as PunchStreamEvent;
+                handleLivePunchEvent(parsed);
+              } catch {
+                // ignore malformed SSE chunk
+              }
+            }
+          }
+        }
+      } catch {
+        // Reconnect cleanly unless unmounted/disabled
+      }
+
+      if (!cancelled) {
+        setStreamStatus('polling');
+        reconnectTimer = window.setTimeout(connectStream, retryDelayMs);
+        retryDelayMs = Math.min(15_000, retryDelayMs * 2);
+      }
+    };
+
+    void connectStream();
+
+    return () => {
+      cancelled = true;
+      if (activeController) activeController.abort();
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (streamRefreshTimerRef.current) window.clearTimeout(streamRefreshTimerRef.current);
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+    };
+  }, [autoLive]);
+
+  // Fast fallback poll (every 15s when live) + instant refresh on tab focus + IST midnight rollover
+  useEffect(() => {
+    const triggerRefreshIfVisible = () => {
       const currentIst = getClientIstIsoDate();
       if (currentIst !== todayIstRef.current) {
         const wasOnToday = selectedDateRef.current === todayIstRef.current;
@@ -206,10 +453,20 @@ export function TodayPunchingDashboard({
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       void loadPunchingData(true);
-    }, 60_000);
+    };
 
-    return () => window.clearInterval(interval);
-  }, [loadPunchingData]);
+    const interval = window.setInterval(triggerRefreshIfVisible, autoLive ? 15_000 : 30_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        triggerRefreshIfVisible();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [loadPunchingData, autoLive]);
 
   function handleExport(format: ExportFormat) {
     if (!data) return;
@@ -257,6 +514,7 @@ export function TodayPunchingDashboard({
   const displayDate = data?.selected_date_display || formatIsoToDDMMYYYY(selectedDate);
   const summary = data?.summary;
   const register = data?.register || [];
+  const recentLivePunches = data?.recent_live_punches || [];
 
   return (
     <section className="bg-white border border-slate-200 rounded-lg overflow-hidden shadow-xs">
@@ -266,30 +524,57 @@ export function TodayPunchingDashboard({
           <div className="flex flex-wrap items-center gap-2.5">
             <span className="inline-flex items-center gap-1.5 text-sm font-bold text-slate-900">
               <Fingerprint className="w-4 h-4 text-[#0B4EA2]" />
-              Today&apos;s Punching Dashboard
+              Real-Time Punching Records
             </span>
             <span className="inline-flex items-center gap-1 text-xs font-mono font-semibold px-2.5 py-0.5 rounded bg-[#0B4EA2]/10 text-[#0B4EA2] border border-[#0B4EA2]/20">
               <CalendarDays className="w-3.5 h-3.5" />
               {displayDate} (IST)
             </span>
-            {data?.is_today && (
-              <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-                Today · Asia/Kolkata
+            {autoLive ? (
+              <span
+                className={`inline-flex items-center gap-1.5 text-[11px] font-semibold px-2 py-0.5 rounded border ${
+                  streamStatus === 'live'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-blue-50 text-[#0B4EA2] border-blue-200'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    streamStatus === 'live' ? 'bg-emerald-500 animate-pulse' : 'bg-[#0B4EA2] animate-ping'
+                  }`}
+                />
+                {streamStatus === 'live' ? 'LIVE · Auto-Showing' : 'LIVE · Syncing'}
+              </span>
+            ) : (
+              <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
+                Auto-Live Paused
               </span>
             )}
           </div>
           <div className="text-xs text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span>Counts each person once in totals while preserving every individual punch event.</span>
+            <span>New biometric, mobile &amp; manual punches appear automatically without refreshing.</span>
             {lastRefreshedClient && (
               <span className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-600">
                 <Clock className="w-3 h-3" />
-                Last refreshed: {lastRefreshedClient}
+                Updated: {lastRefreshedClient}
               </span>
             )}
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAutoLive((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-md border ${
+              autoLive
+                ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
+                : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+            }`}
+          >
+            <Radio className="w-3.5 h-3.5" />
+            {autoLive ? 'Auto-Live: ON' : 'Auto-Live: OFF'}
+          </button>
           {selectedDate !== todayIstIso && (
             <button
               type="button"
@@ -299,10 +584,21 @@ export function TodayPunchingDashboard({
               Jump to Today ({formatIsoToDDMMYYYY(todayIstIso)})
             </button>
           )}
+          {user.role === 'admin' && (
+            <button
+              type="button"
+              onClick={() => void handleFastSync()}
+              disabled={fastSyncing || loading}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-md"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${fastSyncing ? 'animate-spin' : ''}`} />
+              {fastSyncing ? 'Syncing Punches...' : 'Fast Sync Punching'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void loadPunchingData(true)}
-            disabled={refreshing || loading}
+            disabled={refreshing || loading || fastSyncing}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 rounded-md"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
@@ -326,7 +622,80 @@ export function TodayPunchingDashboard({
       </div>
 
       <div className="p-5 space-y-4">
+        {liveToast && (
+          <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg bg-emerald-50 border border-emerald-300 text-xs text-emerald-950 font-medium">
+            <div className="flex items-center gap-2">
+              <span className="w-2 h-2 rounded-full bg-emerald-600 animate-pulse shrink-0" />
+              <span>{liveToast}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLiveToast('')}
+              className="text-[11px] font-semibold text-emerald-800 hover:underline shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         {error && <InlineAlert type="error" message={error} onDismiss={() => setError('')} />}
+        {syncNotice && (
+          <InlineAlert
+            type={syncNotice.type === 'success' ? 'success' : 'info'}
+            message={syncNotice.message}
+            onDismiss={() => setSyncNotice(null)}
+          />
+        )}
+
+        {/* Latest Real-Time Punch Feed Strip */}
+        {recentLivePunches.length > 0 && (
+          <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                Latest Incoming Punches ({recentLivePunches.length})
+              </div>
+              <span className="text-[11px] text-slate-500">Newest punches first</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {recentLivePunches.slice(0, 6).map((lp) => {
+                const isJustPunched =
+                  Boolean(highlightedCode) && lp.person_code.trim().toLowerCase() === highlightedCode;
+                return (
+                  <div
+                    key={lp.event_id}
+                    className={`flex items-center justify-between gap-2 px-3 py-2 rounded-md border text-xs transition-colors ${
+                      isJustPunched
+                        ? 'bg-emerald-50 border-emerald-300'
+                        : 'bg-white border-slate-200'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-slate-900 truncate flex items-center gap-1.5">
+                        <span className="truncate">{lp.person_name}</span>
+                        <span className="text-[10px] font-mono text-slate-500 shrink-0">{lp.person_code}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 truncate">
+                        {lp.location_name} · {lp.punch_source}
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div className="font-mono font-bold text-slate-900">{lp.punch_time || '—'}</div>
+                      <span
+                        className={`inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                          lp.punch_direction === 'OUT'
+                            ? 'bg-amber-50 text-amber-800 border-amber-200'
+                            : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        }`}
+                      >
+                        {lp.punch_direction || 'PUNCH'}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Honest Machine / Data Sync Status Banner */}
         {data && data.sync_status !== 'synced' && (
@@ -366,7 +735,9 @@ export function TodayPunchingDashboard({
             value={summary ? summary.total_unique_persons_punched : '—'}
             subtext={
               summary
-                ? `${summary.total_punch_events} total punch event(s)`
+                ? summary.total_ignored_repeat_punches && summary.total_ignored_repeat_punches > 0
+                  ? `${summary.total_punch_events} counted · ${summary.total_ignored_repeat_punches} ignored (≤${summary.punch_cooldown_minutes ?? 30}m)`
+                  : `${summary.total_punch_events} counted punch event(s)`
                 : 'Deduplicated daily count'
             }
             tone="positive"
@@ -530,15 +901,22 @@ export function TodayPunchingDashboard({
               <tbody className="divide-y divide-slate-100">
                 {register.map((row) => {
                   const isExpanded = expandedKey === row.person_key;
+                  const isHighlighted =
+                    Boolean(highlightedCode) && row.person_code.trim().toLowerCase() === highlightedCode;
                   return (
                     <React.Fragment key={row.person_key}>
-                      <tr className="hover:bg-slate-50/80">
+                      <tr className={isHighlighted ? 'bg-emerald-50/90' : 'hover:bg-slate-50/80'}>
                         <td className="py-2.5 px-3 font-mono font-semibold text-slate-700 whitespace-nowrap">
                           {row.person_code}
                         </td>
                         <td className="py-2.5 px-3">
                           <div className="font-semibold text-slate-900 flex items-center gap-1.5">
                             <span>{row.person_name}</span>
+                            {isHighlighted && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-600 text-white">
+                                JUST PUNCHED
+                              </span>
+                            )}
                             <span
                               className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
                                 row.person_type === 'Staff'
@@ -549,14 +927,17 @@ export function TodayPunchingDashboard({
                               {row.person_type}
                             </span>
                           </div>
-                          {row.punch_count > 1 && (
+                          {(row.punch_count > 1 || (row.ignored_punch_count || 0) > 0) && (
                             <button
                               type="button"
                               onClick={() => setExpandedKey(isExpanded ? null : row.person_key)}
                               className="inline-flex items-center gap-0.5 text-[11px] text-[#0B4EA2] hover:underline mt-0.5 font-medium"
                             >
                               {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-                              {row.punch_count} punch events (counted as 1 person)
+                              {row.punch_count} counted punch{row.punch_count === 1 ? '' : 'es'}
+                              {(row.ignored_punch_count || 0) > 0
+                                ? ` · ${row.ignored_punch_count} ignored (≤${summary?.punch_cooldown_minutes ?? 30}m)`
+                                : ' (counted as 1 person)'}
                             </button>
                           )}
                         </td>
@@ -619,27 +1000,54 @@ export function TodayPunchingDashboard({
                         </td>
                       </tr>
 
-                      {isExpanded && row.punch_events.length > 0 && (
+                      {isExpanded && (row.punch_events.length > 0 || (row.ignored_punch_events && row.ignored_punch_events.length > 0)) && (
                         <tr className="bg-slate-50/80">
-                          <td colSpan={data?.can_view_mobile ? 9 : 8} className="px-4 py-2.5">
-                            <div className="text-[11px] font-semibold text-slate-700 mb-1.5">
-                              Individual Punch Events for {row.person_name} ({row.punch_events.length} punches):
-                            </div>
-                            <div className="flex flex-wrap gap-2">
-                              {row.punch_events.map((ev, idx) => (
-                                <div
-                                  key={ev.event_id}
-                                  className="px-2.5 py-1 rounded bg-white border border-slate-200 text-[11px] font-mono text-slate-700 flex items-center gap-1.5"
-                                >
-                                  <span className="font-bold text-[#0B4EA2]">#{idx + 1}</span>
-                                  <span>{ev.punch_time || '—'}</span>
-                                  <span className="text-slate-400">·</span>
-                                  <span className="font-sans font-semibold">{ev.punch_direction || 'PUNCH'}</span>
-                                  <span className="text-slate-400">·</span>
-                                  <span className="font-sans text-slate-500">{ev.punch_source}</span>
+                          <td colSpan={data?.can_view_mobile ? 9 : 8} className="px-4 py-2.5 space-y-2.5">
+                            {row.punch_events.length > 0 && (
+                              <div>
+                                <div className="text-[11px] font-semibold text-slate-700 mb-1.5">
+                                  Counted Punch Events for {row.person_name} ({row.punch_events.length} counted):
                                 </div>
-                              ))}
-                            </div>
+                                <div className="flex flex-wrap gap-2">
+                                  {row.punch_events.map((ev, idx) => (
+                                    <div
+                                      key={ev.event_id}
+                                      className="px-2.5 py-1 rounded bg-white border border-slate-200 text-[11px] font-mono text-slate-700 flex items-center gap-1.5"
+                                    >
+                                      <span className="font-bold text-[#0B4EA2]">#{idx + 1}</span>
+                                      <span>{ev.punch_time || '—'}</span>
+                                      <span className="text-slate-400">·</span>
+                                      <span className="font-sans font-semibold">{ev.punch_direction || 'PUNCH'}</span>
+                                      <span className="text-slate-400">·</span>
+                                      <span className="font-sans text-slate-500">{ev.punch_source}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                            {row.ignored_punch_events && row.ignored_punch_events.length > 0 && (
+                              <div>
+                                <div className="text-[11px] font-semibold text-amber-800 mb-1.5">
+                                  Ignored Same-Time / Repeat Punches within {summary?.punch_cooldown_minutes ?? 30} min ({row.ignored_punch_events.length} not counted):
+                                </div>
+                                <div className="flex flex-wrap gap-2">
+                                  {row.ignored_punch_events.map((ev) => (
+                                    <div
+                                      key={ev.event_id}
+                                      className="px-2.5 py-1 rounded bg-amber-50/80 border border-amber-200 text-[11px] font-mono text-amber-900 flex items-center gap-1.5"
+                                    >
+                                      <span>{ev.punch_time || '—'}</span>
+                                      <span className="text-amber-400">·</span>
+                                      <span className="font-sans font-semibold">
+                                        Ignored (+{ev.diff_minutes}m, ≤{summary?.punch_cooldown_minutes ?? 30}m cooldown)
+                                      </span>
+                                      <span className="text-amber-400">·</span>
+                                      <span className="font-sans text-amber-700">{ev.punch_source}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
                           </td>
                         </tr>
                       )}

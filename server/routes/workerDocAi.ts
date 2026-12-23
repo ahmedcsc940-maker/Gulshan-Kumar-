@@ -20,6 +20,7 @@ import {
   type AuthUser,
   type AuthedRequest,
 } from '../auth.ts';
+import { enforceNoDuplicateEntity } from '../duplicateGuard.ts';
 import {
   decryptBankSecret,
   encryptBankSecret,
@@ -801,7 +802,8 @@ workerDocAiRouter.post(
     const mode = body.mode === 'update_existing' ? 'update_existing' : 'create_new';
     const existingWorkerId = body.existing_worker_id ? Number(body.existing_worker_id) : null;
     const overwriteNonEmpty = Boolean(body.overwrite_non_empty);
-    const allowSameMobile = Boolean(body.allow_same_mobile) || Boolean(body.confirm_duplicate_review);
+    const allowSameMobile =
+      user.role === 'admin' && (Boolean(body.allow_same_mobile) || Boolean(body.confirm_duplicate_review));
 
     const profile = (body.profile ?? {}) as Record<string, unknown>;
     const incomingDocs = Array.isArray(body.documents)
@@ -1289,18 +1291,33 @@ workerDocAiRouter.post(
       date_of_birth: cleanDob,
       mobile: cleanMobile,
     });
-    if (smartDupEval.status !== 'NONE' && !allowSameMobile) {
-      const top = smartDupEval.matches[0];
-      res.status(409).json({
-        error: `${smartDupEval.warning_label}: ${top?.reason || 'Matching worker details found'} (${top?.name} ${top?.staff_code || `#${top?.worker_id}`}). Review details before saving.`,
-        duplicate_status: smartDupEval.status,
-        warning_label: smartDupEval.warning_label,
-        duplicate_matches: smartDupEval.matches,
-        requires_confirmation: true,
-        duplicates: dupCheck,
-        allow_mobile_override: true,
-      });
-      return;
+    if (smartDupEval.status !== 'NONE') {
+      const smartMatches = smartDupEval.matches.map((m) => ({
+        id: m.worker_id,
+        label: `${m.name} (${m.staff_code || `#${m.worker_id}`})`,
+        details: [m.location_name, m.mobile, m.date_of_birth].filter(Boolean).join(' · '),
+      }));
+      const isAdminUser = user.role === 'admin';
+      if (
+        !enforceNoDuplicateEntity(req, res, {
+          entityType: 'Manpower',
+          entityLabel: 'Worker',
+          fieldLabel: 'Worker Name',
+          attemptedValue: cleanName,
+          matches: smartMatches,
+          extraOverrideFlag: allowSameMobile,
+          extraResponseFields: {
+            duplicate_status: smartDupEval.status,
+            warning_label: smartDupEval.warning_label,
+            duplicate_matches: smartDupEval.matches,
+            requires_confirmation: isAdminUser,
+            duplicates: dupCheck,
+            allow_mobile_override: isAdminUser,
+          },
+        })
+      ) {
+        return;
+      }
     }
 
     const staffCode = generateNextStaffCode();

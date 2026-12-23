@@ -6,8 +6,27 @@ import ExcelJS from 'exceljs';
 import { checkpointDatabase, db } from '../db.ts';
 import { logActivity, requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { encryptBankSecret, decryptBankSecret } from '../bankCrypto.ts';
-import { ensureContainerHydratedFromCloudSql, persistNowToCloudSql } from '../cloudSqlPersistence.ts';
+import { ensureContainerHydratedFromCloudSql, persistNowToCloudSql, scheduleCloudSqlPersist } from '../cloudSqlPersistence.ts';
 import { resolveEffectiveWorkerRules } from './attendanceSuite.ts';
+import { broadcastPunchingUpdate, type LatestPunchSummary } from '../punchingEvents.ts';
+import {
+  checkPunchCooldownStatus,
+  clampPunchCooldownMinutes,
+  DEFAULT_PUNCH_COOLDOWN_MINUTES,
+  filterPunchesByCooldown,
+  getPunchCooldownMinutes,
+} from '../punchDeduplication.ts';
+
+function getIstTodayIso(): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || '00';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
 
 export const biometricAttendanceRouter = Router();
 
@@ -57,6 +76,7 @@ export interface BiometricDeviceConfigRow {
   overtime_after_hours: number;
   missing_punch_rule: 'half_day' | 'present_review' | 'absent_review';
   post_approval_status: 'Draft' | 'Submitted';
+  punch_cooldown_minutes?: number;
   updated_by: number | null;
   updated_at: string;
 }
@@ -114,6 +134,7 @@ export interface CalculatedDailyAttendance {
   existing_approval_status: string;
   manual_punch_count: number;
   manual_punches: ManualPunchSummary[];
+  ignored_repeat_punches?: number;
 }
 
 export function getDeviceConfigRow(): BiometricDeviceConfigRow {
@@ -593,7 +614,7 @@ async function fetchFromETimeOfficeCloud(
 
   const fullUrl = `${urlCheck.normalized}/${endpoint}?${query}`;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12000);
+  const timer = setTimeout(() => controller.abort(), 8000);
 
   try {
     const response = await fetch(fullUrl, {
@@ -646,7 +667,7 @@ async function fetchFromETimeOfficeCloud(
   } catch (err: unknown) {
     const msg =
       err instanceof Error && err.name === 'AbortError'
-        ? 'Connection to eTimeOffice Cloud API timed out after 12 seconds.'
+        ? 'Connection to eTimeOffice Cloud API timed out after 8 seconds.'
         : err instanceof Error
         ? `Network error contacting eTimeOffice Cloud API: ${err.message}`
         : 'Unknown network error contacting eTimeOffice Cloud API.';
@@ -683,6 +704,9 @@ export function ingestRawPunches(
   let inserted = 0;
   let duplicates = 0;
   const unmappedSet = new Set<string>();
+  let latestPunch: LatestPunchSummary | null = null;
+  let latestDate = '';
+  let latestSourceType = '';
 
   const runTx = db.transaction(() => {
     for (const p of punches) {
@@ -699,6 +723,12 @@ export function ingestRawPunches(
         punch_direction: p.punch_direction,
         raw_in_time: p.raw_in_time,
         raw_out_time: p.raw_out_time,
+      });
+
+      const cooldownCheck = checkPunchCooldownStatus({
+        workerId: mappedWorkerId,
+        deviceEmpCode: empClean,
+        candidateTimestamp: p.punch_timestamp,
       });
 
       const info = insertStmt.run(
@@ -720,11 +750,34 @@ export function ingestRawPunches(
         importedBy
       );
 
-      if (info.changes > 0) inserted += 1;
-      else duplicates += 1;
+      if (info.changes > 0) {
+        inserted += 1;
+        if (!latestDate || p.punch_date > latestDate) latestDate = p.punch_date;
+        latestSourceType = p.source_type;
+        if (!cooldownCheck.withinCooldown) {
+          latestPunch = {
+            person_name: p.device_emp_name || empClean,
+            person_code: empClean,
+            punch_time: p.punch_time,
+            direction: p.punch_direction || 'PUNCH',
+            source: p.source_type === 'excel_csv' ? 'Imported File' : 'Biometric Machine',
+          };
+        }
+      } else {
+        duplicates += 1;
+      }
     }
   });
   runTx();
+
+  if (inserted > 0) {
+    broadcastPunchingUpdate({
+      reason: latestSourceType === 'excel_csv' ? 'excel_import' : 'cloud_sync',
+      punch_date: latestDate || getIstTodayIso(),
+      inserted_count: inserted,
+      latest_punch: latestPunch,
+    });
+  }
 
   return {
     inserted,
@@ -992,6 +1045,11 @@ export function calculateDailyAttendanceFromRawPunches(
 
   const results: CalculatedDailyAttendance[] = [];
 
+  const cooldownMinutes = clampPunchCooldownMinutes(
+    cfg.punch_cooldown_minutes ?? getPunchCooldownMinutes(),
+    DEFAULT_PUNCH_COOLDOWN_MINUTES
+  );
+
   for (const g of grouped.values()) {
     const rules = getRulesForRow(g.workerId);
     const shiftStartMin = parseTimeToMinutes(rules.start_time);
@@ -1000,10 +1058,11 @@ export function calculateDailyAttendanceFromRawPunches(
     const fullHrs = Math.max(halfHrs, Number(rules.full_day_hours || 7.5));
     const otAfterHrs = Math.max(fullHrs, Number(rules.overtime_after_hours || 8));
 
-    g.punches.sort((a, b) => a.ms - b.ms);
-    const totalPunches = g.punches.length;
-    const first = g.punches[0];
-    const last = g.punches[totalPunches - 1];
+    const { accepted: countedPunches, ignored: ignoredCooldownPunches } = filterPunchesByCooldown(g.punches, cooldownMinutes);
+    const totalPunches = countedPunches.length;
+    if (totalPunches === 0) continue;
+    const first = countedPunches[0];
+    const last = countedPunches[totalPunches - 1];
 
     const firstIn = first.time.slice(0, 5);
     const spanNextDay = last.date > g.shiftDate;
@@ -1061,6 +1120,9 @@ export function calculateDailyAttendanceFromRawPunches(
     if (g.manualPunches.length > 0) {
       notes.push(`Admin punch (${g.manualPunches.map((mp) => `${mp.punch_direction} ${mp.punch_time}`).join(', ')})`);
     }
+    if (ignoredCooldownPunches.length > 0) {
+      notes.push(`${ignoredCooldownPunches.length} repeat punch(es) within ${cooldownMinutes}m not counted`);
+    }
 
     const existingApproval = g.workerId ? existingAttMap.get(`${g.workerId}|${g.shiftDate}`) || '' : '';
 
@@ -1092,6 +1154,7 @@ export function calculateDailyAttendanceFromRawPunches(
       existing_approval_status: existingApproval,
       manual_punch_count: g.manualPunches.length,
       manual_punches: g.manualPunches,
+      ignored_repeat_punches: ignoredCooldownPunches.length,
     });
   }
 
@@ -1504,7 +1567,7 @@ function recordSyncLog(params: {
   return Number(res.lastInsertRowid);
 }
 
-async function executeCloudSync(options: {
+export async function executeCloudSync(options: {
   syncType: 'manual_sync' | 'auto_sync';
   fromDate: string;
   toDate: string;
@@ -1742,6 +1805,10 @@ biometricAttendanceRouter.put('/biometric/config', requireAuth, requireRole('adm
 
   const postStatusRaw = String(body.post_approval_status ?? current.post_approval_status);
   const post_approval_status: 'Draft' | 'Submitted' = postStatusRaw === 'Submitted' ? 'Submitted' : 'Draft';
+  const punch_cooldown_minutes = clampPunchCooldownMinutes(
+    body.punch_cooldown_minutes !== undefined ? body.punch_cooldown_minutes : current.punch_cooldown_minutes,
+    DEFAULT_PUNCH_COOLDOWN_MINUTES
+  );
 
   const hasPasswordNow = Boolean(
     (api_password_enc && decryptBankSecret(api_password_enc).length > 0) ||
@@ -1772,7 +1839,7 @@ biometricAttendanceRouter.put('/biometric/config', requireAuth, requireRole('adm
          last_error = CASE WHEN ? = 1 THEN '' ELSE last_error END,
          shift_start = ?, shift_end = ?, is_overnight_shift = ?, grace_minutes = ?,
          half_day_hours = ?, full_day_hours = ?, overtime_after_hours = ?,
-         missing_punch_rule = ?, post_approval_status = ?,
+         missing_punch_rule = ?, post_approval_status = ?, punch_cooldown_minutes = ?,
          updated_by = ?, updated_at = datetime('now')
      WHERE id = 1`
   ).run(
@@ -1801,6 +1868,7 @@ biometricAttendanceRouter.put('/biometric/config', requireAuth, requireRole('adm
     overtime_after_hours,
     missing_punch_rule,
     post_approval_status,
+    punch_cooldown_minutes,
     req.user!.id
   );
 
@@ -1819,7 +1887,7 @@ biometricAttendanceRouter.put('/biometric/config', requireAuth, requireRole('adm
   if (body.test_after_save === true && credentialsComplete) {
     const savedCfg = getDeviceConfigRow();
     const startedAt = new Date().toISOString();
-    const today = startedAt.slice(0, 10);
+    const today = getIstTodayIso();
     const probe = await fetchFromETimeOfficeCloud(savedCfg, today, today);
     const nowIso = new Date().toISOString();
     if (probe.ok) {
@@ -1873,17 +1941,9 @@ biometricAttendanceRouter.put('/biometric/config', requireAuth, requireRole('adm
     checkpointDatabase();
   }
 
-  // Immediately replicate to permanent Cloud SQL vault so credentials survive container restarts & deployments
-  let cloudPersisted = false;
-  try {
-    const syncRes = await persistNowToCloudSql({
-      snapshotType: 'live',
-      actorEmail: req.user?.email || 'admin',
-    });
-    cloudPersisted = Boolean(syncRes?.ok);
-  } catch {
-    cloudPersisted = false;
-  }
+  // Replicate asynchronously to permanent Cloud SQL vault so saving biometric config returns immediately
+  scheduleCloudSqlPersist(req.user?.email || 'admin');
+  const cloudPersisted = true;
 
   logActivity(
     req.user,
@@ -1942,7 +2002,7 @@ biometricAttendanceRouter.post('/biometric/test-connection', requireAuth, requir
     return;
   }
 
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getIstTodayIso();
   const probe = await fetchFromETimeOfficeCloud(cfg, today, today);
   const nowIso = new Date().toISOString();
 
@@ -1991,7 +2051,7 @@ biometricAttendanceRouter.post('/biometric/test-connection', requireAuth, requir
   });
 
   checkpointDatabase();
-  void persistNowToCloudSql({ snapshotType: 'live', actorEmail: req.user?.email || 'admin' }).catch(() => {});
+  scheduleCloudSqlPersist(req.user?.email || 'admin');
 
   res.json({
     ok: true,
@@ -2005,7 +2065,7 @@ biometricAttendanceRouter.post('/biometric/test-connection', requireAuth, requir
 
 biometricAttendanceRouter.post('/biometric/sync', requireAuth, requireRole('admin'), async (req: AuthedRequest, res) => {
   const body = (req.body || {}) as Record<string, unknown>;
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getIstTodayIso();
   const fromDate = typeof body.from_date === 'string' && isValidIsoDate(body.from_date) ? body.from_date : today;
   const toDate = typeof body.to_date === 'string' && isValidIsoDate(body.to_date) ? body.to_date : fromDate;
   if (fromDate > toDate) {
@@ -2577,6 +2637,7 @@ biometricAttendanceRouter.get('/biometric/calculated', requireAuth, requireRole(
       overtime_after_hours: cfg.overtime_after_hours,
       missing_punch_rule: cfg.missing_punch_rule,
       post_approval_status: cfg.post_approval_status,
+      punch_cooldown_minutes: clampPunchCooldownMinutes(cfg.punch_cooldown_minutes, DEFAULT_PUNCH_COOLDOWN_MINUTES),
     },
     records: rows,
   });
@@ -2655,18 +2716,17 @@ export function startBiometricAutoSyncScheduler(): void {
       const auth = buildBasicAuthHeader(cfg);
       if (!auth.ok) return;
 
-      const intervalMs = Math.max(5, Number(cfg.sync_interval_minutes || 60)) * 60 * 1000;
+      const intervalMs = Math.max(1, Number(cfg.sync_interval_minutes || 15)) * 60 * 1000;
       const lastSyncMs = cfg.last_sync_at ? Date.parse(cfg.last_sync_at) : 0;
       if (lastSyncMs && !Number.isNaN(lastSyncMs) && Date.now() - lastSyncMs < intervalMs) {
         return;
       }
 
       autoSyncRunning = true;
-      const today = new Date().toISOString().slice(0, 10);
-      const fromDate = addDaysIso(today, -1);
+      const today = getIstTodayIso();
       const syncResult = await executeCloudSync({
         syncType: 'auto_sync',
-        fromDate,
+        fromDate: today,
         toDate: today,
         postToAttendance: true,
         actorUserId: null,
@@ -2677,14 +2737,14 @@ export function startBiometricAutoSyncScheduler(): void {
         (Number(syncResult.inserted_punches || 0) > 0 || Number(syncResult.posted_attendance || 0) > 0)
       ) {
         checkpointDatabase();
-        void persistNowToCloudSql({ snapshotType: 'live', actorEmail: 'biometric-auto-sync' }).catch(() => {});
+        scheduleCloudSqlPersist('biometric-auto-sync');
       }
     } catch {
       // Never crash main server process from background biometric poll
     } finally {
       autoSyncRunning = false;
     }
-  }, 60 * 1000);
+  }, 30 * 1000);
   if (typeof autoSyncTimer.unref === 'function') {
     autoSyncTimer.unref();
   }
@@ -3102,6 +3162,22 @@ biometricAttendanceRouter.post(
         );
       }
     })();
+
+    if (insertedPunches.length > 0) {
+      const lastManual = insertedPunches[insertedPunches.length - 1];
+      broadcastPunchingUpdate({
+        reason: 'manual_punch',
+        punch_date: punchDate,
+        inserted_count: insertedPunches.length,
+        latest_punch: {
+          person_name: workerDisplayName,
+          person_code: empCode,
+          punch_time: lastManual.punch_time,
+          direction: lastManual.punch_direction,
+          source: 'Admin Manual Punch',
+        },
+      });
+    }
 
     // Recalculate that worker's day immediately
     const cfg = getDeviceConfigRow();

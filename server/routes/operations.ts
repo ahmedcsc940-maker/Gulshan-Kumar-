@@ -44,6 +44,12 @@ import {
   type DuplicateWarningLabel,
 } from '../workerDuplicateDetector.ts';
 import {
+  enforceNoDuplicateEntity,
+  findTableDuplicates,
+  isAdminDuplicateOverrideAuthorized,
+  normalizeEntityName,
+} from '../duplicateGuard.ts';
+import {
   buildMultiWorkerMergePreview,
   ensureWorkerMergeHistoryTable,
   executeVerifiedMultiWorkerMerge,
@@ -204,6 +210,26 @@ operationsRouter.post('/locations', requireAuth, requireRole('admin'), (req: Aut
     return;
   }
 
+  const cleanName = String(name).trim();
+  const locMatches = findTableDuplicates({
+    table: 'locations',
+    column: 'name',
+    value: cleanName,
+    selectCols: ['address', 'work_type'],
+    formatDetails: (r) => [String(r.work_type || ''), String(r.address || '')].filter(Boolean).join(' · '),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Locations',
+      entityLabel: 'Site / Location',
+      fieldLabel: 'Location Name',
+      attemptedValue: cleanName,
+      matches: locMatches,
+    })
+  ) {
+    return;
+  }
+
   const info = db
     .prepare(
       `INSERT INTO locations (name, address, work_type, manager_id, created_by)
@@ -246,6 +272,26 @@ operationsRouter.put('/locations/:id', requireAuth, requireRole('admin'), (req: 
 
   if (!nextName || !nextAddress) {
     res.status(400).json({ error: 'Location name and address cannot be empty' });
+    return;
+  }
+
+  const locEditMatches = findTableDuplicates({
+    table: 'locations',
+    column: 'name',
+    value: nextName,
+    excludeId: locId,
+    selectCols: ['address', 'work_type'],
+    formatDetails: (r) => [String(r.work_type || ''), String(r.address || '')].filter(Boolean).join(' · '),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Locations',
+      entityLabel: 'Site / Location',
+      fieldLabel: 'Location Name',
+      attemptedValue: nextName,
+      matches: locEditMatches,
+    })
+  ) {
     return;
   }
 
@@ -390,6 +436,28 @@ operationsRouter.post('/contracts', requireAuth, requireRole('admin', 'manager')
     return;
   }
 
+  const cleanWo = String(work_order_number).trim();
+  const woMatches = findTableDuplicates({
+    table: 'contracts',
+    column: 'work_order_number',
+    value: cleanWo,
+    mode: 'code',
+    selectCols: ['client_name', 'status'],
+    formatDetails: (r) => [String(r.client_name || ''), String(r.status || '')].filter(Boolean).join(' · '),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Contracts',
+      entityLabel: 'Work Order / Contract',
+      fieldLabel: 'Work Order Number',
+      attemptedValue: cleanWo,
+      matches: woMatches,
+      canAdminOverride: false,
+    })
+  ) {
+    return;
+  }
+
   try {
     const locIdNum = Number(location_id);
     const createdId = db.transaction(() => {
@@ -468,6 +536,28 @@ operationsRouter.put('/contracts/:id', requireAuth, requireRole('admin', 'manage
     req.user!.role === 'admin'
       ? mergeNumber(body.contract_value, existing.contract_value, 'contract_value', clearFields, { min: 0, round2: true })
       : existing.contract_value;
+
+  const woEditMatches = findTableDuplicates({
+    table: 'contracts',
+    column: 'work_order_number',
+    value: nextWo,
+    mode: 'code',
+    excludeId: id,
+    selectCols: ['client_name', 'status'],
+    formatDetails: (r) => [String(r.client_name || ''), String(r.status || '')].filter(Boolean).join(' · '),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Contracts',
+      entityLabel: 'Work Order / Contract',
+      fieldLabel: 'Work Order Number',
+      attemptedValue: nextWo,
+      matches: woEditMatches,
+      canAdminOverride: false,
+    })
+  ) {
+    return;
+  }
 
   try {
     db.transaction(() => {
@@ -1325,15 +1415,32 @@ operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), 
     mobile: cleanMobile,
   });
 
-  if (dupEval.status !== 'NONE' && confirm_duplicate_review !== true) {
-    res.status(409).json({
-      error: dupEval.summary_message,
-      duplicate_status: dupEval.status,
-      warning_label: dupEval.warning_label,
-      duplicate_matches: dupEval.matches,
-      requires_confirmation: true,
-    });
-    return;
+  if (dupEval.status !== 'NONE') {
+    const workerMatches = dupEval.matches.map((m) => ({
+      id: m.worker_id,
+      label: `${m.name} (${m.staff_code || `#${m.worker_id}`})`,
+      details: [m.location_name, m.mobile, m.date_of_birth].filter(Boolean).join(' · '),
+    }));
+    const isAdminUser = req.user!.role === 'admin';
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Manpower',
+        entityLabel: 'Worker',
+        fieldLabel: 'Worker Name',
+        attemptedValue: String(name).trim(),
+        matches: workerMatches,
+        extraOverrideFlag: confirm_duplicate_review,
+        extraResponseFields: {
+          duplicate_status: dupEval.status,
+          warning_label: dupEval.warning_label,
+          duplicate_matches: dupEval.matches,
+          requires_confirmation: isAdminUser,
+          use_dedicated_worker_modal: isAdminUser,
+        },
+      })
+    ) {
+      return;
+    }
   }
 
   const cleanUan = String(uan_number || '').trim();
@@ -1387,9 +1494,19 @@ operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), 
   const validAadhaarStatus = ['Pending', 'Manual Review', 'Verified', 'Rejected'].includes(String(aadhaar_status))
     ? String(aadhaar_status)
     : 'Pending';
-  const validGateStatus = ['Pending', 'Valid', 'Expired', 'Rejected'].includes(String(gate_pass_status))
+  const cleanGpNo = String(gate_pass_number || '').trim();
+  const cleanGpExpiry = normalizeWorkerDob(gate_pass_expiry) || String(gate_pass_expiry || '').trim();
+  const todayIso = new Date().toISOString().slice(0, 10);
+  let validGateStatus = ['Pending', 'Valid', 'Expired', 'Rejected'].includes(String(gate_pass_status))
     ? String(gate_pass_status)
     : 'Pending';
+  if (validGateStatus !== 'Rejected') {
+    if (cleanGpExpiry) {
+      validGateStatus = cleanGpExpiry < todayIso ? 'Expired' : 'Valid';
+    } else if (cleanGpNo && validGateStatus === 'Pending') {
+      validGateStatus = 'Valid';
+    }
+  }
   const validSkill = ['Unskilled', 'Semi-Skilled', 'Skilled', 'Highly Skilled'].includes(String(skill_category))
     ? String(skill_category)
     : 'Unskilled';
@@ -1431,9 +1548,9 @@ operationsRouter.post('/workers', requireAuth, requireRole('admin', 'manager'), 
       pmsby_enrolled ? 1 : 0,
       pf_applicable === false ? 0 : 1,
       esi_applicable === false ? 0 : 1,
-      String(gate_pass_number).trim(),
+      cleanGpNo,
       String(gate_pass_company).trim(),
-      String(gate_pass_expiry).trim(),
+      cleanGpExpiry,
       validGateStatus,
       req.user!.id
     );
@@ -1595,15 +1712,32 @@ operationsRouter.put('/workers/:id', requireAuth, requireRole('admin', 'manager'
     mobile: nextMobile,
     exclude_worker_id: id,
   });
-  if (editDupEval.status !== 'NONE' && body.confirm_duplicate_review !== true) {
-    res.status(409).json({
-      error: editDupEval.summary_message,
-      duplicate_status: editDupEval.status,
-      warning_label: editDupEval.warning_label,
-      duplicate_matches: editDupEval.matches,
-      requires_confirmation: true,
-    });
-    return;
+  if (editDupEval.status !== 'NONE') {
+    const editWorkerMatches = editDupEval.matches.map((m) => ({
+      id: m.worker_id,
+      label: `${m.name} (${m.staff_code || `#${m.worker_id}`})`,
+      details: [m.location_name, m.mobile, m.date_of_birth].filter(Boolean).join(' · '),
+    }));
+    const isAdminUser = req.user!.role === 'admin';
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Manpower',
+        entityLabel: 'Worker',
+        fieldLabel: 'Worker Name',
+        attemptedValue: nextName,
+        matches: editWorkerMatches,
+        extraOverrideFlag: body.confirm_duplicate_review,
+        extraResponseFields: {
+          duplicate_status: editDupEval.status,
+          warning_label: editDupEval.warning_label,
+          duplicate_matches: editDupEval.matches,
+          requires_confirmation: isAdminUser,
+          use_dedicated_worker_modal: isAdminUser,
+        },
+      })
+    ) {
+      return;
+    }
   }
 
   const nextAddress = mergeText(body.address, existing.address, 'address', clearFields);
@@ -1622,12 +1756,26 @@ operationsRouter.put('/workers/:id', requireAuth, requireRole('admin', 'manager'
     ['Pending', 'Manual Review', 'Verified', 'Rejected'],
     'Pending'
   );
-  const finalGateStatus = mergeEnum(
+  const nextGpNo = mergeText(body.gate_pass_number, existing.gate_pass_number, 'gate_pass_number', clearFields);
+  const nextGpCompany = mergeText(body.gate_pass_company, existing.gate_pass_company, 'gate_pass_company', clearFields);
+  const rawNextGpExpiry = mergeText(body.gate_pass_expiry, existing.gate_pass_expiry, 'gate_pass_expiry', clearFields);
+  const nextGpExpiry = rawNextGpExpiry ? normalizeWorkerDob(rawNextGpExpiry) || rawNextGpExpiry : '';
+  const todayIso = new Date().toISOString().slice(0, 10);
+  let finalGateStatus = mergeEnum(
     body.gate_pass_status,
     existing.gate_pass_status,
     ['Pending', 'Valid', 'Expired', 'Rejected'],
     'Pending'
   );
+  if (finalGateStatus !== 'Rejected') {
+    if (nextGpExpiry) {
+      finalGateStatus = nextGpExpiry < todayIso ? 'Expired' : 'Valid';
+    } else if (nextGpNo && finalGateStatus === 'Pending') {
+      finalGateStatus = 'Valid';
+    } else if (!nextGpNo && !nextGpExpiry && clearFields.has('gate_pass_number')) {
+      finalGateStatus = 'Pending';
+    }
+  }
 
   db.transaction(() => {
     db.prepare(
@@ -1664,9 +1812,9 @@ operationsRouter.put('/workers/:id', requireAuth, requireRole('admin', 'manager'
       mergeBoolInt(body.pmsby_enrolled, existing.pmsby_enrolled),
       mergeBoolInt(body.pf_applicable, existing.pf_applicable ?? 1),
       mergeBoolInt(body.esi_applicable, existing.esi_applicable ?? 1),
-      mergeText(body.gate_pass_number, existing.gate_pass_number, 'gate_pass_number', clearFields),
-      mergeText(body.gate_pass_company, existing.gate_pass_company, 'gate_pass_company', clearFields),
-      mergeText(body.gate_pass_expiry, existing.gate_pass_expiry, 'gate_pass_expiry', clearFields),
+      nextGpNo,
+      nextGpCompany,
+      nextGpExpiry,
       finalGateStatus,
       req.user!.id,
       id
@@ -1717,6 +1865,296 @@ operationsRouter.put('/workers/:id', requireAuth, requireRole('admin', 'manager'
   logActivity(req.user, 'WORKER_UPDATED', 'Manpower', id, `Updated worker ${nextName} (KYC/statutory profile)`);
   res.json({ ok: true });
 });
+
+operationsRouter.patch(
+  '/workers/:id/gate-pass',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  requirePermission('workers_edit'),
+  (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    const existing = db
+      .prepare(
+        `SELECT id, name, staff_code, location_id, contract_id, gate_pass_number, gate_pass_company, gate_pass_expiry, gate_pass_status
+         FROM workers
+         WHERE id = ? AND is_deleted = 0`
+      )
+      .get(id) as
+      | {
+          id: number;
+          name: string;
+          staff_code: string;
+          location_id: number;
+          contract_id: number | null;
+          gate_pass_number: string;
+          gate_pass_company: string;
+          gate_pass_expiry: string;
+          gate_pass_status: string;
+        }
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Worker not found' });
+      return;
+    }
+    if (!canAccessWorkerRow(req.user!, existing)) {
+      res.status(403).json({ error: 'Access denied: worker does not belong to your assigned Work Order' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const gpNo = String(body.gate_pass_number ?? '').trim().slice(0, 60);
+    const gpCompany = String(body.gate_pass_company ?? '').trim().slice(0, 120);
+    const rawExpiry = String(body.gate_pass_expiry ?? '').trim().slice(0, 20);
+    const gpExpiry = rawExpiry ? normalizeWorkerDob(rawExpiry) || rawExpiry : '';
+    const todayIso = new Date().toISOString().slice(0, 10);
+
+    let gpStatus = ['Pending', 'Valid', 'Expired', 'Rejected'].includes(String(body.gate_pass_status || ''))
+      ? String(body.gate_pass_status)
+      : 'Pending';
+    if (gpStatus !== 'Rejected') {
+      if (gpExpiry) {
+        gpStatus = gpExpiry < todayIso ? 'Expired' : 'Valid';
+      } else if (gpNo) {
+        gpStatus = gpStatus === 'Expired' ? 'Expired' : 'Valid';
+      } else {
+        gpStatus = 'Pending';
+      }
+    }
+
+    db.prepare(
+      `UPDATE workers
+       SET gate_pass_number = ?, gate_pass_company = ?, gate_pass_expiry = ?, gate_pass_status = ?,
+           updated_by = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(gpNo, gpCompany, gpExpiry, gpStatus, req.user!.id, id);
+
+    logActivity(
+      req.user,
+      'WORKER_GATE_PASS_UPDATED',
+      'Manpower',
+      id,
+      `Updated Gate Pass for ${existing.name} (${existing.staff_code || `W-${id}`}): No="${gpNo || '—'}", Expiry="${gpExpiry || '—'}", Status=${gpStatus}`
+    );
+
+    res.json({
+      ok: true,
+      worker_id: id,
+      gate_pass_number: gpNo,
+      gate_pass_company: gpCompany,
+      gate_pass_expiry: gpExpiry,
+      gate_pass_status: gpStatus,
+    });
+  }
+);
+
+operationsRouter.post(
+  '/workers/bulk-gate-pass',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  requirePermission('workers_edit'),
+  (req: AuthedRequest, res) => {
+    const entries = Array.isArray(req.body?.entries) ? (req.body.entries as Array<Record<string, unknown>>) : [];
+    if (entries.length === 0) {
+      res.status(400).json({ error: 'No worker Gate Pass updates provided.' });
+      return;
+    }
+
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const selectStmt = db.prepare(
+      `SELECT id, name, staff_code, location_id, contract_id FROM workers WHERE id = ? AND is_deleted = 0`
+    );
+    const updateStmt = db.prepare(
+      `UPDATE workers
+       SET gate_pass_number = ?, gate_pass_company = ?, gate_pass_expiry = ?, gate_pass_status = ?,
+           updated_by = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    );
+
+    let updatedCount = 0;
+    const tx = db.transaction(() => {
+      for (const item of entries) {
+        const wid = Number(item.worker_id);
+        if (!Number.isInteger(wid) || wid <= 0) continue;
+        const worker = selectStmt.get(wid) as
+          | { id: number; name: string; staff_code: string; location_id: number; contract_id: number | null }
+          | undefined;
+        if (!worker || !canAccessWorkerRow(req.user!, worker)) continue;
+
+        const gpNo = String(item.gate_pass_number ?? '').trim().slice(0, 60);
+        const gpCompany = String(item.gate_pass_company ?? '').trim().slice(0, 120);
+        const rawExpiry = String(item.gate_pass_expiry ?? '').trim().slice(0, 20);
+        const gpExpiry = rawExpiry ? normalizeWorkerDob(rawExpiry) || rawExpiry : '';
+        let gpStatus = ['Pending', 'Valid', 'Expired', 'Rejected'].includes(String(item.gate_pass_status || ''))
+          ? String(item.gate_pass_status)
+          : 'Pending';
+        if (gpStatus !== 'Rejected') {
+          if (gpExpiry) {
+            gpStatus = gpExpiry < todayIso ? 'Expired' : 'Valid';
+          } else if (gpNo) {
+            gpStatus = 'Valid';
+          } else {
+            gpStatus = 'Pending';
+          }
+        }
+        updateStmt.run(gpNo, gpCompany, gpExpiry, gpStatus, req.user!.id, wid);
+        updatedCount++;
+      }
+    });
+    tx();
+
+    logActivity(
+      req.user,
+      'WORKERS_BULK_GATE_PASS_UPDATED',
+      'Manpower',
+      updatedCount,
+      `Bulk updated Gate Pass No / Expiry Date for ${updatedCount} worker(s)`
+    );
+
+    res.json({ ok: true, updated: updatedCount });
+  }
+);
+
+operationsRouter.patch(
+  '/workers/:id/daily-wage',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  requirePermission('workers_edit'),
+  (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid worker ID' });
+      return;
+    }
+
+    const existing = db
+      .prepare(
+        `SELECT id, name, staff_code, location_id, contract_id, daily_wage
+         FROM workers
+         WHERE id = ? AND is_deleted = 0`
+      )
+      .get(id) as
+      | {
+          id: number;
+          name: string;
+          staff_code: string;
+          location_id: number;
+          contract_id: number | null;
+          daily_wage: number;
+        }
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Worker not found' });
+      return;
+    }
+    if (!canAccessWorkerRow(req.user!, existing)) {
+      res.status(403).json({ error: 'Access denied: worker does not belong to your assigned Work Order' });
+      return;
+    }
+
+    const rawWage = req.body?.daily_wage;
+    const parsed = typeof rawWage === 'number' ? rawWage : Number(String(rawWage ?? '').trim());
+    if (rawWage === '' || rawWage === null || rawWage === undefined || !Number.isFinite(parsed) || parsed < 0) {
+      res.status(400).json({ error: 'Please enter a valid daily wage amount (0 or greater).' });
+      return;
+    }
+    const nextWage = Math.round(parsed * 100) / 100;
+    const prevWage = Number(existing.daily_wage || 0);
+
+    db.prepare(
+      `UPDATE workers
+       SET daily_wage = ?, updated_by = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(nextWage, req.user!.id, id);
+
+    logActivity(
+      req.user,
+      'WORKER_DAILY_WAGE_UPDATED',
+      'Manpower',
+      id,
+      `Updated Daily Wage for ${existing.name} (${existing.staff_code || `W-${id}`}): ₹${prevWage} -> ₹${nextWage}`
+    );
+
+    res.json({
+      ok: true,
+      worker_id: id,
+      previous_daily_wage: prevWage,
+      daily_wage: nextWage,
+    });
+  }
+);
+
+operationsRouter.post(
+  '/workers/bulk-daily-wage',
+  requireAuth,
+  requireRole('admin', 'manager'),
+  requirePermission('workers_edit'),
+  (req: AuthedRequest, res) => {
+    const entries = Array.isArray(req.body?.entries) ? (req.body.entries as Array<Record<string, unknown>>) : [];
+    if (entries.length === 0) {
+      res.status(400).json({ error: 'No worker daily wage updates provided.' });
+      return;
+    }
+
+    const selectStmt = db.prepare(
+      `SELECT id, name, staff_code, location_id, contract_id, daily_wage FROM workers WHERE id = ? AND is_deleted = 0`
+    );
+    const updateStmt = db.prepare(
+      `UPDATE workers
+       SET daily_wage = ?, updated_by = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    );
+
+    let updatedCount = 0;
+    const summaryParts: string[] = [];
+    const tx = db.transaction(() => {
+      for (const item of entries) {
+        const wid = Number(item.worker_id);
+        if (!Number.isInteger(wid) || wid <= 0) continue;
+        const worker = selectStmt.get(wid) as
+          | {
+              id: number;
+              name: string;
+              staff_code: string;
+              location_id: number;
+              contract_id: number | null;
+              daily_wage: number;
+            }
+          | undefined;
+        if (!worker || !canAccessWorkerRow(req.user!, worker)) continue;
+
+        const rawWage = item.daily_wage;
+        const parsed = typeof rawWage === 'number' ? rawWage : Number(String(rawWage ?? '').trim());
+        if (rawWage === '' || rawWage === null || rawWage === undefined || !Number.isFinite(parsed) || parsed < 0) {
+          continue;
+        }
+        const nextWage = Math.round(parsed * 100) / 100;
+        const prevWage = Number(worker.daily_wage || 0);
+        if (nextWage === prevWage) continue;
+
+        updateStmt.run(nextWage, req.user!.id, wid);
+        updatedCount++;
+        if (summaryParts.length < 10) {
+          summaryParts.push(`${worker.name}: ₹${prevWage}->₹${nextWage}`);
+        }
+      }
+    });
+    tx();
+
+    if (updatedCount > 0) {
+      logActivity(
+        req.user,
+        'WORKERS_BULK_DAILY_WAGE_UPDATED',
+        'Manpower',
+        updatedCount,
+        `Bulk updated Daily Wage for ${updatedCount} worker(s)${summaryParts.length ? ` (${summaryParts.join(', ')}${updatedCount > summaryParts.length ? '...' : ''})` : ''}`
+      );
+    }
+
+    res.json({ ok: true, updated: updatedCount });
+  }
+);
 
 operationsRouter.delete('/workers/:id', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
@@ -1858,7 +2296,9 @@ operationsRouter.post(
     const bankAccIdx = col(/\b(bank\s*a\/c|account\s*no|bank\s*account)\b/, -1);
     const ifscIdx = col(/\b(ifsc)\b/, -1);
     const bankNameIdx = col(/\b(bank\s*name)\b/, -1);
-    const gpIdx = col(/\b(gate\s*pass|pass\s*no)\b/, -1);
+    const gpIdx = col(/\b(gate\s*pass(\s*no|\s*number)?|pass\s*no|gp\s*no)\b/, -1);
+    const gpExpiryIdx = col(/\b(gate\s*pass\s*exp\w*|pass\s*exp\w*|gp\s*exp\w*|expiry\s*date|valid\s*(till|upto))\b/, -1);
+    const gpCompanyIdx = col(/\b(gate\s*pass\s*company|issuing\s*company)\b/, -1);
     const addrIdx = col(/\b(address)\b/, -1);
 
     const existingWorkers = db
@@ -1985,6 +2425,8 @@ operationsRouter.post(
         bank_ifsc: read(ifscIdx).toUpperCase(),
         bank_name: read(bankNameIdx),
         gate_pass_number: read(gpIdx),
+        gate_pass_expiry: gpExpiryIdx >= 0 ? normalizeWorkerDob(read(gpExpiryIdx)) || read(gpExpiryIdx) : '',
+        gate_pass_company: read(gpCompanyIdx),
         address: read(addrIdx),
         location_id: locationId,
         contract_id: contractId,
@@ -2069,7 +2511,12 @@ operationsRouter.post('/workers/bulk-commit', requireAuth, requireRole('admin', 
         ? String(r.skill_category)
         : 'Unskilled';
 
-      const rowConfirmedNew = r.confirm_save_new === true || confirm_duplicates === true;
+      // Only Admin is permitted to explicitly confirm saving duplicate worker names; non-Admin can never override.
+      const rowConfirmedNew =
+        req.user!.role === 'admin' &&
+        (r.confirm_save_new === true ||
+          confirm_duplicates === true ||
+          isAdminDuplicateOverrideAuthorized(req));
 
       if (existingById) {
         // Explicit existing Staff Code / UAN conflict — never overwrite existing records automatically
@@ -2078,18 +2525,22 @@ operationsRouter.post('/workers/bulk-commit', requireAuth, requireRole('admin', 
       }
 
       if (dupEval.status !== 'NONE' && !rowConfirmedNew) {
-        // Duplicate Name Found and not explicitly confirmed to save as a separate record — skip safely without modifying existing records!
+        // Duplicate Name Found and not explicitly confirmed by Admin to save as a separate record — skip safely!
         skippedDuplicates++;
         continue;
       }
 
       const finalCode = code || generateNextStaffCode();
+      const gpNo = String(r.gate_pass_number || '').trim();
+      const gpExp = String(r.gate_pass_expiry || '').trim();
+      const gpComp = String(r.gate_pass_company || '').trim();
+      const gpStat = gpExp ? (gpExp < today ? 'Expired' : 'Valid') : gpNo ? 'Valid' : 'Pending';
       const ins = db
         .prepare(
           `INSERT INTO workers
            (staff_code, name, father_name, designation, skill_category, mobile, date_of_birth, address, daily_wage, location_id, contract_id, work_type, joining_date,
-            pan_number, bank_account_number, bank_ifsc, bank_name, uan_number, esic_ip_number, gate_pass_number, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            pan_number, bank_account_number, bank_ifsc, bank_name, uan_number, esic_ip_number, gate_pass_number, gate_pass_company, gate_pass_expiry, gate_pass_status, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           finalCode,
@@ -2111,7 +2562,10 @@ operationsRouter.post('/workers/bulk-commit', requireAuth, requireRole('admin', 
           String(r.bank_name || '').trim(),
           uan,
           String(r.esic_ip_number || '').trim(),
-          String(r.gate_pass_number || '').trim(),
+          gpNo,
+          gpComp,
+          gpExp,
+          gpStat,
           req.user!.id
         );
       inserted++;
@@ -3549,32 +4003,34 @@ operationsRouter.post(
       )
       .get(worker.id) as { id: number; bank_name: string; ifsc_code: string; account_last4: string } | undefined;
 
+    const adminAllowedDupPayment = isAdminDuplicateOverrideAuthorized(req, allow_duplicate);
+
     const result = db.transaction(() => {
-      if (!allow_duplicate) {
+      if (!adminAllowedDupPayment) {
         if (cleanRef) {
           const dupRef = db
             .prepare(
-              `SELECT id FROM labour_payments
+              `SELECT id, payment_date, amount, payment_type FROM labour_payments
                WHERE worker_id = ? AND reference_no = ? AND ABS(amount - ?) < 0.01 AND is_deleted = 0
                LIMIT 1`
             )
-            .get(worker.id, cleanRef, numAmount) as { id: number } | undefined;
+            .get(worker.id, cleanRef, numAmount) as { id: number; payment_date: string; amount: number; payment_type: string } | undefined;
           if (dupRef) {
-            return { duplicate: true as const, existingId: dupRef.id };
+            return { duplicate: true as const, existingId: dupRef.id, existingRow: dupRef };
           }
         }
         const recentDup = db
           .prepare(
-            `SELECT id FROM labour_payments
+            `SELECT id, payment_date, amount, payment_type FROM labour_payments
              WHERE worker_id = ? AND payment_date = ? AND ABS(amount - ?) < 0.01
                AND payment_type = ? AND payment_mode = ? AND reference_no = ?
                AND is_deleted = 0
                AND created_at >= datetime('now', '-2 minutes')
              LIMIT 1`
           )
-          .get(worker.id, cleanDate, numAmount, payment_type, cleanMode, cleanRef) as { id: number } | undefined;
+          .get(worker.id, cleanDate, numAmount, payment_type, cleanMode, cleanRef) as { id: number; payment_date: string; amount: number; payment_type: string } | undefined;
         if (recentDup) {
-          return { duplicate: true as const, existingId: recentDup.id };
+          return { duplicate: true as const, existingId: recentDup.id, existingRow: recentDup };
         }
       }
 
@@ -3606,11 +4062,30 @@ operationsRouter.post(
     })();
 
     if (result.duplicate) {
-      res.status(409).json({
-        error: 'Duplicate payment detected for this worker, date, and amount. Please check existing payments.',
-        existing_id: result.existingId,
+      enforceNoDuplicateEntity(req, res, {
+        entityType: 'Labour Payments',
+        entityLabel: 'Labour Payment',
+        fieldLabel: 'Payment Entry',
+        attemptedValue: `${worker.name} — INR ${numAmount} (${cleanDate})`,
+        matches: [
+          {
+            id: result.existingId,
+            label: `${worker.name} · INR ${result.existingRow?.amount ?? numAmount}`,
+            details: `${result.existingRow?.payment_type || payment_type} on ${result.existingRow?.payment_date || cleanDate}`,
+          },
+        ],
+        extraResponseFields: { existing_id: result.existingId },
       });
       return;
+    }
+    if (adminAllowedDupPayment && normalizeEntityName(worker.name)) {
+      logActivity(
+        req.user,
+        'ADMIN_DUPLICATE_OVERRIDE',
+        'Labour Payments',
+        result.insertedId,
+        `Admin explicitly approved duplicate labour payment INR ${numAmount} for ${worker.name} (${cleanDate})`
+      );
     }
 
     const bankLogNote = activeBank?.account_last4

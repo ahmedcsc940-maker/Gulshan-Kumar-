@@ -18,6 +18,7 @@ import {
 import { apiFetch, downloadPrivateFile, softDeletePrivateFile, type AuthUser } from '../lib/api';
 import { useActiveWorkOrder } from '../lib/workOrderContext';
 import { WorkerDocumentAiModal } from './WorkerDocumentAiModal';
+import { GatePassAutoDetectPanel } from './GatePassAutoDetectPanel';
 import { exportStructuredReport, formatBytes, TODAY_ISO } from '../lib/exportUtils';
 import {
   EmptyState,
@@ -1054,7 +1055,7 @@ export function WorkerDocumentsModule({ user }: { user: AuthUser }) {
   const [workers, setWorkers] = useState<WorkerSimple[]>([]);
   const [locations, setLocations] = useState<LocOpt[]>([]);
   const [contracts, setContracts] = useState<ConOpt[]>([]);
-  const [tab, setTab] = useState<'compliance' | 'files'>('compliance');
+  const [tab, setTab] = useState<'compliance' | 'files' | 'gatepass'>('compliance');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -1150,6 +1151,14 @@ export function WorkerDocumentsModule({ user }: { user: AuthUser }) {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => setTab('gatepass')}
+              className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-sm font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md transition-colors"
+            >
+              <ScanText className="w-4 h-4" />
+              Gate Pass Auto-Detect &amp; Renewals
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 setAiTargetWorker(null);
                 setAiModalOpen(true);
@@ -1185,7 +1194,7 @@ export function WorkerDocumentsModule({ user }: { user: AuthUser }) {
       {error && <InlineAlert type="error" message={error} onDismiss={() => setError('')} />}
       {success && <InlineAlert type="success" message={success} onDismiss={() => setSuccess('')} />}
 
-      <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md w-fit">
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-md w-fit">
         <button
           type="button"
           onClick={() => setTab('compliance')}
@@ -1204,9 +1213,20 @@ export function WorkerDocumentsModule({ user }: { user: AuthUser }) {
         >
           Uploaded Documents ({documents.length})
         </button>
+        <button
+          type="button"
+          onClick={() => setTab('gatepass')}
+          className={`px-3 py-1.5 text-xs font-medium rounded ${
+            tab === 'gatepass' ? 'bg-white text-[#0B4EA2] shadow-sm font-semibold' : 'text-slate-600'
+          }`}
+        >
+          Gate Pass Auto-Detect &amp; Renewals
+        </button>
       </div>
 
-      {loading ? (
+      {tab === 'gatepass' ? (
+        <GatePassAutoDetectPanel onApplied={loadAll} />
+      ) : loading ? (
         <div className="p-8 text-center text-sm text-slate-500">Loading worker documents...</div>
       ) : tab === 'compliance' ? (
         compliance.length === 0 ? (

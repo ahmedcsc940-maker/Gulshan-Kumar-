@@ -24,21 +24,32 @@ import {
 import { adminAuth } from '../../src/lib/firebase-admin.ts';
 import { getOrCreateCloudUser } from '../../src/db/users.ts';
 import { persistNowToCloudSql, scheduleCloudSqlPersist } from '../cloudSqlPersistence.ts';
+import {
+  getCurrentDataChangeState,
+  subscribeDataChanges,
+  type DataChangeEvent,
+} from '../dataChangeEvents.ts';
 
-function loadFirebaseProjectId(): string {
+function loadFirebaseAppletConfig(): { projectId: string; oAuthClientId: string } {
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
-      return String(parsed.projectId || '').trim();
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+        projectId?: string;
+        oAuthClientId?: string;
+      };
+      return {
+        projectId: String(parsed.projectId || '').trim(),
+        oAuthClientId: String(parsed.oAuthClientId || '').trim(),
+      };
     }
   } catch {
     // ignore missing/invalid config
   }
-  return '';
+  return { projectId: '', oAuthClientId: '' };
 }
 
-const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
+const { projectId: FIREBASE_PROJECT_ID, oAuthClientId: GOOGLE_OAUTH_CLIENT_ID } = loadFirebaseAppletConfig();
 
 export const cloudSyncRouter = Router();
 
@@ -48,32 +59,59 @@ export const BOOTSTRAP_ADMIN_EMAILS = new Set<string>([
   'ahmedcsc940@gmail.com',
 ]);
 
-// Cache Google public x509 certs for Firebase Auth ID token verification (RS256)
-let cachedCerts: Record<string, string> | null = null;
-let cachedCertsExpiresAt = 0;
+// Cache Google public x509 certs for Firebase Auth & Google Identity Services RS256 verification
+let cachedFirebaseCerts: Record<string, string> | null = null;
+let cachedFirebaseCertsExpiresAt = 0;
+let cachedGoogleOAuthCerts: Record<string, string> | null = null;
+let cachedGoogleOAuthCertsExpiresAt = 0;
 
-async function getFirebasePublicCerts(): Promise<Record<string, string>> {
-  if (cachedCerts && Date.now() < cachedCertsExpiresAt) {
-    return cachedCerts;
-  }
-  const resp = await fetch(
-    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
-  );
+async function fetchPublicCerts(url: string): Promise<{ certs: Record<string, string>; expiresAt: number }> {
+  const resp = await fetch(url);
   if (!resp.ok) {
-    throw new Error('Could not fetch Firebase token verification certificates');
+    throw new Error('Could not fetch Google token verification certificates');
   }
   const cacheControl = resp.headers.get('cache-control') || '';
   const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
   const maxAgeSec = maxAgeMatch ? Math.min(3600, Math.max(60, Number(maxAgeMatch[1]))) : 300;
-  cachedCerts = (await resp.json()) as Record<string, string>;
-  cachedCertsExpiresAt = Date.now() + maxAgeSec * 1000;
-  return cachedCerts;
+  const certs = (await resp.json()) as Record<string, string>;
+  return { certs, expiresAt: Date.now() + maxAgeSec * 1000 };
 }
 
-interface VerifiedFirebaseUser {
+async function getFirebasePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  if (!forceRefresh && cachedFirebaseCerts && Date.now() < cachedFirebaseCertsExpiresAt) {
+    return cachedFirebaseCerts;
+  }
+  const fetched = await fetchPublicCerts(
+    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
+  );
+  cachedFirebaseCerts = fetched.certs;
+  cachedFirebaseCertsExpiresAt = fetched.expiresAt;
+  return cachedFirebaseCerts;
+}
+
+async function getGoogleOAuthPublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  if (!forceRefresh && cachedGoogleOAuthCerts && Date.now() < cachedGoogleOAuthCertsExpiresAt) {
+    return cachedGoogleOAuthCerts;
+  }
+  const fetched = await fetchPublicCerts('https://www.googleapis.com/oauth2/v1/certs');
+  cachedGoogleOAuthCerts = fetched.certs;
+  cachedGoogleOAuthCertsExpiresAt = fetched.expiresAt;
+  return cachedGoogleOAuthCerts;
+}
+
+export interface VerifiedFirebaseUser {
   uid: string;
   email: string;
   emailVerified: boolean;
+}
+
+function verifyRs256JwtSignature(rawParts: [string, string, string], cert: string): boolean {
+  const [headerB64, payloadB64, sigB64] = rawParts;
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const sigBuf = Buffer.from(sigB64, 'base64url');
+  return verifier.verify(cert, sigBuf);
 }
 
 export async function verifyFirebaseIdToken(rawToken: string): Promise<VerifiedFirebaseUser | null> {
@@ -93,7 +131,7 @@ export async function verifyFirebaseIdToken(rawToken: string): Promise<VerifiedF
   try {
     const parts = rawToken.split('.');
     if (parts.length !== 3) return null;
-    const [headerB64, payloadB64, sigB64] = parts;
+    const [headerB64, payloadB64, sigB64] = parts as [string, string, string];
     const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
       alg?: string;
       kid?: string;
@@ -118,22 +156,77 @@ export async function verifyFirebaseIdToken(rawToken: string): Promise<VerifiedF
     if (!payload.exp || payload.exp <= nowSec) return null;
     if (!payload.iat || payload.iat > nowSec + 300) return null;
 
-    const certs = await getFirebasePublicCerts();
-    const cert = certs[header.kid];
+    let certs = await getFirebasePublicCerts(false);
+    let cert = certs[header.kid];
+    if (!cert) {
+      certs = await getFirebasePublicCerts(true);
+      cert = certs[header.kid];
+    }
     if (!cert) return null;
 
-    const verifier = crypto.createVerify('RSA-SHA256');
-    verifier.update(`${headerB64}.${payloadB64}`);
-    verifier.end();
-    const sigBuf = Buffer.from(sigB64, 'base64url');
-    const valid = verifier.verify(cert, sigBuf);
-    if (!valid) return null;
+    if (!verifyRs256JwtSignature([headerB64, payloadB64, sigB64], cert)) return null;
 
     const email = String(payload.email || '').trim().toLowerCase();
     return {
       uid: payload.sub,
       email,
       emailVerified: payload.email_verified === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Cryptographically verifies either a Firebase Auth ID token OR a Google Identity Services (GIS) ID token
+ * issued specifically for this app's configured oAuthClientId.
+ */
+export async function verifyGoogleAdminIdToken(rawToken: string): Promise<VerifiedFirebaseUser | null> {
+  const fbVerified = await verifyFirebaseIdToken(rawToken);
+  if (fbVerified) return fbVerified;
+
+  try {
+    const parts = rawToken.split('.');
+    if (parts.length !== 3) return null;
+    const [headerB64, payloadB64, sigB64] = parts as [string, string, string];
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      exp?: number;
+      iat?: number;
+      email?: string;
+      email_verified?: boolean | string;
+    };
+
+    if (!GOOGLE_OAUTH_CLIENT_ID || header.alg !== 'RS256' || !header.kid) return null;
+    if (payload.aud !== GOOGLE_OAUTH_CLIENT_ID) return null;
+    if (payload.iss !== 'https://accounts.google.com' && payload.iss !== 'accounts.google.com') return null;
+    if (!payload.sub || typeof payload.sub !== 'string') return null;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!payload.exp || payload.exp <= nowSec) return null;
+    if (!payload.iat || payload.iat > nowSec + 300) return null;
+
+    let certs = await getGoogleOAuthPublicCerts(false);
+    let cert = certs[header.kid];
+    if (!cert) {
+      certs = await getGoogleOAuthPublicCerts(true);
+      cert = certs[header.kid];
+    }
+    if (!cert) return null;
+
+    if (!verifyRs256JwtSignature([headerB64, payloadB64, sigB64], cert)) return null;
+
+    const email = String(payload.email || '').trim().toLowerCase();
+    return {
+      uid: `gis_${payload.sub}`,
+      email,
+      emailVerified: payload.email_verified === true || payload.email_verified === 'true',
     };
   } catch {
     return null;
@@ -751,5 +844,153 @@ cloudSyncRouter.post('/sync/save-now', requireAuth, async (req: AuthedRequest, r
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Manual save failed' });
   }
+});
+
+// 7. Monotonic Server Change Version (for instant catch-up check by linked PC Hard Disk Auto-Save)
+cloudSyncRouter.get('/sync/change-version', requireAuth, requireRole('admin'), (_req: AuthedRequest, res: Response) => {
+  res.json({
+    ok: true,
+    ...getCurrentDataChangeState(),
+  });
+});
+
+// 8. Real-Time Server-Sent Events (SSE) stream notifying Admin PC Hard Disk Auto-Save immediately on any server change
+cloudSyncRouter.get('/sync/change-stream', requireAuth, requireRole('admin'), (req: AuthedRequest, res: Response) => {
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  res.write(`event: connected\ndata: ${JSON.stringify(getCurrentDataChangeState())}\n\n`);
+
+  const onChange = (ev: DataChangeEvent) => {
+    try {
+      res.write(`event: db_change\ndata: ${JSON.stringify(ev)}\n\n`);
+    } catch {
+      // ignore socket write error on disconnect
+    }
+  };
+
+  const unsubscribe = subscribeDataChanges(onChange);
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': keepalive\n\n');
+    } catch {
+      // ignore socket heartbeat error
+    }
+  }, 25_000);
+  if (typeof heartbeat.unref === 'function') heartbeat.unref();
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    clearInterval(heartbeat);
+    unsubscribe();
+  };
+
+  req.on('close', cleanup);
+  res.on('close', cleanup);
+});
+
+// 9. Lightweight Uploaded Files Manifest (for ultra-fast incremental PC Hard Disk sync without re-downloading existing files)
+cloudSyncRouter.get('/sync/files-manifest', requireAuth, requireRole('admin'), (_req: AuthedRequest, res: Response) => {
+  const rows = db
+    .prepare(
+      `SELECT id, storage_name, original_name, mime_type, size_bytes
+       FROM files
+       WHERE COALESCE(is_deleted, 0) = 0 AND size_bytes <= 52428800
+       ORDER BY uploaded_at DESC
+       LIMIT 5000`
+    )
+    .all() as Array<{
+    id: string;
+    storage_name: string;
+    original_name: string;
+    mime_type: string;
+    size_bytes: number;
+  }>;
+
+  const files = rows.map((r) => ({
+    fileId: r.id,
+    storageName: path.basename(r.storage_name),
+    originalName: r.original_name,
+    mimeType: r.mime_type,
+    sizeBytes: Number(r.size_bytes || 0),
+    sha256: '',
+  }));
+
+  res.json({ ok: true, files });
+});
+
+// 10. Batch File Content Export (only downloads missing/new files requested by PC Hard Disk Auto-Save)
+cloudSyncRouter.post('/sync/files-export-batch', requireAuth, requireRole('admin'), (req: AuthedRequest, res: Response) => {
+  const rawIds = Array.isArray(req.body?.fileIds) ? req.body.fileIds : [];
+  const fileIds = rawIds
+    .map((x: unknown) => String(x || '').trim())
+    .filter(Boolean)
+    .slice(0, 15);
+
+  if (fileIds.length === 0) {
+    res.json({ ok: true, files: [] });
+    return;
+  }
+
+  const ph = fileIds.map(() => '?').join(',');
+  const rows = db
+    .prepare(
+      `SELECT id, storage_name, original_name, mime_type, size_bytes
+       FROM files
+       WHERE id IN (${ph})`
+    )
+    .all(...fileIds) as Array<{
+    id: string;
+    storage_name: string;
+    original_name: string;
+    mime_type: string;
+    size_bytes: number;
+  }>;
+
+  const files: Array<{
+    fileId: string;
+    storageName: string;
+    originalName: string;
+    mimeType: string;
+    sizeBytes: number;
+    sha256: string;
+    base64Data: string;
+  }> = [];
+
+  let totalRawBytes = 0;
+  for (const row of rows) {
+    const cleanName = path.basename(row.storage_name);
+    const activePath = path.resolve(UPLOADS_DIR, cleanName);
+    const mirrorPath = path.resolve(UPLOADS_BACKUP_DIR, cleanName);
+    if (!activePath.startsWith(UPLOADS_DIR + path.sep) || !mirrorPath.startsWith(UPLOADS_BACKUP_DIR + path.sep)) continue;
+    const chosenPath = fs.existsSync(activePath) ? activePath : fs.existsSync(mirrorPath) ? mirrorPath : null;
+    if (!chosenPath) continue;
+    try {
+      const buf = fs.readFileSync(chosenPath);
+      if (buf.length > 18 * 1024 * 1024) continue;
+      if (files.length > 0 && totalRawBytes + buf.length > 6 * 1024 * 1024) break;
+      totalRawBytes += buf.length;
+      const computedSha = crypto.createHash('sha256').update(buf).digest('hex');
+      files.push({
+        fileId: row.id,
+        storageName: cleanName,
+        originalName: row.original_name,
+        mimeType: row.mime_type,
+        sizeBytes: buf.length,
+        sha256: computedSha,
+        base64Data: buf.toString('base64'),
+      });
+    } catch {
+      // Skip unreadable file without failing batch
+    }
+  }
+
+  res.json({ ok: true, files });
 });
 

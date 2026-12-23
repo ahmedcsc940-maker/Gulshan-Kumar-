@@ -36,6 +36,7 @@ import {
   type UserRole,
 } from '../auth.ts';
 import { buildUserNotifications, buildUserRecentWork } from './financeDocs.ts';
+import { enforceNoDuplicateEntity, findTableDuplicates } from '../duplicateGuard.ts';
 import {
   buildOtpAuthUri,
   decryptMfaSecret,
@@ -52,19 +53,32 @@ import {
   evaluateWorkerDuplicateAgainstDb,
   upsertWorkerDuplicateReview,
 } from '../workerDuplicateDetector.ts';
-import {
-  BOOTSTRAP_ADMIN_EMAILS,
-  verifyFirebaseIdToken,
-} from './cloudSync.ts';
-import { getOrCreateCloudUser, isCloudAdminEmail } from '../../src/db/users.ts';
+import { BOOTSTRAP_ADMIN_EMAILS } from './cloudSync.ts';
+import { isCloudAdminEmail } from '../../src/db/users.ts';
+import { ensureContainerHydratedFromCloudSql, getHydrationStatus } from '../cloudSqlPersistence.ts';
 
 export const authUsersRouter = Router();
 
-const AUTH_RATE_LIMIT_MAX = Math.max(5, Number(process.env.AUTH_RATE_LIMIT_MAX) || 15);
+// Keep a sensible per-IP burst ceiling for shared reverse-proxy IPs while strict per-account lockout stays enforced in auth_login_attempts
+const AUTH_RATE_LIMIT_MAX = Math.max(20, Number(process.env.AUTH_RATE_LIMIT_MAX) || 20);
 const loginRateLimit = rateLimitMiddleware('login', AUTH_RATE_LIMIT_MAX, 60 * 1000);
 const mfaRateLimit = rateLimitMiddleware('mfa_verify', 10, 5 * 60 * 1000);
 const otpRateLimit = rateLimitMiddleware('otp', 8, 5 * 60 * 1000);
 const regRateLimit = rateLimitMiddleware('register', 10, 10 * 60 * 1000);
+
+async function isCloudAdminEmailFast(email: string, timeoutMs = 2000): Promise<boolean> {
+  try {
+    return await Promise.race([
+      isCloudAdminEmail(email),
+      new Promise<boolean>((resolve) => {
+        const t = setTimeout(() => resolve(false), timeoutMs);
+        t.unref?.();
+      }),
+    ]);
+  } catch {
+    return false;
+  }
+}
 
 function maskTail(raw: unknown, keep = 4): string {
   const s = String(raw || '').trim();
@@ -985,7 +999,7 @@ authUsersRouter.post('/auth/login', loginRateLimit, async (req: AuthedRequest, r
     // Still enforces full scrypt password verification against the existing Admin account without modifying it
     if (candidatesById.size === 0 && loginKey.includes('@') && (portal === 'admin' || portal === 'manager')) {
       const isLinkedCloudAdmin =
-        BOOTSTRAP_ADMIN_EMAILS.has(normalizedKey) || (await isCloudAdminEmail(normalizedKey));
+        BOOTSTRAP_ADMIN_EMAILS.has(normalizedKey) || (await isCloudAdminEmailFast(normalizedKey));
       if (isLinkedCloudAdmin) {
         addCandidates(
           db
@@ -1142,153 +1156,6 @@ authUsersRouter.post('/auth/login', loginRateLimit, async (req: AuthedRequest, r
   }
 });
 
-// Cryptographically verified Google Sign-In strictly for authorized Administrators
-authUsersRouter.post('/auth/google-admin-login', loginRateLimit, async (req: AuthedRequest, res) => {
-  const rawToken = String(req.body?.id_token || '').trim();
-  const clientIp = getClientIp(req);
-
-  if (!rawToken || rawToken.length < 20) {
-    res.status(400).json({
-      error: 'Verified Google sign-in token is required.',
-      code: 'MISSING_GOOGLE_TOKEN',
-    });
-    return;
-  }
-
-  try {
-    const verified = await verifyFirebaseIdToken(rawToken);
-    if (!verified || !verified.email || !verified.emailVerified) {
-      logActivity(null, 'ADMIN_GOOGLE_LOGIN_FAILED', 'Auth', '', `Invalid or unverified Google ID token (ip=${clientIp})`);
-      res.status(401).json({
-        error: 'Google account verification failed or email is not verified. Please sign in again.',
-        code: 'INVALID_GOOGLE_TOKEN',
-      });
-      return;
-    }
-
-    const verifiedEmail = verified.email.trim().toLowerCase();
-    type AdminJoinRow = {
-      id: number;
-      full_name: string;
-      email: string;
-      mobile: string;
-      role: UserRole;
-      sub_role: string;
-      is_active: number;
-      worker_id: number | null;
-      staff_code: string;
-      can_view_full_bank_details: number;
-      admin_otp_enabled: number;
-      mobile_verified: number;
-      mfa_enabled_flag: number;
-    };
-
-    const adminSelectFrom = `
-      SELECT u.id, u.full_name, u.email, u.mobile, u.role, u.sub_role, u.is_active, u.worker_id, u.staff_code,
-             COALESCE(u.can_view_full_bank_details, 0) as can_view_full_bank_details,
-             COALESCE(u.admin_otp_enabled, 1) as admin_otp_enabled,
-             COALESCE(u.mobile_verified, 0) as mobile_verified,
-             COALESCE(m.is_enabled, 0) as mfa_enabled_flag
-      FROM users u
-      LEFT JOIN admin_mfa_configs m ON m.user_id = u.id`;
-
-    // 1. Direct match against active Admin row in SQLite
-    let adminRow = db
-      .prepare(`${adminSelectFrom} WHERE u.email = ? COLLATE NOCASE AND u.role = 'admin' ORDER BY u.is_active DESC, u.id ASC LIMIT 1`)
-      .get(verifiedEmail) as AdminJoinRow | undefined;
-
-    // 2. Authorized Cloud Admin match (cloud_users role='admin' or bootstrap owner email) mapped to existing active primary Admin account
-    if (!adminRow) {
-      const authorizedCloudAdmin =
-        BOOTSTRAP_ADMIN_EMAILS.has(verifiedEmail) || (await isCloudAdminEmail(verifiedEmail));
-      if (authorizedCloudAdmin) {
-        adminRow = db
-          .prepare(`${adminSelectFrom} WHERE u.role = 'admin' AND u.is_active = 1 ORDER BY u.id ASC LIMIT 1`)
-          .get() as AdminJoinRow | undefined;
-      }
-    }
-
-    if (!adminRow) {
-      logActivity(
-        null,
-        'ADMIN_GOOGLE_LOGIN_DENIED',
-        'Auth',
-        '',
-        `Unauthorized Google account attempted Admin login: ${verifiedEmail} (ip=${clientIp})`
-      );
-      res.status(403).json({
-        error: `Google account "${verifiedEmail}" is not authorized for Administrator access.`,
-        code: 'UNAUTHORIZED_ADMIN_GOOGLE',
-      });
-      return;
-    }
-
-    if (!adminRow.is_active) {
-      logActivity(null, 'LOGIN_DEACTIVATED', 'Auth', adminRow.id, `Deactivated Admin attempted Google login (ip=${clientIp})`);
-      res.status(403).json({
-        error: 'This Administrator account is currently deactivated.',
-        code: 'ACCOUNT_DEACTIVATED',
-      });
-      return;
-    }
-
-    void getOrCreateCloudUser(verified.uid, verifiedEmail, 'admin').catch(() => {});
-    clearFailedLogins(clientIp, verifiedEmail);
-    clearFailedLogins(clientIp, adminRow.email);
-
-    const user = buildEnrichedAuthUser(adminRow);
-
-    if (user.mfa_enabled) {
-      const rawChallenge = crypto.randomBytes(32).toString('base64url');
-      const challengeHash = hashOpaqueToken(`mfa:${rawChallenge}`);
-      const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
-      db.prepare(`DELETE FROM admin_mfa_challenges WHERE user_id = ? AND consumed = 0`).run(user.id);
-      db.prepare(
-        `INSERT INTO admin_mfa_challenges (challenge_hash, user_id, attempts, consumed, expires_at)
-         VALUES (?, ?, 0, 0, ?)`
-      ).run(challengeHash, user.id, expiresAt);
-      logActivity(
-        user,
-        'ADMIN_MFA_CHALLENGE_ISSUED',
-        'Auth',
-        user.id,
-        `MFA verification required after verified Google Admin sign-in (${verifiedEmail}, ip=${clientIp})`
-      );
-      res.json({
-        mfa_required: true,
-        mfa_challenge_token: rawChallenge,
-        expires_in_seconds: 300,
-      });
-      return;
-    }
-
-    const prevTokenHash = extractSessionTokenHash(req);
-    const { token, expiresAt, ttlHours } = rotateSession(user, prevTokenHash);
-    setSessionCookie(req, res, token, ttlHours);
-    logActivity(
-      user,
-      'ADMIN_GOOGLE_LOGIN_SUCCESS',
-      'Auth',
-      user.id,
-      `Signed in via verified Google Admin account (${verifiedEmail}, ip=${clientIp})`
-    );
-    res.json({ token, expiresAt, user });
-  } catch (err) {
-    if (isDatabaseUnavailableError(err)) {
-      res.status(503).json({
-        error: 'Database is temporarily busy or unavailable. Please wait a moment and try again.',
-        code: 'DB_UNAVAILABLE',
-      });
-      return;
-    }
-    console.error('[auth/google-admin-login] unexpected error:', err instanceof Error ? err.message : 'unknown');
-    res.status(500).json({
-      error: 'Google Administrator sign-in encountered a temporary server error. Please try again.',
-      code: 'SERVER_ERROR',
-    });
-  }
-});
-
 // Consolidated post-login workspace bootstrap (replaces 5 separate startup requests with 1 fast call)
 authUsersRouter.get('/auth/bootstrap', requireAuth, (req: AuthedRequest, res) => {
   const user = req.user!;
@@ -1366,7 +1233,14 @@ authUsersRouter.get('/auth/bootstrap', requireAuth, (req: AuthedRequest, res) =>
     pending_attendance_approval_count: pendingAttendanceApprovalCount,
     pending_leave_count: pendingLeaveCount,
     statutory_config: statutoryConfig,
+    hydration: getHydrationStatus(),
   });
+});
+
+// Lightweight authenticated check so post-restart login automatically refreshes UI once latest saved data finishes hydrating
+authUsersRouter.get('/auth/sync-state', requireAuth, async (_req: AuthedRequest, res) => {
+  await ensureContainerHydratedFromCloudSql({ nonBlockingIfLocalAdmin: true });
+  res.json({ ok: true, hydration: getHydrationStatus() });
 });
 
 // ================= ADMIN TOTP MFA (AUTHENTICATOR APP + RECOVERY CODES) =================
@@ -2142,16 +2016,32 @@ authUsersRouter.patch(
       date_of_birth: reg.date_of_birth || '',
       mobile: reg.mobile || '',
     });
-    if (regDupEval.status !== 'NONE' && confirm_duplicate_review !== true) {
-      const top = regDupEval.matches[0];
-      res.status(409).json({
-        error: `${regDupEval.warning_label}: ${top?.reason || 'Matching worker record found'} (${top?.name} ${top?.staff_code || `#${top?.worker_id}`}). Verify worker details before approving.`,
-        duplicate_status: regDupEval.status,
-        warning_label: regDupEval.warning_label,
-        duplicate_matches: regDupEval.matches,
-        requires_confirmation: true,
-      });
-      return;
+    if (regDupEval.status !== 'NONE') {
+      const regMatches = regDupEval.matches.map((m) => ({
+        id: m.worker_id,
+        label: `${m.name} (${m.staff_code || `#${m.worker_id}`})`,
+        details: [m.location_name, m.mobile, m.date_of_birth].filter(Boolean).join(' · '),
+      }));
+      const isAdminUser = req.user!.role === 'admin';
+      if (
+        !enforceNoDuplicateEntity(req, res, {
+          entityType: 'Manpower',
+          entityLabel: 'Worker',
+          fieldLabel: 'Worker Name',
+          attemptedValue: reg.full_name,
+          matches: regMatches,
+          extraOverrideFlag: confirm_duplicate_review,
+          extraResponseFields: {
+            duplicate_status: regDupEval.status,
+            warning_label: regDupEval.warning_label,
+            duplicate_matches: regDupEval.matches,
+            requires_confirmation: isAdminUser,
+            use_dedicated_worker_modal: isAdminUser,
+          },
+        })
+      ) {
+        return;
+      }
     }
 
     try {
@@ -2404,6 +2294,75 @@ authUsersRouter.post('/users', requireAuth, requireRole('admin'), (req: AuthedRe
     return;
   }
 
+  const cleanUserEmail = String(email).trim().toLowerCase();
+  const cleanUserName = String(full_name).trim();
+  const cleanUserMobile = String(mobile || '').trim();
+
+  const emailMatches = findTableDuplicates({
+    table: 'users',
+    column: 'email',
+    value: cleanUserEmail,
+    hasIsDeleted: false,
+    selectCols: ['full_name', 'role'],
+    formatDetails: (r) => [String(r.full_name || ''), String(r.role || '')].filter(Boolean).join(' · '),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Users',
+      entityLabel: 'User Account',
+      fieldLabel: 'Email',
+      attemptedValue: cleanUserEmail,
+      matches: emailMatches,
+      canAdminOverride: false,
+    })
+  ) {
+    return;
+  }
+
+  if (cleanUserMobile) {
+    const mobileMatches = findTableDuplicates({
+      table: 'users',
+      column: 'mobile',
+      value: cleanUserMobile,
+      mode: 'phone',
+      hasIsDeleted: false,
+      selectCols: ['full_name', 'email', 'role'],
+      formatLabel: (r) => String(r.full_name || r.mobile || `#${r.id}`),
+      formatDetails: (r) => [String(r.mobile || ''), String(r.email || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Users',
+        entityLabel: 'User Account',
+        fieldLabel: 'Mobile Number',
+        attemptedValue: cleanUserMobile,
+        matches: mobileMatches,
+      })
+    ) {
+      return;
+    }
+  }
+
+  const nameMatches = findTableDuplicates({
+    table: 'users',
+    column: 'full_name',
+    value: cleanUserName,
+    hasIsDeleted: false,
+    selectCols: ['email', 'role'],
+    formatDetails: (r) => [String(r.role || ''), String(r.email || '')].filter(Boolean).join(' · '),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Users',
+      entityLabel: 'User Account',
+      fieldLabel: 'Full Name',
+      attemptedValue: cleanUserName,
+      matches: nameMatches,
+    })
+  ) {
+    return;
+  }
+
   try {
     const hash = hashPassword(password);
     const createdId = db.transaction(() => {
@@ -2517,6 +2476,74 @@ authUsersRouter.put('/users/:id', requireAuth, requireRole('admin'), (req: Authe
       : nextRole === 'manager' && !isNextSupervisor
       ? mergeBoolInt(body.can_view_full_bank_details, Number(existing.can_view_full_bank_details || 0))
       : 0;
+
+  const editEmailMatches = findTableDuplicates({
+    table: 'users',
+    column: 'email',
+    value: nextEmail,
+    excludeId: userId,
+    hasIsDeleted: false,
+    selectCols: ['full_name', 'role'],
+    formatDetails: (r) => [String(r.full_name || ''), String(r.role || '')].filter(Boolean).join(' · '),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Users',
+      entityLabel: 'User Account',
+      fieldLabel: 'Email',
+      attemptedValue: nextEmail,
+      matches: editEmailMatches,
+      canAdminOverride: false,
+    })
+  ) {
+    return;
+  }
+
+  if (nextMobile) {
+    const editMobileMatches = findTableDuplicates({
+      table: 'users',
+      column: 'mobile',
+      value: nextMobile,
+      mode: 'phone',
+      excludeId: userId,
+      hasIsDeleted: false,
+      selectCols: ['full_name', 'email'],
+      formatLabel: (r) => String(r.full_name || r.mobile || `#${r.id}`),
+      formatDetails: (r) => [String(r.mobile || ''), String(r.email || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Users',
+        entityLabel: 'User Account',
+        fieldLabel: 'Mobile Number',
+        attemptedValue: nextMobile,
+        matches: editMobileMatches,
+      })
+    ) {
+      return;
+    }
+  }
+
+  const editNameMatches = findTableDuplicates({
+    table: 'users',
+    column: 'full_name',
+    value: nextFullName,
+    excludeId: userId,
+    hasIsDeleted: false,
+    selectCols: ['email', 'role'],
+    formatDetails: (r) => [String(r.role || ''), String(r.email || '')].filter(Boolean).join(' · '),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Users',
+      entityLabel: 'User Account',
+      fieldLabel: 'Full Name',
+      attemptedValue: nextFullName,
+      matches: editNameMatches,
+    })
+  ) {
+    return;
+  }
 
   try {
     db.transaction(() => {

@@ -8,6 +8,7 @@ import {
   savePrivateFile,
   softDeletePrivateFile,
 } from '../fileStorage.ts';
+import { enforceNoDuplicateEntity, findTableDuplicates } from '../duplicateGuard.ts';
 
 export const documentFoldersRouter = Router();
 
@@ -335,19 +336,28 @@ documentFoldersRouter.post('/document-folders', (req: AuthedRequest, res: Respon
     }
   }
 
-  // Prevent duplicate sibling folder name (case-insensitive)
-  const dup = db
-    .prepare(
-      `SELECT id FROM admin_folders
-       WHERE COALESCE(is_deleted, 0) = 0
-         AND LOWER(name) = LOWER(?)
-         AND ${parentId === null ? 'parent_id IS NULL' : 'parent_id = ?'}
-       LIMIT 1`
-    )
-    .get(...(parentId === null ? [name] : [name, parentId]));
-
-  if (dup) {
-    res.status(409).json({ error: `A folder named "${name}" already exists in this location.` });
+  // Prevent duplicate sibling folder name (normalized case-insensitive & whitespace-collapsed)
+  const folderMatches = findTableDuplicates({
+    table: 'admin_folders',
+    column: 'name',
+    value: name,
+    extraWhere: [
+      parentId === null
+        ? { sql: 'parent_id IS NULL' }
+        : { sql: 'parent_id = ?', params: [parentId] },
+    ],
+    selectCols: ['description'],
+    formatDetails: (r) => String(r.description || ''),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Document & Folder Manager',
+      entityLabel: 'Document Folder',
+      fieldLabel: 'Folder Name',
+      attemptedValue: name,
+      matches: folderMatches,
+    })
+  ) {
     return;
   }
 
@@ -432,19 +442,28 @@ documentFoldersRouter.patch('/document-folders/:id', (req: AuthedRequest, res: R
     }
   }
 
-  const dup = db
-    .prepare(
-      `SELECT id FROM admin_folders
-       WHERE COALESCE(is_deleted, 0) = 0
-         AND id != ?
-         AND LOWER(name) = LOWER(?)
-         AND ${nextParentId === null ? 'parent_id IS NULL' : 'parent_id = ?'}
-       LIMIT 1`
-    )
-    .get(...(nextParentId === null ? [id, nextName] : [id, nextName, nextParentId]));
-
-  if (dup) {
-    res.status(409).json({ error: `A folder named "${nextName}" already exists in the destination.` });
+  const editFolderMatches = findTableDuplicates({
+    table: 'admin_folders',
+    column: 'name',
+    value: nextName,
+    excludeId: id,
+    extraWhere: [
+      nextParentId === null
+        ? { sql: 'parent_id IS NULL' }
+        : { sql: 'parent_id = ?', params: [nextParentId] },
+    ],
+    selectCols: ['description'],
+    formatDetails: (r) => String(r.description || ''),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Document & Folder Manager',
+      entityLabel: 'Document Folder',
+      fieldLabel: 'Folder Name',
+      attemptedValue: nextName,
+      matches: editFolderMatches,
+    })
+  ) {
     return;
   }
 

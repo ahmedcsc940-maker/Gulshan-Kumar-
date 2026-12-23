@@ -23,6 +23,14 @@ import {
   encryptBackupBuffer,
   isEncryptedBackupBuffer,
 } from './backupEncryption.ts';
+import {
+  createLiveDrSnapshotTempFile,
+  ensureDisasterRecoveryTables,
+  getDrOfflineDriveConfig,
+  recordDrLog,
+  updateDrOfflineDriveConfig,
+  type DrOfflineDriveConfig,
+} from './disasterRecovery.ts';
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
@@ -33,6 +41,7 @@ export const DRIVE_ROOT_FOLDER_NAME = 'M/s Gulshan Kumar Contract Management Sys
 const DRIVE_SUBFOLDER_DB = 'Database Backups';
 const DRIVE_SUBFOLDER_DOCS = 'Uploaded Documents';
 const DRIVE_SUBFOLDER_MANIFESTS = 'Manifests';
+export const DRIVE_SUBFOLDER_OFFLINE_BUFFER = 'Offline Buffer (Auto-Cleared on HDD Sync)';
 
 export interface DriveAuthContext {
   accessToken: string;
@@ -46,6 +55,7 @@ export interface DriveFolderIds {
   db_backups_folder_id: string | null;
   uploaded_documents_folder_id: string | null;
   manifests_folder_id: string | null;
+  offline_buffer_folder_id?: string | null;
 }
 
 export interface DriveEnvironmentDiagnostics {
@@ -184,11 +194,8 @@ export function disconnectAdminDriveSession(adminUserId: number): void {
 }
 
 export function isHeadlessDriveConfigured(): boolean {
-  return Boolean(
-    process.env.GOOGLE_DRIVE_CLIENT_ID?.trim() &&
-      process.env.GOOGLE_DRIVE_CLIENT_SECRET?.trim() &&
-      process.env.GOOGLE_DRIVE_REFRESH_TOKEN?.trim()
-  );
+  // Server-side Google Drive client secret / refresh token background mode is intentionally disabled
+  return false;
 }
 
 export function hasActiveGoogleDriveConnection(interactiveToken?: string | null, adminUserId?: number | null): boolean {
@@ -219,7 +226,7 @@ export function getDriveDiagnostics(opts?: {
     environment = 'localhost';
   }
 
-  const clientId = String(fbCfg.oAuthClientId || process.env.GOOGLE_DRIVE_CLIENT_ID || '').trim();
+  const clientId = String(fbCfg.oAuthClientId || '').trim();
   const clientIdHint = clientId
     ? clientId.length > 26
       ? `${clientId.slice(0, 14)}...${clientId.slice(-18)}`
@@ -277,16 +284,16 @@ export function getDriveDiagnostics(opts?: {
     );
     if (!isHeadlessDriveConfigured()) {
       previewNotes.push(
-        'Unattended background uploads require server env vars (GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET, GOOGLE_DRIVE_REFRESH_TOKEN). While signed in interactively, backups also upload automatically for the active session (~55 minutes).'
+        'Server-side Google Drive refresh-token auto-upload is turned off. Backups are saved automatically to local SQLite and permanent Cloud SQL vault.'
       );
     }
   } else if (environment === 'localhost') {
     previewNotes.push(
-      'Running on localhost. Ensure http://localhost:3000 is listed in Firebase Auth Authorized Domains and Google Cloud OAuth Authorized JavaScript Origins.'
+      'Running on localhost.'
     );
   } else if (!isHeadlessDriveConfigured()) {
     previewNotes.push(
-      'Interactive Admin Google Drive sign-in is active per session (~55 minutes). Configure GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET, and GOOGLE_DRIVE_REFRESH_TOKEN on the server for 24/7 unattended scheduled uploads.'
+      'Server-side Google Drive refresh-token auto-upload is turned off. Backups are saved automatically to local SQLite and permanent Cloud SQL vault.'
     );
   }
 
@@ -300,11 +307,11 @@ export function getDriveDiagnostics(opts?: {
     firebase_project_id: fbCfg.projectId || null,
     oauth_client_id_configured: Boolean(clientId),
     oauth_client_id_hint: clientIdHint,
-    headless_env_configured: isHeadlessDriveConfigured(),
+    headless_env_configured: false,
     headless_env_vars: {
-      GOOGLE_DRIVE_CLIENT_ID: Boolean(process.env.GOOGLE_DRIVE_CLIENT_ID?.trim()),
-      GOOGLE_DRIVE_CLIENT_SECRET: Boolean(process.env.GOOGLE_DRIVE_CLIENT_SECRET?.trim()),
-      GOOGLE_DRIVE_REFRESH_TOKEN: Boolean(process.env.GOOGLE_DRIVE_REFRESH_TOKEN?.trim()),
+      GOOGLE_DRIVE_CLIENT_ID: false,
+      GOOGLE_DRIVE_CLIENT_SECRET: false,
+      GOOGLE_DRIVE_REFRESH_TOKEN: false,
     },
     server_session_active: Boolean(session),
     server_session_email: session?.userEmail || null,
@@ -340,57 +347,12 @@ async function fetchWithRetry(url: string, init: RequestInit, maxAttempts = 3): 
 }
 
 async function getHeadlessAccessToken(): Promise<string> {
-  if (cachedHeadlessToken && Date.now() < cachedHeadlessToken.expiresAt - 60_000) {
-    return cachedHeadlessToken.token;
-  }
-  const clientId = process.env.GOOGLE_DRIVE_CLIENT_ID?.trim();
-  const clientSecret = process.env.GOOGLE_DRIVE_CLIENT_SECRET?.trim();
-  const refreshToken = process.env.GOOGLE_DRIVE_REFRESH_TOKEN?.trim();
-  if (!clientId || !clientSecret || !refreshToken) {
-    throw new DriveApiHttpError(
-      400,
-      'HEADLESS_NOT_CONFIGURED',
-      'Server-side Google Drive OAuth refresh credentials are not configured'
-    );
-  }
-
-  const body = new URLSearchParams({
-    client_id: clientId,
-    client_secret: clientSecret,
-    refresh_token: refreshToken,
-    grant_type: 'refresh_token',
-  });
-
-  const resp = await fetchWithRetry(OAUTH_TOKEN_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: body.toString(),
-  });
-  if (!resp.ok) {
-    cachedHeadlessToken = null;
-    const txt = await resp.text().catch(() => '');
-    if (txt.includes('invalid_grant')) {
-      throw new DriveApiHttpError(
-        401,
-        'REFRESH_TOKEN_REVOKED',
-        'Server GOOGLE_DRIVE_REFRESH_TOKEN is expired or revoked (invalid_grant). Re-authorize Google Drive and update the refresh token.'
-      );
-    }
-    throw new DriveApiHttpError(
-      resp.status,
-      'TOKEN_REFRESH_FAILED',
-      `Google OAuth token refresh failed (${resp.status}): ${txt.slice(0, 180)}`
-    );
-  }
-  const json = (await resp.json()) as { access_token?: string; expires_in?: number };
-  if (!json.access_token) {
-    throw new DriveApiHttpError(500, 'TOKEN_REFRESH_FAILED', 'Google OAuth token refresh did not return an access token');
-  }
-  cachedHeadlessToken = {
-    token: json.access_token,
-    expiresAt: Date.now() + Number(json.expires_in || 3500) * 1000,
-  };
-  return json.access_token;
+  cachedHeadlessToken = null;
+  throw new DriveApiHttpError(
+    400,
+    'HEADLESS_DISABLED',
+    'Server-side Google Drive refresh-token auto-upload is disabled.'
+  );
 }
 
 export async function resolveDriveAuth(
@@ -524,10 +486,11 @@ async function findOrCreateFolder(accessToken: string, name: string, parentId?: 
 
 export async function ensureDriveBackupFolders(accessToken: string): Promise<DriveFolderIds> {
   const rootId = await findOrCreateFolder(accessToken, DRIVE_ROOT_FOLDER_NAME);
-  const [dbFolderId, docsFolderId, manifestsFolderId] = await Promise.all([
+  const [dbFolderId, docsFolderId, manifestsFolderId, offlineBufferFolderId] = await Promise.all([
     findOrCreateFolder(accessToken, DRIVE_SUBFOLDER_DB, rootId),
     findOrCreateFolder(accessToken, DRIVE_SUBFOLDER_DOCS, rootId),
     findOrCreateFolder(accessToken, DRIVE_SUBFOLDER_MANIFESTS, rootId),
+    findOrCreateFolder(accessToken, DRIVE_SUBFOLDER_OFFLINE_BUFFER, rootId),
   ]);
   return {
     root_folder_name: DRIVE_ROOT_FOLDER_NAME,
@@ -535,6 +498,7 @@ export async function ensureDriveBackupFolders(accessToken: string): Promise<Dri
     db_backups_folder_id: dbFolderId,
     uploaded_documents_folder_id: docsFolderId,
     manifests_folder_id: manifestsFolderId,
+    offline_buffer_folder_id: offlineBufferFolderId,
   };
 }
 
@@ -1032,6 +996,15 @@ export async function uploadLocalBackupToGoogleDrive(
 }
 
 export async function autoUploadScheduledBackupToDriveIfConfigured(filename: string): Promise<void> {
+  // When Offline-Only Drive Buffer mode is enabled, keep Google Drive 100% free while PC Hard Disk is online
+  try {
+    const offlineCfg = getDrOfflineDriveConfig();
+    if (offlineCfg.enabled) {
+      return;
+    }
+  } catch {
+    // ignore if DR tables not initialized
+  }
   const cfg = getBackupConfig();
   if (!cfg.auto_upload_drive) {
     return;
@@ -1357,3 +1330,503 @@ export async function safeRestoreFromGoogleDrive(
   const normalizedName = name.endsWith('.db') || name.endsWith('.gkenc') ? name : `${name}.db`;
   return importAndRestoreSqliteBackupBuffer(buffer, normalizedName);
 }
+
+// ============================================================================
+// OFFLINE-ONLY GOOGLE DRIVE SAFETY BUFFER (ahmedcsc940@gmail.com)
+// - Stores encrypted backups ONLY while PC Hard Disk is offline/disconnected
+// - Keeps Google Drive 100% free when PC Hard Disk is online
+// - Deletes temporary buffer files automatically after verified Hard Disk sync
+// ============================================================================
+
+export interface OfflineDriveBufferItem {
+  drive_file_id: string;
+  name: string;
+  size_bytes: number;
+  created_at: string;
+  role: string;
+  seq_id: number;
+}
+
+export interface OfflineDriveBufferStatusResult {
+  ok: boolean;
+  config: DrOfflineDriveConfig;
+  hdd_online: boolean;
+  hdd_offline: boolean;
+  pending_count: number;
+  latest_seq_id: number;
+  last_verified_checkpoint_seq: number;
+  last_verified_checkpoint_at: string | null;
+  drive_connected: boolean;
+  connected_email: string | null;
+  email_matches_target: boolean;
+  buffer_folder_name: string;
+  buffer_files_count: number;
+  buffer_total_bytes: number;
+  buffer_files: OfflineDriveBufferItem[];
+  effective_mode:
+    | 'disabled'
+    | 'idle_hdd_online_drive_free'
+    | 'buffering_hdd_offline'
+    | 'ready_to_free_drive'
+    | 'drive_disconnected';
+}
+
+function inspectHddQueueAndAgentState(hddOnlineHint?: boolean): {
+  hddOnline: boolean;
+  hddOffline: boolean;
+  pendingCount: number;
+  latestSeqId: number;
+  lastCheckpointSeq: number;
+  lastCheckpointAt: string | null;
+} {
+  ensureDisasterRecoveryTables();
+  const pendingAgg = db
+    .prepare(
+      `SELECT COUNT(*) as pending_count
+       FROM dr_backup_queue
+       WHERE status = 'pending'`
+    )
+    .get() as { pending_count: number };
+  const maxSeqRow = db
+    .prepare(`SELECT COALESCE(MAX(seq_id), 0) as max_seq FROM dr_backup_queue`)
+    .get() as { max_seq: number };
+  const latestCp = db
+    .prepare(`SELECT seq_id, created_at FROM dr_checkpoints ORDER BY id DESC LIMIT 1`)
+    .get() as { seq_id: number; created_at: string } | undefined;
+
+  const activeAgents = db
+    .prepare(`SELECT last_seen_at, last_verified_at FROM dr_sync_agents WHERE is_active = 1`)
+    .all() as Array<{ last_seen_at: string | null; last_verified_at: string | null }>;
+
+  const nowMs = Date.now();
+  const anyAgentOnlineRecently = activeAgents.some((a) => {
+    const seenMs = a.last_seen_at ? new Date(a.last_seen_at).getTime() : 0;
+    const verMs = a.last_verified_at ? new Date(a.last_verified_at).getTime() : 0;
+    return Math.max(seenMs, verMs) > nowMs - 2 * 60 * 1000;
+  });
+
+  const pendingCount = Number(pendingAgg.pending_count || 0);
+  const latestSeqId = Number(maxSeqRow.max_seq || 0);
+
+  let hddOnline = false;
+  if (hddOnlineHint === true) {
+    hddOnline = true;
+  } else if (hddOnlineHint === false) {
+    hddOnline = anyAgentOnlineRecently && pendingCount === 0;
+  } else {
+    hddOnline = anyAgentOnlineRecently;
+  }
+
+  return {
+    hddOnline,
+    hddOffline: !hddOnline,
+    pendingCount,
+    latestSeqId,
+    lastCheckpointSeq: Number(latestCp?.seq_id || 0),
+    lastCheckpointAt: latestCp?.created_at || null,
+  };
+}
+
+async function listOfflineBufferDriveFiles(
+  accessToken: string,
+  bufferFolderId: string
+): Promise<OfflineDriveBufferItem[]> {
+  const q = `'${escapeDriveQueryValue(bufferFolderId)}' in parents and trashed = false`;
+  const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,name,size,createdTime,appProperties)&orderBy=createdTime desc&pageSize=100`;
+  const res = await driveJson<{
+    files?: Array<{
+      id: string;
+      name: string;
+      size?: string;
+      createdTime?: string;
+      appProperties?: Record<string, string>;
+    }>;
+  }>(accessToken, url);
+
+  return (res.files || []).map((f) => ({
+    drive_file_id: f.id,
+    name: f.name,
+    size_bytes: Number(f.size || 0),
+    created_at: f.createdTime || '',
+    role: f.appProperties?.gk_role || 'offline_hdd_buffer',
+    seq_id: Number(f.appProperties?.seq_id || 0),
+  }));
+}
+
+async function deleteDriveFilePermanently(accessToken: string, fileId: string): Promise<void> {
+  const resp = await fetchWithRetry(`${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!resp.ok && resp.status !== 404) {
+    const txt = await resp.text().catch(() => '');
+    throw classifyDriveHttpError(resp.status, txt);
+  }
+}
+
+export async function getOfflineDriveBufferStatus(opts: {
+  interactiveToken?: string | null;
+  adminUserId?: number | null;
+  hddOnlineHint?: boolean;
+} = {}): Promise<OfflineDriveBufferStatusResult> {
+  const cfg = getDrOfflineDriveConfig();
+  const hddState = inspectHddQueueAndAgentState(opts?.hddOnlineHint);
+
+  let driveConnected = false;
+  let connectedEmail: string | null = null;
+  let bufferFiles: OfflineDriveBufferItem[] = [];
+
+  try {
+    const auth = await resolveDriveAuth(opts.interactiveToken, opts.adminUserId);
+    if (auth) {
+      const about = await driveJson<{ user?: { emailAddress?: string } }>(
+        auth.accessToken,
+        `${DRIVE_API_BASE}/about?fields=user(emailAddress)`,
+        {},
+        () => {
+          if (auth.adminUserId) adminDriveSessions.delete(auth.adminUserId);
+        }
+      );
+      connectedEmail = about.user?.emailAddress || null;
+      driveConnected = true;
+
+      const folders = await ensureDriveBackupFolders(auth.accessToken);
+      if (folders.offline_buffer_folder_id) {
+        bufferFiles = await listOfflineBufferDriveFiles(auth.accessToken, folders.offline_buffer_folder_id);
+      }
+
+      if (opts.adminUserId && String(opts.interactiveToken || '').trim().length >= 20) {
+        const now = Date.now();
+        adminDriveSessions.set(opts.adminUserId, {
+          adminUserId: opts.adminUserId,
+          accessToken: auth.accessToken,
+          userEmail: connectedEmail,
+          userName: connectedEmail,
+          connectedAt: now,
+          expiresAt: now + 3300 * 1000,
+        });
+      }
+    }
+  } catch {
+    driveConnected = false;
+  }
+
+  const emailMatchesTarget = Boolean(
+    connectedEmail && connectedEmail.trim().toLowerCase() === cfg.target_email.trim().toLowerCase()
+  );
+  const bufferTotalBytes = bufferFiles.reduce((acc, f) => acc + Number(f.size_bytes || 0), 0);
+
+  let effectiveMode: OfflineDriveBufferStatusResult['effective_mode'] = 'idle_hdd_online_drive_free';
+  if (!cfg.enabled) {
+    effectiveMode = 'disabled';
+  } else if (bufferFiles.length > 0 && hddState.hddOnline && hddState.pendingCount === 0) {
+    effectiveMode = 'ready_to_free_drive';
+  } else if (!driveConnected) {
+    effectiveMode = 'drive_disconnected';
+  } else if (hddState.hddOffline && (hddState.pendingCount > 0 || bufferFiles.length > 0)) {
+    effectiveMode = 'buffering_hdd_offline';
+  } else {
+    effectiveMode = 'idle_hdd_online_drive_free';
+  }
+
+  return {
+    ok: true,
+    config: cfg,
+    hdd_online: hddState.hddOnline,
+    hdd_offline: hddState.hddOffline,
+    pending_count: hddState.pendingCount,
+    latest_seq_id: hddState.latestSeqId,
+    last_verified_checkpoint_seq: hddState.lastCheckpointSeq,
+    last_verified_checkpoint_at: hddState.lastCheckpointAt,
+    drive_connected: driveConnected,
+    connected_email: connectedEmail,
+    email_matches_target: emailMatchesTarget,
+    buffer_folder_name: `${DRIVE_ROOT_FOLDER_NAME} / ${DRIVE_SUBFOLDER_OFFLINE_BUFFER}`,
+    buffer_files_count: bufferFiles.length,
+    buffer_total_bytes: bufferTotalBytes,
+    buffer_files: bufferFiles,
+    effective_mode: effectiveMode,
+  };
+}
+
+export async function syncOfflineBufferToDriveWhenHddOffline(opts: {
+  interactiveToken?: string | null;
+  adminUserId?: number | null;
+  hddOnlineHint?: boolean;
+  allowAnyAccount?: boolean;
+} = {}): Promise<{
+  ok: boolean;
+  mode: string;
+  message: string;
+  seq_id?: number;
+  uploaded_snapshot?: string;
+  uploaded_docs?: number;
+}> {
+  const cfg = getDrOfflineDriveConfig();
+  if (!cfg.enabled) {
+    return {
+      ok: true,
+      mode: 'disabled',
+      message: 'Offline-Only Google Drive Safety Buffer is turned off.',
+    };
+  }
+
+  const hddState = inspectHddQueueAndAgentState(opts.hddOnlineHint);
+  if (hddState.hddOnline && hddState.pendingCount === 0) {
+    updateDrOfflineDriveConfig({
+      last_status: cfg.pending_drive_cleanup ? 'awaiting_drive_cleanup' : 'idle_hdd_online',
+      last_error: '',
+    });
+    return {
+      ok: true,
+      mode: 'skipped_hdd_online_drive_kept_free',
+      message: 'PC Hard Disk is online and verified — Google Drive kept 100% free.',
+    };
+  }
+
+  const auth = await resolveDriveAuth(opts.interactiveToken, opts.adminUserId);
+  if (!auth) {
+    return {
+      ok: false,
+      mode: 'drive_not_connected',
+      message: `PC Hard Disk is offline (${hddState.pendingCount} pending change(s) saved safely in online DB/Cloud SQL). Sign in with ${cfg.target_email} Drive to also mirror offline buffer to Google Drive.`,
+    };
+  }
+
+  const about = await driveJson<{ user?: { emailAddress?: string } }>(
+    auth.accessToken,
+    `${DRIVE_API_BASE}/about?fields=user(emailAddress)`
+  );
+  const connectedEmail = String(about.user?.emailAddress || '').trim();
+  if (
+    !opts.allowAnyAccount &&
+    connectedEmail &&
+    cfg.target_email &&
+    connectedEmail.toLowerCase() !== cfg.target_email.toLowerCase()
+  ) {
+    const mismatchMsg = `Google Drive is signed in as ${connectedEmail}, but Offline Buffer is restricted to ${cfg.target_email}. Switch to ${cfg.target_email}.`;
+    updateDrOfflineDriveConfig({ last_status: 'error', last_error: mismatchMsg });
+    return {
+      ok: false,
+      mode: 'email_mismatch',
+      message: mismatchMsg,
+    };
+  }
+
+  const folders = await ensureDriveBackupFolders(auth.accessToken);
+  const bufferFolderId = folders.offline_buffer_folder_id!;
+  const existingFiles = await listOfflineBufferDriveFiles(auth.accessToken, bufferFolderId);
+
+  const snap = await createLiveDrSnapshotTempFile();
+  try {
+    const plainBuf = fs.readFileSync(snap.tmpPath);
+    const seqId = Math.max(hddState.latestSeqId, snap.latestQueueSeq);
+    const snapName = `GK_CMS_OfflineBuffer_seq${seqId}.db.gkenc`;
+
+    // Skip upload if exact same snapshot sha256 is already stored in Offline Buffer
+    const qDup = `'${escapeDriveQueryValue(bufferFolderId)}' in parents and trashed = false`;
+    const metaList = await driveJson<{
+      files?: Array<{ id: string; name: string; appProperties?: Record<string, string> }>;
+    }>(
+      auth.accessToken,
+      `${DRIVE_API_BASE}/files?q=${encodeURIComponent(qDup)}&fields=files(id,name,appProperties)&pageSize=100`
+    );
+
+    const existingSnapshots = (metaList.files || []).filter(
+      (f) => f.name.endsWith('.db.gkenc') || f.appProperties?.gk_kind === 'offline_db_snapshot'
+    );
+    const exactSnap = existingSnapshots.find((f) => f.appProperties?.plain_sha256 === snap.sha256);
+
+    let uploadedSnapshotName = exactSnap?.name || snapName;
+    if (!exactSnap) {
+      const { encryptedBuffer, encryptedSha256 } = encryptBackupBuffer(plainBuf, {
+        filename: `GK_CMS_OfflineBuffer_seq${seqId}.db`,
+        schemaVersion: SCHEMA_VERSION,
+      });
+      const uploaded = await uploadBufferToDrive({
+        accessToken: auth.accessToken,
+        folderId: bufferFolderId,
+        fileName: snapName,
+        mimeType: 'application/octet-stream',
+        buffer: encryptedBuffer,
+        appProperties: {
+          gk_role: 'offline_hdd_buffer',
+          gk_kind: 'offline_db_snapshot',
+          seq_id: String(seqId),
+          plain_sha256: snap.sha256,
+          enc_sha256: encryptedSha256,
+          app_id: GK_CMS_APP_FINGERPRINT,
+        },
+      });
+      uploadedSnapshotName = uploaded.name;
+
+      // Remove superseded older DB buffer files inside Offline Buffer so Drive stays compact
+      for (const oldSnap of existingSnapshots) {
+        if (oldSnap.id !== uploaded.id) {
+          await deleteDriveFilePermanently(auth.accessToken, oldSnap.id).catch(() => {});
+        }
+      }
+    }
+
+    // Also buffer any newly uploaded files since the last verified PC Hard Disk checkpoint
+    const sinceIso = hddState.lastCheckpointAt || '1970-01-01T00:00:00.000Z';
+    const newDocRows = db
+      .prepare(
+        `SELECT id, original_name, storage_name, mime_type
+         FROM files
+         WHERE COALESCE(is_deleted, 0) = 0
+           AND uploaded_at >= ?
+         ORDER BY uploaded_at DESC
+         LIMIT 25`
+      )
+      .all(sinceIso) as Array<{
+      id: string;
+      original_name: string;
+      storage_name: string;
+      mime_type: string;
+    }>;
+
+    const existingDocKeys = new Set(
+      (metaList.files || [])
+        .filter((f) => f.appProperties?.gk_kind === 'offline_doc')
+        .map((f) => `${f.appProperties?.siteledger_file_id || ''}::${f.appProperties?.plain_sha256 || ''}`)
+    );
+
+    let uploadedDocs = 0;
+    for (const row of newDocRows) {
+      const clean = path.basename(String(row.storage_name || ''));
+      if (!clean) continue;
+      const activePath = path.resolve(UPLOADS_DIR, clean);
+      const mirrorPath = path.resolve(UPLOADS_BACKUP_DIR, clean);
+      const diskPath =
+        activePath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(activePath)
+          ? activePath
+          : mirrorPath.startsWith(UPLOADS_BACKUP_DIR + path.sep) && fs.existsSync(mirrorPath)
+          ? mirrorPath
+          : null;
+      if (!diskPath) continue;
+      const buf = fs.readFileSync(diskPath);
+      if (buf.length > 15 * 1024 * 1024) continue;
+      const sha = crypto.createHash('sha256').update(buf).digest('hex');
+      if (existingDocKeys.has(`${row.id}::${sha}`)) continue;
+
+      const safeDocName = `${row.id.slice(0, 8)}_${row.original_name.replace(/[^\w.\- ()]/g, '_')}`;
+      await uploadBufferToDrive({
+        accessToken: auth.accessToken,
+        folderId: bufferFolderId,
+        fileName: safeDocName,
+        mimeType: row.mime_type || 'application/octet-stream',
+        buffer: buf,
+        appProperties: {
+          gk_role: 'offline_hdd_buffer',
+          gk_kind: 'offline_doc',
+          seq_id: String(seqId),
+          siteledger_file_id: row.id,
+          plain_sha256: sha,
+        },
+      });
+      uploadedDocs++;
+    }
+
+    const nowIso = new Date().toISOString();
+    updateDrOfflineDriveConfig({
+      last_buffered_seq: seqId,
+      last_buffered_at: nowIso,
+      pending_drive_cleanup: existingFiles.length > 0 || !exactSnap || uploadedDocs > 0 ? true : cfg.pending_drive_cleanup,
+      last_status: 'buffering_hdd_offline',
+      last_error: '',
+    });
+    recordDrLog(
+      null,
+      'drive_offline_buffer_synced',
+      'info',
+      `PC Hard Disk offline — buffered seq=${seqId} (${uploadedSnapshotName}, ${uploadedDocs} new doc(s)) temporarily to ${connectedEmail || cfg.target_email} Google Drive.`,
+      `pending_ops=${hddState.pendingCount}`
+    );
+
+    return {
+      ok: true,
+      mode: 'buffered_hdd_offline',
+      message: `PC Hard Disk is offline — temporarily buffered Seq #${seqId} (+${uploadedDocs} doc(s)) to ${connectedEmail || cfg.target_email} Google Drive.`,
+      seq_id: seqId,
+      uploaded_snapshot: uploadedSnapshotName,
+      uploaded_docs: uploadedDocs,
+    };
+  } finally {
+    try {
+      if (fs.existsSync(snap.tmpPath)) fs.unlinkSync(snap.tmpPath);
+    } catch {
+      // ignore temp cleanup failure
+    }
+  }
+}
+
+export async function clearOfflineDriveBufferAfterHddVerified(opts: {
+  interactiveToken?: string | null;
+  adminUserId?: number | null;
+  forceManual?: boolean;
+} = {}): Promise<{
+  ok: boolean;
+  deleted_count: number;
+  freed_bytes: number;
+  message: string;
+}> {
+  const cfg = getDrOfflineDriveConfig();
+  const hddState = inspectHddQueueAndAgentState();
+
+  if (!opts.forceManual && hddState.pendingCount > 0) {
+    throw new Error(
+      `Cannot free Google Drive buffer yet: ${hddState.pendingCount} pending operation(s) have not finished transferring and verifying on your PC Hard Disk.`
+    );
+  }
+  if (!opts.forceManual && hddState.lastCheckpointSeq < cfg.last_buffered_seq) {
+    throw new Error(
+      `Waiting for PC Hard Disk checkpoint >= Seq #${cfg.last_buffered_seq} (currently verified Seq #${hddState.lastCheckpointSeq}) before freeing Google Drive.`
+    );
+  }
+
+  const auth = await resolveDriveAuth(opts.interactiveToken, opts.adminUserId);
+  if (!auth) {
+    throw new Error(`Connect ${cfg.target_email} Google Drive to free the temporary Offline Buffer folder.`);
+  }
+
+  const folders = await ensureDriveBackupFolders(auth.accessToken);
+  const bufferFolderId = folders.offline_buffer_folder_id!;
+  const items = await listOfflineBufferDriveFiles(auth.accessToken, bufferFolderId);
+
+  let deletedCount = 0;
+  let freedBytes = 0;
+  for (const item of items) {
+    await deleteDriveFilePermanently(auth.accessToken, item.drive_file_id);
+    deletedCount += 1;
+    freedBytes += Number(item.size_bytes || 0);
+  }
+
+  const nowIso = new Date().toISOString();
+  updateDrOfflineDriveConfig({
+    pending_drive_cleanup: false,
+    last_cleared_at: nowIso,
+    last_cleared_count: deletedCount,
+    last_status: 'transferred_drive_freed',
+    last_error: '',
+  });
+
+  recordDrLog(
+    null,
+    'drive_offline_buffer_freed',
+    'info',
+    `Data verified on PC Hard Disk (Seq #${hddState.lastCheckpointSeq}) — cleared ${deletedCount} temporary Offline Buffer file(s) from Google Drive.`,
+    `freed_bytes=${freedBytes}`
+  );
+
+  return {
+    ok: true,
+    deleted_count: deletedCount,
+    freed_bytes: freedBytes,
+    message:
+      deletedCount > 0
+        ? `PC Hard Disk transfer verified (Seq #${hddState.lastCheckpointSeq}). Cleared ${deletedCount} temporary file(s) — Google Drive is now free!`
+        : `PC Hard Disk verified (Seq #${hddState.lastCheckpointSeq}). Offline Drive Buffer is already 100% free.`,
+  };
+}
+

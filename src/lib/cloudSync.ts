@@ -15,14 +15,25 @@ import {
 import {
   BOOTSTRAP_ADMIN_EMAILS,
   OperationType,
+  disableFirestoreNetwork,
+  enableFirestoreNetwork,
   firebaseAuth,
   firestoreDb,
   handleFirestoreError,
   signInWithGoogleCloud,
   signOutGoogleCloud,
+  testFirestoreConnection,
 } from './firebase';
 import { getAuthToken } from './api';
 import { autoRecoverFromLocalVaultIfNeeded, saveLocalVaultSnapshot } from './localVault';
+import {
+  getPcFolderState,
+  triggerRealtimePcFolderAutoSave,
+} from './pcFolderBackup';
+import {
+  getDrDirectFolderState,
+  triggerRealtimeDrDirectAutoSave,
+} from './drDirectFolderSync';
 
 export type SaveState = 'idle' | 'saving' | 'saved' | 'offline' | 'pending' | 'failed';
 
@@ -154,12 +165,30 @@ export function isFirestoreQuotaError(err: unknown): boolean {
   );
 }
 
+export function isFirestoreUnavailableError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code).toLowerCase()
+      : '';
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    code.includes('unavailable') ||
+    msg.includes('could not reach cloud firestore') ||
+    msg.includes('the client is offline') ||
+    msg.includes('failed to get document because the client is offline')
+  );
+}
+
 const FIRESTORE_QUOTA_FRIENDLY_MSG =
   'Firestore free daily quota limit reached (resets midnight Pacific). Local SQLite, Browser Safety Vault, and Google Drive Backup continue protecting your data.';
+
+const FIRESTORE_UNAVAILABLE_FRIENDLY_MSG =
+  'Cloud Firestore is temporarily unavailable. Local SQLite and Browser Safety Vault continue protecting your data.';
 
 function handleCloudSyncFirestoreError(err: unknown, op: OperationType, path: string): never {
   if (isFirestoreQuotaError(err)) {
     firestoreQuotaPaused = true;
+    void disableFirestoreNetwork();
     emit({
       hydrating: false,
       syncing: false,
@@ -168,6 +197,17 @@ function handleCloudSyncFirestoreError(err: unknown, op: OperationType, path: st
       lastError: FIRESTORE_QUOTA_FRIENDLY_MSG,
     });
     throw new Error(FIRESTORE_QUOTA_FRIENDLY_MSG);
+  }
+  if (isFirestoreUnavailableError(err)) {
+    void disableFirestoreNetwork();
+    emit({
+      hydrating: false,
+      syncing: false,
+      saveState: 'idle',
+      saveLabel: 'Saved (Local Vault Active)',
+      lastError: FIRESTORE_UNAVAILABLE_FRIENDLY_MSG,
+    });
+    throw new Error(FIRESTORE_UNAVAILABLE_FRIENDLY_MSG);
   }
   handleFirestoreError(err, op, path);
 }
@@ -719,6 +759,19 @@ export async function saveLiveCloudSnapshot(opts?: { includeFiles?: boolean }): 
       includeFiles: Boolean(opts?.includeFiles),
     }).catch(() => {});
 
+    // Ensure linked PC Hard Disk folder mirrors any direct manual/cloud save calls too
+    if (getPcFolderState().linked) {
+      triggerRealtimePcFolderAutoSave({
+        includeDocuments: Boolean(opts?.includeFiles),
+        reason: 'cloud_snapshot',
+      });
+    }
+    if (getDrDirectFolderState().linked) {
+      triggerRealtimeDrDirectAutoSave({
+        reason: 'cloud_snapshot',
+      });
+    }
+
     const user = firebaseAuth.currentUser;
     if (!user || !user.emailVerified || firestoreQuotaPaused) {
       await markServerSynced(revision, 'browser-safety-vault', user);
@@ -829,6 +882,17 @@ export function markMutationFailed(message: string): void {
 }
 
 /**
+ * Called by apiFetch() when a user intentionally cancels/skips a mutation (e.g. Skip Duplicate).
+ */
+export function markMutationCancelled(): void {
+  emit({
+    saveState: status.lastSavedAt ? 'saved' : 'idle',
+    saveLabel: status.lastSavedAt ? 'Ready' : 'Ready',
+    lastError: '',
+  });
+}
+
+/**
  * Called by apiFetch() ONLY AFTER the backend SQLite database confirms HTTP 2xx.
  * Immediately confirms the SQLite save AND schedules a debounced (3s) ultra-low-quota
  * permanent persistence sync (Browser IndexedDB Vault + 2-5 doc Firestore Live Snapshot).
@@ -846,6 +910,8 @@ export function notifyMutationConfirmed(apiPath: string): void {
   const lower = apiPath.toLowerCase();
   if (
     lower.includes('/auth/login') ||
+    lower.includes('/auth/google-admin-login') ||
+    lower.includes('/auth/mfa/') ||
     lower.includes('/auth/logout') ||
     lower.includes('/sync/') ||
     lower.includes('/work/state')
@@ -853,7 +919,7 @@ export function notifyMutationConfirmed(apiPath: string): void {
     return;
   }
 
-  if (
+  const hasFileChange =
     lower.includes('/files') ||
     lower.includes('/documents') ||
     lower.includes('/bank-statements') ||
@@ -861,9 +927,28 @@ export function notifyMutationConfirmed(apiPath: string): void {
     lower.includes('/measurements') ||
     lower.includes('/ration-files') ||
     lower.includes('/document-folders') ||
-    lower.includes('/staff-registrations')
-  ) {
+    lower.includes('/staff-registrations') ||
+    lower.includes('/workers') ||
+    lower.includes('/gate-pass') ||
+    lower.includes('/selfie-punches') ||
+    lower.includes('/material-applications');
+
+  if (hasFileChange) {
     pendingIncludeFiles = true;
+  }
+
+  // Trigger real-time PC Hard Disk & DR Direct Folder auto-save immediately (<350ms) instead of waiting 3s
+  if (hasAdminApiAuth()) {
+    triggerRealtimePcFolderAutoSave({
+      includeDocuments: hasFileChange || getPcFolderState().includeDocuments,
+      reason: apiPath,
+    });
+    triggerRealtimeDrDirectAutoSave({
+      reason: apiPath,
+    });
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('gk-server-mutation-committed', { detail: { apiPath } }));
+    }
   }
 
   if (autoPersistTimer) clearTimeout(autoPersistTimer);
@@ -906,6 +991,17 @@ export async function hydrateServerFromCloud(opts?: { force?: boolean }): Promis
     if (user && user.emailVerified && !firestoreQuotaPaused) {
       emit({ hydrating: true, saveState: 'saving', saveLabel: 'Checking Cloud Sync...', lastError: '' });
       try {
+        const reachable = await testFirestoreConnection();
+        if (!reachable) {
+          firestoreQuotaPaused = true;
+          emit({
+            hydrating: false,
+            saveState: 'idle',
+            saveLabel: 'Saved (Local Vault Active)',
+            lastError: FIRESTORE_UNAVAILABLE_FRIENDLY_MSG,
+          });
+          throw new Error(FIRESTORE_UNAVAILABLE_FRIENDLY_MSG);
+        }
         await ensureUserProfileDoc(user);
         const serverStatus = await fetchServerSyncStatus(user);
         const metaRef = doc(firestoreDb, 'cmd_meta', getMetaDocId(user));
@@ -1029,10 +1125,11 @@ export async function hydrateServerFromCloud(opts?: { force?: boolean }): Promis
         };
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Cloud hydration failed';
+        const gracefulFallback = isFirestoreQuotaError(err) || isFirestoreUnavailableError(err);
         emit({
           hydrating: false,
-          saveState: isFirestoreQuotaError(err) ? 'idle' : 'failed',
-          saveLabel: isFirestoreQuotaError(err) ? 'Local Vault Active' : 'Cloud Sync Failed',
+          saveState: gracefulFallback ? 'idle' : 'failed',
+          saveLabel: gracefulFallback ? 'Local Vault Active' : 'Cloud Sync Failed',
           lastError: msg,
         });
         // Fall through to Browser IndexedDB Safety Vault fallback!
@@ -1278,6 +1375,7 @@ export async function connectGoogleCloudAndSync(): Promise<{
   cloudRecordCount: number;
 }> {
   firestoreQuotaPaused = false;
+  await enableFirestoreNetwork();
   const signedIn = await signInWithGoogleCloud();
   const res = await hydrateServerFromCloud({ force: true });
   if (hasAdminApiAuth()) {
@@ -1297,6 +1395,7 @@ export async function switchGoogleCloudAccount(): Promise<{
   syncedCount: number;
 }> {
   firestoreQuotaPaused = false;
+  await enableFirestoreNetwork();
   await signOutGoogleCloud();
   emit({
     cloudConnected: false,
@@ -1321,6 +1420,7 @@ export async function switchGoogleCloudAccount(): Promise<{
 
 export async function disconnectGoogleCloud(): Promise<void> {
   await signOutGoogleCloud();
+  await disableFirestoreNetwork();
   emit({
     cloudConnected: false,
     cloudUserEmail: null,
@@ -1332,6 +1432,7 @@ export async function disconnectGoogleCloud(): Promise<void> {
 
 export async function retryFailedCloudSync(): Promise<void> {
   firestoreQuotaPaused = false;
+  await enableFirestoreNetwork();
   await saveLiveCloudSnapshot({ includeFiles: true });
 }
 

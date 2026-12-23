@@ -23,6 +23,8 @@ import { apiFetch, downloadPrivateFile, type AuthUser } from '../lib/api';
 import {
   CURRENT_MONTH_ISO,
   TODAY_ISO,
+  exportAnnexureIVExcel,
+  exportAnnexureIVPDF,
   exportIoclFormPDF,
   exportPayslipPDF,
   exportRowsToCSV,
@@ -32,6 +34,7 @@ import {
   formatINR,
   formatINRPlain,
   setReportCompanyHeader,
+  type AnnexureIVMetaPayload,
 } from '../lib/exportUtils';
 import {
   EmptyState,
@@ -1859,6 +1862,7 @@ interface IoclPreviewResponse {
   validationPassed: boolean;
   columns: string[];
   rows: (string | number)[][];
+  annexure4Meta?: AnnexureIVMetaPayload;
 }
 
 interface IoclSubmissionRow {
@@ -1896,6 +1900,18 @@ export function IoclFormsModule({ user }: { user: AuthUser }) {
   const [contractId, setContractId] = useState('');
   const [workerId, setWorkerId] = useState('');
   const [month, setMonth] = useState(CURRENT_MONTH_ISO());
+
+  // Annexure IV customizable sheet parameters (IOCL Guwahati Refinery format)
+  const [statPct, setStatPct] = useState('13.13');
+  const [nonStatPct, setNonStatPct] = useState('24');
+  const [pfAdminPct, setPfAdminPct] = useState('13.61');
+  const [natureOfJob, setNatureOfJob] = useState('Civil job');
+  const [capPfWages, setCapPfWages] = useState(false);
+  const [contractorOverride, setContractorOverride] = useState('');
+  const [principalOverride, setPrincipalOverride] = useState('');
+  const [workOrderNoOverride, setWorkOrderNoOverride] = useState('');
+  const [workOrderDateOverride, setWorkOrderDateOverride] = useState('');
+  const [natureLocationOverride, setNatureLocationOverride] = useState('');
 
   const [preview, setPreview] = useState<IoclPreviewResponse | null>(null);
   const [submissions, setSubmissions] = useState<IoclSubmissionRow[]>([]);
@@ -1946,6 +1962,13 @@ export function IoclFormsModule({ user }: { user: AuthUser }) {
       });
       if (conIdVal) qs.set('contract_id', conIdVal);
       if (wIdVal) qs.set('worker_id', wIdVal);
+      if (ftVal === 'Annexure IV') {
+        if (statPct !== '') qs.set('statutory_pct', statPct);
+        if (nonStatPct !== '') qs.set('non_statutory_pct', nonStatPct);
+        if (pfAdminPct !== '') qs.set('pf_admin_pct', pfAdminPct);
+        if (natureOfJob.trim()) qs.set('nature_of_job', natureOfJob.trim());
+        if (capPfWages) qs.set('cap_pf_wages', '1');
+      }
       const data = await apiFetch<IoclPreviewResponse>(`/api/iocl-forms/preview?${qs.toString()}`);
       setPreview(data);
     } catch (err: unknown) {
@@ -1963,7 +1986,20 @@ export function IoclFormsModule({ user }: { user: AuthUser }) {
     if (locationId) {
       loadPreview(locationId, contractId, formType, month, workerId);
     }
-  }, [locationId, contractId, formType, month, workerId]);
+  }, [locationId, contractId, formType, month, workerId, statPct, nonStatPct, pfAdminPct, natureOfJob, capPfWages]);
+
+  const resolvedAnnexure4Meta: AnnexureIVMetaPayload | null = preview?.annexure4Meta
+    ? {
+        ...preview.annexure4Meta,
+        contractorName: contractorOverride.trim() || preview.annexure4Meta.contractorName,
+        principalEmployer: principalOverride.trim() || preview.annexure4Meta.principalEmployer,
+        workOrderNo: workOrderNoOverride.trim() || preview.annexure4Meta.workOrderNo,
+        workOrderDate: workOrderDateOverride.trim() || preview.annexure4Meta.workOrderDate,
+        natureAndLocationOfWork:
+          natureLocationOverride.trim() || preview.annexure4Meta.natureAndLocationOfWork,
+        natureOfJob: natureOfJob.trim() || preview.annexure4Meta.natureOfJob,
+      }
+    : null;
 
   async function handleTemplateUpload(e: React.FormEvent) {
     e.preventDefault();
@@ -2101,6 +2137,42 @@ export function IoclFormsModule({ user }: { user: AuthUser }) {
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              {preview.formType === 'Annexure IV' && resolvedAnnexure4Meta && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void exportAnnexureIVExcel({
+                        periodMonth: preview.periodMonth,
+                        columns: preview.columns,
+                        rows: preview.rows,
+                        meta: resolvedAnnexure4Meta,
+                        validationPassed: preview.validationPassed,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md bg-emerald-700 hover:bg-emerald-800 text-white transition-colors"
+                  >
+                    <FileSpreadsheet className="w-4 h-4" />
+                    Download Annexure IV (Excel)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      exportAnnexureIVPDF({
+                        periodMonth: preview.periodMonth,
+                        columns: preview.columns,
+                        rows: preview.rows,
+                        meta: resolvedAnnexure4Meta,
+                        validationPassed: preview.validationPassed,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md bg-slate-900 hover:bg-slate-800 text-white transition-colors"
+                  >
+                    <FileText className="w-4 h-4" />
+                    Download Annexure IV (PDF)
+                  </button>
+                </>
+              )}
               <ReportExportMenu
                 variant="brand"
                 label="Export IOCL Form"
@@ -2108,6 +2180,27 @@ export function IoclFormsModule({ user }: { user: AuthUser }) {
                 onExport={(format) => {
                   const slug = preview.formType.toLowerCase().replace(/[^a-z0-9]+/g, '-');
                   const subtitle = `Site: ${preview.location?.name || '—'} · WO: ${preview.contract?.work_order_number || 'All Site WOs'} · Month: ${preview.periodMonth} · ${preview.validationPassed ? 'Validated' : 'Draft'}`;
+                  if (preview.formType === 'Annexure IV' && resolvedAnnexure4Meta) {
+                    if (format === 'pdf') {
+                      exportAnnexureIVPDF({
+                        periodMonth: preview.periodMonth,
+                        columns: preview.columns,
+                        rows: preview.rows,
+                        meta: resolvedAnnexure4Meta,
+                        validationPassed: preview.validationPassed,
+                      });
+                      return;
+                    }
+                    if (format === 'excel') {
+                      return exportAnnexureIVExcel({
+                        periodMonth: preview.periodMonth,
+                        columns: preview.columns,
+                        rows: preview.rows,
+                        meta: resolvedAnnexure4Meta,
+                        validationPassed: preview.validationPassed,
+                      });
+                    }
+                  }
                   if (format === 'pdf') {
                     exportIoclFormPDF({
                       formType: preview.formType,
@@ -2153,6 +2246,129 @@ export function IoclFormsModule({ user }: { user: AuthUser }) {
               />
             </div>
           </div>
+
+          {preview.formType === 'Annexure IV' && resolvedAnnexure4Meta && (
+            <div className="p-3.5 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-800">
+                  Annexure IV Wage Sheet Header & Allowance Settings (IOCL Guwahati Refinery Format)
+                </span>
+                <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-slate-200 text-slate-700">
+                  Source:{' '}
+                  {resolvedAnnexure4Meta.dataSourceMode === 'approved_payroll'
+                    ? 'Approved Payroll'
+                    : resolvedAnnexure4Meta.dataSourceMode === 'draft_payroll'
+                    ? 'Draft Payroll'
+                    : 'Site Attendance (Draft)'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                <div>
+                  <label className={labelCls}>Contractor Name</label>
+                  <input
+                    type="text"
+                    value={contractorOverride}
+                    onChange={(e) => setContractorOverride(e.target.value)}
+                    placeholder={preview.annexure4Meta?.contractorName || 'M/s Gulshan Kumar'}
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>Principal Employer</label>
+                  <input
+                    type="text"
+                    value={principalOverride}
+                    onChange={(e) => setPrincipalOverride(e.target.value)}
+                    placeholder={preview.annexure4Meta?.principalEmployer || 'IOCL ,Guwahati Refinery'}
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>Work Order No.</label>
+                  <input
+                    type="text"
+                    value={workOrderNoOverride}
+                    onChange={(e) => setWorkOrderNoOverride(e.target.value)}
+                    placeholder={preview.annexure4Meta?.workOrderNo || 'e.g. 29993303'}
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>Work Order Dt.</label>
+                  <input
+                    type="text"
+                    value={workOrderDateOverride}
+                    onChange={(e) => setWorkOrderDateOverride(e.target.value)}
+                    placeholder={preview.annexure4Meta?.workOrderDate || 'DD.MM.YYYY'}
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>Nature of Job</label>
+                  <input
+                    type="text"
+                    value={natureOfJob}
+                    onChange={(e) => setNatureOfJob(e.target.value)}
+                    placeholder="Civil job"
+                    className={inputCls}
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className={labelCls}>Nature & Location of Work</label>
+                  <input
+                    type="text"
+                    value={natureLocationOverride}
+                    onChange={(e) => setNatureLocationOverride(e.target.value)}
+                    placeholder={preview.annexure4Meta?.natureAndLocationOfWork || 'Site / Work Description'}
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>Statutory Allowance % (Col 10)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={statPct}
+                    onChange={(e) => setStatPct(e.target.value)}
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>Non-Statutory Allow. % (Col 11)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={nonStatPct}
+                    onChange={(e) => setNonStatPct(e.target.value)}
+                    className={inputCls}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>PF/EDLI & Admin % (Col 21)</label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={pfAdminPct}
+                      onChange={(e) => setPfAdminPct(e.target.value)}
+                      className={inputCls}
+                    />
+                    <label className="inline-flex items-center gap-1 text-[11px] text-slate-700 whitespace-nowrap cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={capPfWages}
+                        onChange={(e) => setCapPfWages(e.target.checked)}
+                      />
+                      Cap PF
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {preview.checks.map((chk) => (
@@ -2235,38 +2451,131 @@ export function IoclFormsModule({ user }: { user: AuthUser }) {
           </h3>
           <span className="text-xs font-mono text-slate-500">{preview?.rows.length || 0} row(s)</span>
         </div>
+        {preview?.formType === 'Annexure IV' && resolvedAnnexure4Meta && (
+          <div className="px-5 py-3 border-b border-slate-200 bg-slate-50 text-xs text-slate-800 space-y-1">
+            <div className="font-bold text-center text-sm tracking-wide">
+              MONTHLY WAGE SHEET FOR CONTRACT WORKERS (Annexure iv)
+            </div>
+            <div>
+              <span className="font-semibold">Name &amp; address of the Contractor:</span> {resolvedAnnexure4Meta.contractorName}
+            </div>
+            <div>
+              <span className="font-semibold">Name of the principal employer:</span> {resolvedAnnexure4Meta.principalEmployer}
+            </div>
+            <div className="flex flex-wrap gap-x-6 gap-y-1">
+              <span>
+                <span className="font-semibold">Work Order No.:</span> {resolvedAnnexure4Meta.workOrderNo || '—'}
+              </span>
+              <span>
+                <span className="font-semibold">Work Order Dt.:</span> {resolvedAnnexure4Meta.workOrderDate || '—'}
+              </span>
+            </div>
+            <div>
+              <span className="font-semibold">Nature and location of work :-</span> {resolvedAnnexure4Meta.natureAndLocationOfWork || '—'}
+            </div>
+            <div className="flex flex-wrap gap-x-8 gap-y-1">
+              <span>
+                <span className="font-semibold">Nature of job :</span> {resolvedAnnexure4Meta.natureOfJob}
+              </span>
+              <span>
+                <span className="font-semibold">Wage Period:</span> {resolvedAnnexure4Meta.wagePeriodText}
+              </span>
+              <span className="font-bold">For the month of : {resolvedAnnexure4Meta.forMonthText}</span>
+            </div>
+          </div>
+        )}
         {loading ? (
           <div className="p-8 text-center text-sm text-slate-500">Compiling statutory records...</div>
         ) : !preview || preview.rows.length === 0 ? (
           <div className="p-8 text-center text-sm text-slate-500">
-            No validated source rows available for this site/month. Approve monthly payroll (or register active workers for Form XIII) first.
+            No validated source rows available for this site/month. Approve monthly payroll (or mark site attendance for this month) first.
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-xs text-left">
-              <thead className="bg-slate-50 border-b border-slate-200 font-semibold text-slate-600">
+            <table className="w-full text-xs text-left border-collapse">
+              <thead className="bg-slate-50 border-b border-slate-300 font-semibold text-slate-700">
                 <tr>
-                  {preview.columns.map((col) => (
-                    <th key={col} className="px-3 py-2.5 whitespace-nowrap">
+                  {preview.columns.map((col, idx) => (
+                    <th key={idx} className="px-2.5 py-2 border-r border-slate-200 align-bottom min-w-[78px]">
                       {col}
                     </th>
                   ))}
                 </tr>
+                {preview.formType === 'Annexure IV' && (
+                  <tr className="bg-slate-100 border-b border-slate-300 text-center font-bold text-slate-700">
+                    {preview.columns.map((_, idx) => (
+                      <th key={idx} className="px-2 py-1 border-r border-slate-200">
+                        {idx < 23 ? idx + 1 : ''}
+                      </th>
+                    ))}
+                  </tr>
+                )}
               </thead>
               <tbody className="divide-y divide-slate-200">
                 {preview.rows.map((r, idx) => (
                   <tr key={idx} className="hover:bg-slate-50">
                     {r.map((cell, ci) => (
-                      <td key={ci} className="px-3 py-2 whitespace-nowrap font-mono tabular-nums text-slate-800">
+                      <td
+                        key={ci}
+                        className={`px-2.5 py-2 border-r border-slate-100 whitespace-nowrap font-mono tabular-nums text-slate-800 ${
+                          typeof cell === 'number' ? 'text-right' : 'text-left'
+                        }`}
+                      >
                         {typeof cell === 'number' && preview.columns[ci]?.includes('(INR)')
                           ? formatINR(cell)
+                          : cell === ''
+                          ? ''
                           : String(cell)}
                       </td>
                     ))}
                   </tr>
                 ))}
+                {preview.formType === 'Annexure IV' && resolvedAnnexure4Meta?.totals && (
+                  <tr className="bg-slate-100 font-bold text-slate-900 border-t-2 border-slate-400">
+                    <td className="px-2.5 py-2 border-r border-slate-200"></td>
+                    <td className="px-2.5 py-2 border-r border-slate-200">TOTAL</td>
+                    <td className="px-2.5 py-2 border-r border-slate-200"></td>
+                    <td className="px-2.5 py-2 border-r border-slate-200"></td>
+                    <td className="px-2.5 py-2 border-r border-slate-200"></td>
+                    <td className="px-2.5 py-2 border-r border-slate-200 text-right font-mono">{resolvedAnnexure4Meta.totals.basicWages?.toFixed(2)}</td>
+                    <td className="px-2.5 py-2 border-r border-slate-200 text-right font-mono">{resolvedAnnexure4Meta.totals.overtimeHours?.toFixed(2)}</td>
+                    <td className="px-2.5 py-2 border-r border-slate-200"></td>
+                    <td className="px-2.5 py-2 border-r border-slate-200 text-right font-mono">{resolvedAnnexure4Meta.totals.overtimeWages?.toFixed(2)}</td>
+                    <td className="px-2.5 py-2 border-r border-slate-200 text-right font-mono">{resolvedAnnexure4Meta.totals.statutoryAllowance?.toFixed(2)}</td>
+                    <td className="px-2.5 py-2 border-r border-slate-200 text-right font-mono">{resolvedAnnexure4Meta.totals.nonStatutoryAllowance?.toFixed(2)}</td>
+                    <td className="px-2.5 py-2 border-r border-slate-200 text-right font-mono">
+                      {resolvedAnnexure4Meta.totals.shiftAllowance ? resolvedAnnexure4Meta.totals.shiftAllowance.toFixed(2) : ''}
+                    </td>
+                    <td className="px-2.5 py-2 border-r border-slate-200 text-right font-mono">{resolvedAnnexure4Meta.totals.grossWages?.toFixed(2)}</td>
+                    <td className="px-2.5 py-2 border-r border-slate-200 text-right font-mono">{resolvedAnnexure4Meta.totals.wagesForPf?.toFixed(2)}</td>
+                    <td className="px-2.5 py-2 border-r border-slate-200 text-right font-mono">{resolvedAnnexure4Meta.totals.pfDeduction?.toFixed(2)}</td>
+                    <td className="px-2.5 py-2 border-r border-slate-200 text-right font-mono">
+                      {resolvedAnnexure4Meta.totals.esicDeduction ? resolvedAnnexure4Meta.totals.esicDeduction.toFixed(2) : ''}
+                    </td>
+                    <td className="px-2.5 py-2 border-r border-slate-200 text-right font-mono">
+                      {resolvedAnnexure4Meta.totals.finalDeduction ? resolvedAnnexure4Meta.totals.finalDeduction.toFixed(2) : ''}
+                    </td>
+                    <td className="px-2.5 py-2 border-r border-slate-200 text-right font-mono">{resolvedAnnexure4Meta.totals.totalDeductions?.toFixed(2)}</td>
+                    <td className="px-2.5 py-2 border-r border-slate-200 text-right font-mono bg-emerald-50">{resolvedAnnexure4Meta.totals.netWagesPayable}</td>
+                    <td className="px-2.5 py-2 border-r border-slate-200"></td>
+                    <td className="px-2.5 py-2 border-r border-slate-200 text-right font-mono">{resolvedAnnexure4Meta.totals.pfAdminCharge?.toFixed(2)}</td>
+                    <td className="px-2.5 py-2 border-r border-slate-200 text-right font-mono">
+                      {resolvedAnnexure4Meta.totals.esicContribution ? resolvedAnnexure4Meta.totals.esicContribution.toFixed(2) : ''}
+                    </td>
+                    <td className="px-2.5 py-2 border-r border-slate-200"></td>
+                    <td className="px-2.5 py-2"></td>
+                  </tr>
+                )}
               </tbody>
             </table>
+          </div>
+        )}
+        {preview?.formType === 'Annexure IV' && (
+          <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 text-[11px] text-slate-700 space-y-1">
+            <div className="flex justify-end font-semibold text-slate-900">Signature of the Contractor</div>
+            <div>1. Certified that the amount shown in Columns have been paid to the workmen concern in my presence on ...................</div>
+            <div>2. Certified that the amount shown in col. 21 have been deposited in the respective bank account of the worker and the copy the bank statement duly endorsed by the bank has been enclosed.</div>
+            <div className="italic">* Strike out whichever is not applicable.</div>
           </div>
         )}
       </div>

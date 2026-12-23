@@ -1,6 +1,14 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore, initializeFirestore, type Firestore } from 'firebase/firestore';
+import {
+  disableNetwork,
+  doc,
+  enableNetwork,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  type Firestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 interface FirebaseAppletConfigExtended {
@@ -24,12 +32,11 @@ const NAMED_FIRESTORE_DB_ID =
 function createFirestoreInstance(): Firestore {
   if (typeof window !== 'undefined') {
     try {
-      // Force long-polling in browser/iframe/WebView/proxy environments so WebChannel streams never hang 10s
+      // Auto-detect long-polling only when streaming WebChannel is blocked by an iframe/proxy
       return initializeFirestore(
         app,
         {
-          experimentalForceLongPolling: true,
-          experimentalLongPollingOptions: { timeoutSeconds: 20 },
+          experimentalAutoDetectLongPolling: true,
         },
         NAMED_FIRESTORE_DB_ID
       );
@@ -389,27 +396,55 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-export async function testFirestoreConnection(): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return false;
-  }
+export async function enableFirestoreNetwork(): Promise<void> {
   try {
-    await getDocFromServer(doc(firestoreDb, 'test', 'connection'));
-    return true;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-      return false;
-    }
-    // Permission-denied while unauthenticated still confirms online connectivity to Firestore
-    return true;
+    await enableNetwork(firestoreDb);
+  } catch {
+    // Non-fatal
   }
 }
 
-if (typeof window !== 'undefined') {
-  window.setTimeout(() => {
-    void testFirestoreConnection();
-  }, 4000);
+export async function disableFirestoreNetwork(): Promise<void> {
+  try {
+    await disableNetwork(firestoreDb);
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function testFirestoreConnection(opts?: { force?: boolean }): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  // Never probe Firestore on startup when no verified Google/Firebase user is signed in
+  // (app runs on Admin User ID & Password + SQLite + Browser Safety Vault by default).
+  const currentUser = firebaseAuth.currentUser;
+  if (!opts?.force && (!currentUser || !currentUser.emailVerified)) {
+    return true;
+  }
+  try {
+    await enableFirestoreNetwork();
+    await getDocFromServer(doc(firestoreDb, 'test', 'connection'));
+    return true;
+  } catch (error) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code).toLowerCase()
+        : '';
+    const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+    if (
+      code.includes('unavailable') ||
+      code.includes('resource-exhausted') ||
+      msg.includes('the client is offline') ||
+      msg.includes('could not reach cloud firestore') ||
+      msg.includes('quota')
+    ) {
+      await disableFirestoreNetwork();
+      return false;
+    }
+    // Permission-denied while connected still confirms online reachability to Firestore
+    return true;
+  }
 }
 
 export async function signInWithGoogleCloud(): Promise<{
@@ -422,22 +457,6 @@ export async function signInWithGoogleCloud(): Promise<{
     uid: cred.user.uid,
     email: cred.user.email || '',
     displayName: cred.user.displayName || cred.user.email || 'Admin',
-  };
-}
-
-export async function signInAdminWithGoogleToken(): Promise<{
-  uid: string;
-  email: string;
-  displayName: string;
-  idToken: string;
-}> {
-  const cred = await signInWithPopup(firebaseAuth, googleAuthProvider);
-  const idToken = await cred.user.getIdToken(true);
-  return {
-    uid: cred.user.uid,
-    email: cred.user.email || '',
-    displayName: cred.user.displayName || cred.user.email || 'Admin',
-    idToken,
   };
 }
 

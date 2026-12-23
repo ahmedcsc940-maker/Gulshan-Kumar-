@@ -19,11 +19,9 @@ import {
   Calendar,
   Pencil,
   UserPlus,
-  Cpu,
 } from 'lucide-react';
 import { apiFetch, getAuthToken } from '../lib/api';
 import { PunchingMachineWorkersPanel } from './PunchingMachineWorkersPanel';
-import { BiometricDeviceManagementPanel } from './BiometricDeviceManagementPanel';
 import {
   AdminManualPunchModal,
   MissingPunchesQueuePanel,
@@ -71,6 +69,7 @@ interface BiometricConfig {
   shift_end: string;
   is_overnight_shift: number;
   grace_minutes: number;
+  punch_cooldown_minutes?: number;
   half_day_hours: number;
   full_day_hours: number;
   overtime_after_hours: number;
@@ -226,7 +225,7 @@ export function BiometricAttendanceModule({
 }: {
   onNavigate?: (moduleId: string) => void;
 }) {
-  const [tab, setTab] = useState<'devices' | 'connection' | 'rules' | 'mapping' | 'machine-manpower' | 'missing-punches' | 'records' | 'import-logs'>('devices');
+  const [tab, setTab] = useState<'connection' | 'rules' | 'mapping' | 'machine-manpower' | 'missing-punches' | 'records' | 'import-logs'>('connection');
   const [recordSubTab, setRecordSubTab] = useState<'calculated' | 'raw'>('calculated');
   const [adminPunchOpen, setAdminPunchOpen] = useState(false);
   const [adminPunchTarget, setAdminPunchTarget] = useState<AdminPunchTarget | null>(null);
@@ -262,6 +261,7 @@ export function BiometricAttendanceModule({
   const [shiftEnd, setShiftEnd] = useState('18:00');
   const [isOvernightShift, setIsOvernightShift] = useState(false);
   const [graceMinutes, setGraceMinutes] = useState('15');
+  const [punchCooldownMinutes, setPunchCooldownMinutes] = useState('30');
   const [halfDayHours, setHalfDayHours] = useState('4');
   const [fullDayHours, setFullDayHours] = useState('7.5');
   const [overtimeAfterHours, setOvertimeAfterHours] = useState('8');
@@ -333,6 +333,7 @@ export function BiometricAttendanceModule({
     setShiftEnd(c.shift_end || '18:00');
     setIsOvernightShift(Boolean(c.is_overnight_shift));
     setGraceMinutes(String(c.grace_minutes ?? 15));
+    setPunchCooldownMinutes(String(c.punch_cooldown_minutes ?? 30));
     setHalfDayHours(String(c.half_day_hours ?? 4));
     setFullDayHours(String(c.full_day_hours ?? 7.5));
     setOvertimeAfterHours(String(c.overtime_after_hours ?? 8));
@@ -445,6 +446,10 @@ export function BiometricAttendanceModule({
           shift_end: shiftEnd,
           is_overnight_shift: isOvernightShift,
           grace_minutes: Number(graceMinutes) || 0,
+          punch_cooldown_minutes:
+            punchCooldownMinutes.trim() === '' || Number.isNaN(Number(punchCooldownMinutes))
+              ? 30
+              : Math.max(0, Math.min(180, Math.round(Number(punchCooldownMinutes)))),
           half_day_hours: Number(halfDayHours) || 4,
           full_day_hours: Number(fullDayHours) || 7.5,
           overtime_after_hours: Number(overtimeAfterHours) || 8,
@@ -776,7 +781,6 @@ export function BiometricAttendanceModule({
       {/* Navigation Tabs */}
       <div className="border-b border-slate-200 flex flex-wrap gap-1">
         {[
-          { id: 'devices', label: 'Direct Devices & Corrections', icon: <Cpu className="w-4 h-4" /> },
           { id: 'connection', label: 'eTimeOffice Cloud Sync', icon: <PlugZap className="w-4 h-4" /> },
           { id: 'rules', label: 'Shift & Rules', icon: <Sliders className="w-4 h-4" /> },
           {
@@ -812,16 +816,6 @@ export function BiometricAttendanceModule({
           </button>
         ))}
       </div>
-
-      {tab === 'devices' && (
-        <BiometricDeviceManagementPanel
-          onChanged={() => {
-            void loadOverview();
-            void loadMappings();
-            void loadRecords();
-          }}
-        />
-      )}
 
       {tab === 'machine-manpower' && (
         <PunchingMachineWorkersPanel
@@ -1267,6 +1261,23 @@ export function BiometricAttendanceModule({
                 <option value="Submitted">Submitted (Queue directly in Attendance Approval)</option>
               </select>
             </div>
+          </div>
+
+          <div className="p-3.5 rounded-md bg-blue-50/70 border border-blue-200 grid grid-cols-1 sm:grid-cols-3 gap-4 items-center">
+            <div>
+              <label className={labelCls}>Same-Time / Repeat Punch Cooldown (Minutes)</label>
+              <input
+                type="number"
+                min="0"
+                max="180"
+                value={punchCooldownMinutes}
+                onChange={(e) => setPunchCooldownMinutes(e.target.value)}
+                className={`${inputCls} font-mono`}
+              />
+            </div>
+            <p className="sm:col-span-2 text-xs text-slate-700">
+              After a worker&apos;s 1st punch, any duplicate or same-time punch within this window (default <strong>30 minutes</strong>) is ignored in total punch counts, Punch-Out pairing, working hours, dashboard totals, and Selfie Punch. Raw logs stay preserved for audit.
+            </p>
           </div>
 
           <div className="p-3.5 rounded-md bg-slate-50 border border-slate-200 space-y-1.5">

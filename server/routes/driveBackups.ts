@@ -10,16 +10,20 @@ import {
 } from '../db.ts';
 import { logActivity, requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import {
+  clearOfflineDriveBufferAfterHddVerified,
   disconnectAdminDriveSession,
   getDriveDiagnostics,
   getGoogleDriveStatus,
+  getOfflineDriveBufferStatus,
   listGoogleDriveBackups,
   safeRestoreFromGoogleDrive,
+  syncOfflineBufferToDriveWhenHddOffline,
   syncUploadedDocumentsToGoogleDrive,
   testRestoreFromGoogleDrive,
   uploadLocalBackupToGoogleDrive,
   verifyAndStoreAdminDriveSession,
 } from '../googleDriveBackup.ts';
+import { getDrOfflineDriveConfig, updateDrOfflineDriveConfig } from '../disasterRecovery.ts';
 import {
   listPermanentServerBackups,
   persistNowToCloudSql,
@@ -363,6 +367,132 @@ driveBackupsRouter.post(
     } catch (err: unknown) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Permanent server backup restore failed.',
+      });
+    }
+  }
+);
+
+// ================= OFFLINE-ONLY GOOGLE DRIVE SAFETY BUFFER (ahmedcsc940@gmail.com) =================
+
+driveBackupsRouter.get('/admin/dr/offline-buffer/status', requireAuth, requireRole('admin'), async (req: AuthedRequest, res) => {
+  try {
+    const hintParam = String(req.query.hdd_online || '').trim().toLowerCase();
+    const hddOnlineHint = hintParam === '1' || hintParam === 'true' ? true : hintParam === '0' || hintParam === 'false' ? false : undefined;
+    const status = await getOfflineDriveBufferStatus({
+      interactiveToken: extractDriveToken(req),
+      adminUserId: req.user!.id,
+      hddOnlineHint,
+    });
+    res.json(status);
+  } catch (err: unknown) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to inspect Offline Google Drive Buffer status.',
+    });
+  }
+});
+
+driveBackupsRouter.put('/admin/dr/offline-buffer/config', requireAuth, requireRole('admin'), async (req: AuthedRequest, res) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const current = getDrOfflineDriveConfig();
+    const nextEnabled = body.enabled !== undefined ? Boolean(body.enabled) : current.enabled;
+    const nextAutoClear =
+      body.auto_clear_on_hdd_sync !== undefined
+        ? Boolean(body.auto_clear_on_hdd_sync)
+        : current.auto_clear_on_hdd_sync;
+    const consentConfirmed = Boolean(body.consent_confirmed);
+
+    if (nextAutoClear && !current.auto_clear_on_hdd_sync && !consentConfirmed) {
+      res.status(400).json({
+        error:
+          'Explicit confirmation is required before enabling automatic deletion of temporary Offline Buffer files from Google Drive after Hard Disk transfer.',
+      });
+      return;
+    }
+
+    const updated = updateDrOfflineDriveConfig({
+      enabled: nextEnabled,
+      target_email:
+        typeof body.target_email === 'string' && body.target_email.trim()
+          ? body.target_email.trim().toLowerCase()
+          : current.target_email,
+      auto_clear_on_hdd_sync: nextAutoClear,
+      consent_confirmed_at:
+        nextAutoClear && consentConfirmed
+          ? new Date().toISOString()
+          : !nextAutoClear
+          ? null
+          : current.consent_confirmed_at,
+    });
+    await persistNowToCloudSql({ snapshotType: 'live', actorEmail: req.user!.email }).catch(() => {});
+    logActivity(
+      req.user,
+      'DR_OFFLINE_DRIVE_CONFIG_UPDATED',
+      'Backup',
+      updated.target_email,
+      `Offline Drive Buffer ${updated.enabled ? 'enabled' : 'disabled'} (${updated.target_email}, auto_clear=${updated.auto_clear_on_hdd_sync})`
+    );
+    res.json({ ok: true, config: updated });
+  } catch (err: unknown) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to save Offline Google Drive Buffer settings.',
+    });
+  }
+});
+
+driveBackupsRouter.post(
+  '/admin/dr/offline-buffer/sync-when-offline',
+  requireAuth,
+  requireRole('admin'),
+  async (req: AuthedRequest, res) => {
+    try {
+      const hddOnlineHint =
+        req.body?.hdd_online !== undefined ? Boolean(req.body.hdd_online) : undefined;
+      const result = await syncOfflineBufferToDriveWhenHddOffline({
+        interactiveToken: extractDriveToken(req),
+        adminUserId: req.user!.id,
+        hddOnlineHint,
+        allowAnyAccount: Boolean(req.body?.allow_any_account),
+      });
+      res.json(result);
+    } catch (err: unknown) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Offline Drive Buffer sync failed.',
+      });
+    }
+  }
+);
+
+driveBackupsRouter.post(
+  '/admin/dr/offline-buffer/clear-after-hdd-sync',
+  requireAuth,
+  requireRole('admin'),
+  async (req: AuthedRequest, res) => {
+    try {
+      const confirmed = Boolean(req.body?.confirmed);
+      if (!confirmed) {
+        res.status(400).json({
+          error: 'Explicit confirmation is required before deleting temporary Offline Buffer files from Google Drive.',
+        });
+        return;
+      }
+      const result = await clearOfflineDriveBufferAfterHddVerified({
+        interactiveToken: extractDriveToken(req),
+        adminUserId: req.user!.id,
+        forceManual: Boolean(req.body?.force_manual),
+      });
+      await persistNowToCloudSql({ snapshotType: 'live', actorEmail: req.user!.email }).catch(() => {});
+      logActivity(
+        req.user,
+        'DR_OFFLINE_DRIVE_BUFFER_FREED',
+        'Backup',
+        '',
+        result.message
+      );
+      res.json(result);
+    } catch (err: unknown) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to clear Google Drive Offline Buffer.',
       });
     }
   }

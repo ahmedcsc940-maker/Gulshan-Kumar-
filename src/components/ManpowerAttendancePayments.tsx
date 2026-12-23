@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Plus, Pencil, Check, Upload, MessageSquare, Send, ShieldCheck, ArrowRight, ArrowLeftRight, AlertTriangle, Clock, CheckCircle2, Landmark, Copy, Trash2, ScanText, Fingerprint, GitMerge, History, Loader2 } from 'lucide-react';
+import { Plus, Pencil, Check, Upload, MessageSquare, Send, ShieldCheck, ArrowRight, ArrowLeftRight, AlertTriangle, Clock, CheckCircle2, Landmark, Copy, Trash2, ScanText, Fingerprint, GitMerge, History, Loader2, IdCard, IndianRupee, X } from 'lucide-react';
 import { apiFetch, computeClearFields, isSupervisorUser, type AuthUser } from '../lib/api';
 import { useActiveWorkOrder } from '../lib/workOrderContext';
 import { WorkerBankDetailsPanel } from './WorkerBankAccountsModule';
@@ -211,6 +211,9 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
   const [machineWorkersOpen, setMachineWorkersOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<QuickRenameTarget | null>(null);
   const canAccessBankDetails = !isSupervisorUser(user) && (user.role === 'admin' || user.role === 'manager');
+  const canEditWorkers =
+    user.role === 'admin' ||
+    (user.role === 'manager' && !isSupervisorUser(user) && (user.granular_permissions?.workers_edit ?? true));
 
   const canReviewDuplicates =
     user.role === 'admin' || (user.role === 'manager' && /\bhr\b/i.test(user.sub_role || ''));
@@ -457,6 +460,36 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
   const [corrections, setCorrections] = useState<WorkerCorrectionRow[]>([]);
   const [corrReply, setCorrReply] = useState<Record<number, string>>({});
 
+  // Single-worker quick Gate Pass modal + All-Workers Bulk Gate Pass modal state
+  const [gpQuickTarget, setGpQuickTarget] = useState<WorkerRow | null>(null);
+  const [gpQuickForm, setGpQuickForm] = useState({
+    gate_pass_number: '',
+    gate_pass_expiry: '',
+    gate_pass_company: '',
+    gate_pass_status: 'Pending',
+  });
+  const [gpQuickSaving, setGpQuickSaving] = useState(false);
+
+  const [gpBulkOpen, setGpBulkOpen] = useState(false);
+  const [gpBulkSearch, setGpBulkSearch] = useState('');
+  const [gpBulkOnlyMissing, setGpBulkOnlyMissing] = useState(false);
+  const [gpBulkEdits, setGpBulkEdits] = useState<
+    Record<number, { gate_pass_number: string; gate_pass_expiry: string; gate_pass_company: string }>
+  >({});
+  const [gpBulkSaving, setGpBulkSaving] = useState(false);
+
+  // Inline single-worker Daily Wage edit + Bulk Daily Wages Entry modal state
+  const [inlineWageWorkerId, setInlineWageWorkerId] = useState<number | null>(null);
+  const [inlineWageDraft, setInlineWageDraft] = useState('');
+  const [inlineWageSaving, setInlineWageSaving] = useState(false);
+
+  const [wageBulkOpen, setWageBulkOpen] = useState(false);
+  const [wageBulkSearch, setWageBulkSearch] = useState('');
+  const [wageBulkSkill, setWageBulkSkill] = useState('ALL');
+  const [wageBulkApplyValue, setWageBulkApplyValue] = useState('');
+  const [wageBulkEdits, setWageBulkEdits] = useState<Record<number, string>>({});
+  const [wageBulkSaving, setWageBulkSaving] = useState(false);
+
   const [form, setForm] = useState({
     name: '',
     father_name: '',
@@ -478,6 +511,10 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
     bank_name: '',
     uan_number: '',
     esic_ip_number: '',
+    gate_pass_number: '',
+    gate_pass_company: '',
+    gate_pass_expiry: '',
+    gate_pass_status: 'Pending',
     pmjjby_enrolled: false,
     pmsby_enrolled: false,
     pf_applicable: true,
@@ -817,6 +854,10 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
       bank_name: '',
       uan_number: '',
       esic_ip_number: '',
+      gate_pass_number: '',
+      gate_pass_company: '',
+      gate_pass_expiry: '',
+      gate_pass_status: 'Pending',
       pmjjby_enrolled: false,
       pmsby_enrolled: false,
       pf_applicable: true,
@@ -852,6 +893,10 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
       bank_name: w.bank_name || '',
       uan_number: w.uan_number || '',
       esic_ip_number: w.esic_ip_number || '',
+      gate_pass_number: w.gate_pass_number || '',
+      gate_pass_company: w.gate_pass_company || '',
+      gate_pass_expiry: w.gate_pass_expiry || '',
+      gate_pass_status: w.gate_pass_status || 'Pending',
       pmjjby_enrolled: Boolean(w.pmjjby_enrolled),
       pmsby_enrolled: Boolean(w.pmsby_enrolled),
       pf_applicable: w.pf_applicable !== 0,
@@ -859,6 +904,216 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
       is_active: Boolean(w.is_active),
     });
     setModalOpen(true);
+  }
+
+  function openGatePassQuick(w: WorkerRow) {
+    setGpQuickTarget(w);
+    setGpQuickForm({
+      gate_pass_number: w.gate_pass_number || '',
+      gate_pass_expiry: w.gate_pass_expiry || '',
+      gate_pass_company: w.gate_pass_company || '',
+      gate_pass_status: w.gate_pass_status || 'Pending',
+    });
+  }
+
+  async function handleSaveGatePassQuick(e: React.FormEvent) {
+    e.preventDefault();
+    if (!gpQuickTarget) return;
+    setError('');
+    setGpQuickSaving(true);
+    try {
+      await apiFetch(`/api/workers/${gpQuickTarget.id}/gate-pass`, {
+        method: 'PATCH',
+        body: gpQuickForm,
+      });
+      setSuccess(
+        `Saved Gate Pass details for ${gpQuickTarget.name} (${gpQuickTarget.staff_code || `W-${gpQuickTarget.id}`}).`
+      );
+      setGpQuickTarget(null);
+      await loadAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to update Gate Pass details');
+    } finally {
+      setGpQuickSaving(false);
+    }
+  }
+
+  function openBulkGatePassModal() {
+    const initial: Record<number, { gate_pass_number: string; gate_pass_expiry: string; gate_pass_company: string }> = {};
+    for (const w of workers) {
+      initial[w.id] = {
+        gate_pass_number: w.gate_pass_number || '',
+        gate_pass_expiry: w.gate_pass_expiry || '',
+        gate_pass_company: w.gate_pass_company || '',
+      };
+    }
+    setGpBulkEdits(initial);
+    setGpBulkSearch('');
+    setGpBulkOnlyMissing(false);
+    setGpBulkOpen(true);
+  }
+
+  async function handleSaveBulkGatePass() {
+    setError('');
+    const changedEntries: Array<{
+      worker_id: number;
+      gate_pass_number: string;
+      gate_pass_expiry: string;
+      gate_pass_company: string;
+    }> = [];
+    for (const w of workers) {
+      const edited = gpBulkEdits[w.id];
+      if (!edited) continue;
+      if (
+        edited.gate_pass_number.trim() !== (w.gate_pass_number || '').trim() ||
+        edited.gate_pass_expiry.trim() !== (w.gate_pass_expiry || '').trim() ||
+        edited.gate_pass_company.trim() !== (w.gate_pass_company || '').trim()
+      ) {
+        changedEntries.push({
+          worker_id: w.id,
+          gate_pass_number: edited.gate_pass_number.trim(),
+          gate_pass_expiry: edited.gate_pass_expiry.trim(),
+          gate_pass_company: edited.gate_pass_company.trim(),
+        });
+      }
+    }
+    if (changedEntries.length === 0) {
+      setGpBulkOpen(false);
+      return;
+    }
+    setGpBulkSaving(true);
+    try {
+      const res = await apiFetch<{ updated: number }>('/api/workers/bulk-gate-pass', {
+        method: 'POST',
+        body: { entries: changedEntries },
+      });
+      setSuccess(`Updated Gate Pass No & Expiry Date for ${res.updated} worker(s).`);
+      setGpBulkOpen(false);
+      await loadAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to save bulk Gate Pass entries');
+    } finally {
+      setGpBulkSaving(false);
+    }
+  }
+
+  function startInlineWageEdit(w: WorkerRow) {
+    setInlineWageWorkerId(w.id);
+    setInlineWageDraft(String(w.daily_wage ?? 0));
+    setError('');
+  }
+
+  async function saveInlineWage(w: WorkerRow) {
+    const trimmed = inlineWageDraft.trim();
+    const num = Number(trimmed);
+    if (trimmed === '' || !Number.isFinite(num) || num < 0) {
+      setError('Please enter a valid daily wage amount (0 or greater).');
+      return;
+    }
+    const rounded = Math.round(num * 100) / 100;
+    if (rounded === Number(w.daily_wage || 0)) {
+      setInlineWageWorkerId(null);
+      return;
+    }
+    setError('');
+    setInlineWageSaving(true);
+    try {
+      await apiFetch(`/api/workers/${w.id}/daily-wage`, {
+        method: 'PATCH',
+        body: { daily_wage: rounded },
+      });
+      setSuccess(`Updated Daily Wage for ${w.name}: ${formatINR(w.daily_wage)} → ${formatINR(rounded)}.`);
+      setInlineWageWorkerId(null);
+      await loadAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to update daily wage');
+    } finally {
+      setInlineWageSaving(false);
+    }
+  }
+
+  function openBulkWageModal() {
+    const initial: Record<number, string> = {};
+    for (const w of workers) {
+      initial[w.id] = String(w.daily_wage ?? 0);
+    }
+    setWageBulkEdits(initial);
+    setWageBulkSearch('');
+    setWageBulkSkill('ALL');
+    setWageBulkApplyValue('');
+    setWageBulkOpen(true);
+  }
+
+  function getFilteredBulkWageWorkers(): WorkerRow[] {
+    const q = wageBulkSearch.trim().toLowerCase();
+    return workers.filter((w) => {
+      if (wageBulkSkill !== 'ALL') {
+        const sk = (w.skill_category || 'Unskilled').toLowerCase();
+        if (sk !== wageBulkSkill.toLowerCase()) return false;
+      }
+      if (!q) return true;
+      return (
+        w.name.toLowerCase().includes(q) ||
+        (w.staff_code || '').toLowerCase().includes(q) ||
+        (w.designation || '').toLowerCase().includes(q) ||
+        (w.work_order_number || '').toLowerCase().includes(q)
+      );
+    });
+  }
+
+  function applyWageToFilteredWorkers() {
+    const trimmed = wageBulkApplyValue.trim();
+    const num = Number(trimmed);
+    if (trimmed === '' || !Number.isFinite(num) || num < 0) {
+      setError('Enter a valid daily wage amount to apply.');
+      return;
+    }
+    const targetIds = getFilteredBulkWageWorkers().map((w) => w.id);
+    if (targetIds.length === 0) return;
+    const roundedStr = String(Math.round(num * 100) / 100);
+    setWageBulkEdits((prev) => {
+      const next = { ...prev };
+      for (const id of targetIds) next[id] = roundedStr;
+      return next;
+    });
+    setError('');
+  }
+
+  async function handleSaveBulkDailyWages() {
+    setError('');
+    const changedEntries: Array<{ worker_id: number; daily_wage: number }> = [];
+    for (const w of workers) {
+      const raw = wageBulkEdits[w.id];
+      if (raw === undefined) continue;
+      const trimmed = raw.trim();
+      const num = Number(trimmed);
+      if (trimmed === '' || !Number.isFinite(num) || num < 0) {
+        setError(`Invalid daily wage for ${w.name}. Please enter 0 or greater.`);
+        return;
+      }
+      const rounded = Math.round(num * 100) / 100;
+      if (rounded !== Number(w.daily_wage || 0)) {
+        changedEntries.push({ worker_id: w.id, daily_wage: rounded });
+      }
+    }
+    if (changedEntries.length === 0) {
+      setWageBulkOpen(false);
+      return;
+    }
+    setWageBulkSaving(true);
+    try {
+      const res = await apiFetch<{ updated: number }>('/api/workers/bulk-daily-wage', {
+        method: 'POST',
+        body: { entries: changedEntries },
+      });
+      setSuccess(`Updated Daily Wages for ${res.updated} worker(s).`);
+      setWageBulkOpen(false);
+      await loadAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to save daily wage updates');
+    } finally {
+      setWageBulkSaving(false);
+    }
   }
 
   async function handleBulkPreviewFile(e: React.ChangeEvent<HTMLInputElement>) {
@@ -964,6 +1219,9 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
               'emergency_contact',
               'address',
               'dob',
+              'gate_pass_number',
+              'gate_pass_company',
+              'gate_pass_expiry',
             ]
           )
         : [];
@@ -1100,6 +1358,9 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                     'UAN',
                     'ESIC IP',
                     'PAN',
+                    'Gate Pass No',
+                    'Gate Pass Expiry',
+                    'Gate Pass Status',
                     'Status',
                   ],
                   rows: workers.map((w) => [
@@ -1116,18 +1377,21 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                     w.uan_number || '',
                     w.esic_ip_number || '',
                     w.pan_number || '',
+                    w.gate_pass_number || '',
+                    w.gate_pass_expiry || '',
+                    w.gate_pass_status || '',
                     w.is_active ? 'Active' : 'Inactive',
                   ]),
-                  pdfColumns: ['Worker ID', 'Name', 'Designation', 'Skill', 'Mobile', 'Location', 'Daily Wage', 'UAN', 'Status'],
+                  pdfColumns: ['Worker ID', 'Name', 'Designation', 'Mobile', 'Location', 'Gate Pass No', 'GP Expiry', 'Daily Wage', 'Status'],
                   pdfRows: workers.map((w) => [
                     w.staff_code || `W-${w.id}`,
                     w.name,
                     w.designation || w.work_type,
-                    w.skill_category || 'Unskilled',
                     w.mobile,
                     w.location_name,
+                    w.gate_pass_number || '—',
+                    w.gate_pass_expiry || '—',
                     formatINRPlain(w.daily_wage),
-                    w.uan_number || '—',
                     w.is_active ? 'Active' : 'Inactive',
                   ]),
                 })
@@ -1189,6 +1453,26 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
             )}
             <button
               type="button"
+              onClick={openBulkGatePassModal}
+              className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors"
+              title="Enter or update Gate Pass No & Expiry Date for any/all workers in one place"
+            >
+              <IdCard className="w-4 h-4 text-[#0B4EA2]" />
+              Gate Pass Entry
+            </button>
+            {canEditWorkers && (
+              <button
+                type="button"
+                onClick={openBulkWageModal}
+                className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors"
+                title="Edit daily wage rates for individual workers or apply rates by skill category in bulk"
+              >
+                <IndianRupee className="w-4 h-4 text-emerald-700" />
+                Edit Daily Wages
+              </button>
+            )}
+            <button
+              type="button"
               onClick={() => {
                 setAiPreselectedWorker(null);
                 setAiDocOpen(true);
@@ -1226,6 +1510,7 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                 <th className="py-3 px-4">Worker ID &amp; Worker</th>
                 <th className="py-3 px-4">Mobile</th>
                 <th className="py-3 px-4">Location &amp; WO</th>
+                <th className="py-3 px-4">Gate Pass &amp; Expiry</th>
                 <th className="py-3 px-4">Aadhaar Verification</th>
                 <th className="py-3 px-4">KYC &amp; Statutory (UAN/ESIC)</th>
                 <th className="py-3 px-4 text-right">Daily Wage</th>
@@ -1234,7 +1519,15 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
-              {workers.map((w) => (
+              {workers.map((w) => {
+                const todayIso = TODAY_ISO();
+                const gpExpired = Boolean(w.gate_pass_expiry && w.gate_pass_expiry < todayIso);
+                const gpSoon = Boolean(
+                  w.gate_pass_expiry &&
+                    !gpExpired &&
+                    new Date(w.gate_pass_expiry).getTime() - new Date(todayIso).getTime() <= 30 * 86400000
+                );
+                return (
                 <tr key={w.id} className="hover:bg-slate-50/80">
                   <td className="py-3 px-4">
                     <div className="flex items-center gap-2">
@@ -1256,6 +1549,34 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                     {w.work_order_number && <div className="text-slate-500 font-mono">{w.work_order_number}</div>}
                   </td>
                   <td className="py-3 px-4 text-xs">
+                    <div className="font-mono font-medium text-slate-900">
+                      {w.gate_pass_number || <span className="text-slate-400 font-sans">Not set</span>}
+                    </div>
+                    <div
+                      className={`font-mono text-[11px] mt-0.5 ${
+                        gpExpired
+                          ? 'text-red-700 font-semibold'
+                          : gpSoon
+                          ? 'text-amber-700 font-semibold'
+                          : w.gate_pass_expiry
+                          ? 'text-emerald-700'
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      {w.gate_pass_expiry
+                        ? `Exp: ${w.gate_pass_expiry}${gpExpired ? ' (Expired)' : gpSoon ? ' (Expiring)' : ''}`
+                        : 'Expiry not set'}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openGatePassQuick(w)}
+                      className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-[#0B4EA2] hover:underline"
+                    >
+                      <IdCard className="w-3 h-3" />
+                      {w.gate_pass_number || w.gate_pass_expiry ? 'Update GP' : 'Add Gate Pass'}
+                    </button>
+                  </td>
+                  <td className="py-3 px-4 text-xs">
                     <div className="font-mono text-slate-700">
                       {w.aadhaar_masked || 'Aadhaar not set'} ({w.aadhaar_status || 'Pending'})
                     </div>
@@ -1271,8 +1592,61 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                       {w.pmjjby_enrolled ? 'PMJJBY ✓' : 'PMJJBY —'} · {w.pmsby_enrolled ? 'PMSBY ✓' : 'PMSBY —'}
                     </div>
                   </td>
-                  <td className="py-3 px-4 text-right font-mono tabular-nums font-medium">
-                    {formatINR(w.daily_wage)}
+                  <td className="py-3 px-4 text-right font-mono tabular-nums font-medium whitespace-nowrap">
+                    {inlineWageWorkerId === w.id ? (
+                      <div className="inline-flex items-center justify-end gap-1">
+                        <span className="text-xs text-slate-500">₹</span>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={inlineWageDraft}
+                          onChange={(e) => setInlineWageDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void saveInlineWage(w);
+                            } else if (e.key === 'Escape') {
+                              setInlineWageWorkerId(null);
+                            }
+                          }}
+                          autoFocus
+                          disabled={inlineWageSaving}
+                          className="w-24 px-2 py-1 text-right text-xs font-mono border border-[#0B4EA2] rounded focus:outline-none focus:ring-1 focus:ring-[#0B4EA2]"
+                          aria-label={`Daily wage for ${w.name}`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void saveInlineWage(w)}
+                          disabled={inlineWageSaving}
+                          className="p-1 text-white bg-emerald-600 hover:bg-emerald-700 rounded disabled:opacity-50"
+                          title="Save Daily Wage (Enter)"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setInlineWageWorkerId(null)}
+                          disabled={inlineWageSaving}
+                          className="p-1 text-slate-600 hover:bg-slate-200 rounded"
+                          title="Cancel (Esc)"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ) : canEditWorkers ? (
+                      <button
+                        type="button"
+                        onClick={() => startInlineWageEdit(w)}
+                        className="inline-flex items-center justify-end gap-1.5 text-slate-900 hover:text-[#0B4EA2] group"
+                        title="Click to edit daily wage directly"
+                      >
+                        <span>{formatINR(w.daily_wage)}</span>
+                        <Pencil className="w-3 h-3 text-slate-400 group-hover:text-[#0B4EA2]" />
+                      </button>
+                    ) : (
+                      formatINR(w.daily_wage)
+                    )}
                   </td>
                   <td className="py-3 px-4">
                     <StatusText status={w.is_active ? 'Active' : 'Inactive'} />
@@ -1346,7 +1720,8 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -1795,6 +2170,72 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
             </div>
           </div>
 
+          {/* Gate Pass Number & Expiry Date Section */}
+          <div className="p-3.5 bg-blue-50/40 border border-blue-200/80 rounded-md space-y-3">
+            <div className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+              <IdCard className="w-3.5 h-3.5 text-[#0B4EA2]" />
+              Gate Pass Number &amp; Expiry Details
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <label className={labelCls}>Gate Pass No.</label>
+                <input
+                  type="text"
+                  value={form.gate_pass_number}
+                  onChange={(e) => setForm({ ...form, gate_pass_number: e.target.value })}
+                  placeholder="e.g. IOCL-GP-2026-104"
+                  className={`${inputCls} font-mono`}
+                />
+              </div>
+              <div>
+                <label className={labelCls}>Gate Pass Expiry Date</label>
+                <input
+                  type="date"
+                  value={form.gate_pass_expiry}
+                  onChange={(e) => {
+                    const nextExp = e.target.value;
+                    const autoStat = nextExp
+                      ? nextExp < TODAY_ISO()
+                        ? 'Expired'
+                        : 'Valid'
+                      : form.gate_pass_number
+                      ? 'Valid'
+                      : 'Pending';
+                    setForm({
+                      ...form,
+                      gate_pass_expiry: nextExp,
+                      gate_pass_status: form.gate_pass_status === 'Rejected' ? 'Rejected' : autoStat,
+                    });
+                  }}
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label className={labelCls}>Issuing Company / Plant</label>
+                <input
+                  type="text"
+                  value={form.gate_pass_company}
+                  onChange={(e) => setForm({ ...form, gate_pass_company: e.target.value })}
+                  placeholder="e.g. IOCL / Refinery"
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label className={labelCls}>Gate Pass Status</label>
+                <select
+                  value={form.gate_pass_status}
+                  onChange={(e) => setForm({ ...form, gate_pass_status: e.target.value })}
+                  className={inputCls}
+                >
+                  <option value="Pending">Pending</option>
+                  <option value="Valid">Valid</option>
+                  <option value="Expired">Expired</option>
+                  <option value="Rejected">Rejected</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
           {editing && (
             isAdmin ? (
               <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
@@ -1925,6 +2366,374 @@ export function ManpowerModule({ user }: { user: AuthUser }) {
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Quick Single-Worker Gate Pass & Expiry Modal */}
+      <Modal
+        open={Boolean(gpQuickTarget)}
+        title={`Gate Pass Details — ${gpQuickTarget?.name || ''} (${gpQuickTarget?.staff_code || `W-${gpQuickTarget?.id}`})`}
+        onClose={() => setGpQuickTarget(null)}
+        maxWidth="max-w-lg"
+      >
+        <form onSubmit={handleSaveGatePassQuick} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className={labelCls}>Gate Pass Number</label>
+              <input
+                type="text"
+                value={gpQuickForm.gate_pass_number}
+                onChange={(e) => setGpQuickForm({ ...gpQuickForm, gate_pass_number: e.target.value })}
+                placeholder="e.g. GP-2026-104"
+                className={`${inputCls} font-mono`}
+                autoFocus
+              />
+            </div>
+            <div>
+              <label className={labelCls}>Gate Pass Expiry Date</label>
+              <input
+                type="date"
+                value={gpQuickForm.gate_pass_expiry}
+                onChange={(e) => {
+                  const nextExp = e.target.value;
+                  const autoStat = nextExp
+                    ? nextExp < TODAY_ISO()
+                      ? 'Expired'
+                      : 'Valid'
+                    : gpQuickForm.gate_pass_number
+                    ? 'Valid'
+                    : 'Pending';
+                  setGpQuickForm({
+                    ...gpQuickForm,
+                    gate_pass_expiry: nextExp,
+                    gate_pass_status: gpQuickForm.gate_pass_status === 'Rejected' ? 'Rejected' : autoStat,
+                  });
+                }}
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className={labelCls}>Issuing Company / Plant</label>
+              <input
+                type="text"
+                value={gpQuickForm.gate_pass_company}
+                onChange={(e) => setGpQuickForm({ ...gpQuickForm, gate_pass_company: e.target.value })}
+                placeholder="e.g. IOCL"
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className={labelCls}>Gate Pass Status</label>
+              <select
+                value={gpQuickForm.gate_pass_status}
+                onChange={(e) => setGpQuickForm({ ...gpQuickForm, gate_pass_status: e.target.value })}
+                className={inputCls}
+              >
+                <option value="Pending">Pending</option>
+                <option value="Valid">Valid</option>
+                <option value="Expired">Expired</option>
+                <option value="Rejected">Rejected</option>
+              </select>
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
+            <button type="button" onClick={() => setGpQuickTarget(null)} className={secondaryBtnCls}>
+              Cancel
+            </button>
+            <button type="submit" disabled={gpQuickSaving} className={primaryBtnCls}>
+              <Check className="w-4 h-4" />
+              {gpQuickSaving ? 'Saving...' : 'Save Gate Pass'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* All Workers Bulk Gate Pass No & Expiry Date Entry Modal */}
+      <Modal
+        open={gpBulkOpen}
+        title="Gate Pass No. & Expiry Date Entry (All Workers)"
+        subtitle="Enter or update Gate Pass Number, Expiry Date, and Issuing Company for any worker in one table and save all changes together."
+        onClose={() => setGpBulkOpen(false)}
+        maxWidth="max-w-5xl"
+      >
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <input
+              type="text"
+              value={gpBulkSearch}
+              onChange={(e) => setGpBulkSearch(e.target.value)}
+              placeholder="Search worker name, ID, location, or gate pass no..."
+              className={`${inputCls} max-w-sm`}
+            />
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={gpBulkOnlyMissing}
+                onChange={(e) => setGpBulkOnlyMissing(e.target.checked)}
+                className="rounded border-slate-300"
+              />
+              Show only missing / expired gate passes
+            </label>
+          </div>
+
+          <div className="border border-slate-200 rounded-md overflow-x-auto max-h-[55vh] overflow-y-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-600 z-10">
+                <tr>
+                  <th className="py-2.5 px-3">Worker ID &amp; Name</th>
+                  <th className="py-2.5 px-3">Site / Work Order</th>
+                  <th className="py-2.5 px-3">Gate Pass No.</th>
+                  <th className="py-2.5 px-3">Expiry Date</th>
+                  <th className="py-2.5 px-3">Issuing Company</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {workers
+                  .filter((w) => {
+                    const q = gpBulkSearch.trim().toLowerCase();
+                    if (q) {
+                      const hay = `${w.staff_code || ''} ${w.name} ${w.location_name} ${w.work_order_number || ''} ${w.gate_pass_number || ''}`.toLowerCase();
+                      if (!hay.includes(q)) return false;
+                    }
+                    if (gpBulkOnlyMissing) {
+                      const cur = gpBulkEdits[w.id];
+                      const hasNo = Boolean((cur?.gate_pass_number || '').trim());
+                      const exp = (cur?.gate_pass_expiry || '').trim();
+                      const isExpired = Boolean(exp && exp < TODAY_ISO());
+                      if (hasNo && exp && !isExpired) return false;
+                    }
+                    return true;
+                  })
+                  .map((w) => {
+                    const rowVal = gpBulkEdits[w.id] || {
+                      gate_pass_number: w.gate_pass_number || '',
+                      gate_pass_expiry: w.gate_pass_expiry || '',
+                      gate_pass_company: w.gate_pass_company || '',
+                    };
+                    return (
+                      <tr key={w.id} className="hover:bg-slate-50/70">
+                        <td className="py-2 px-3">
+                          <div className="font-medium text-slate-900">
+                            {w.staff_code ? <span className="font-mono text-[#0B4EA2] mr-1.5">{w.staff_code}</span> : null}
+                            {w.name}
+                          </div>
+                          <div className="text-[11px] text-slate-500">{w.mobile}</div>
+                        </td>
+                        <td className="py-2 px-3 text-slate-600">
+                          <div>{w.location_name}</div>
+                          {w.work_order_number && <div className="font-mono text-[11px] text-slate-500">{w.work_order_number}</div>}
+                        </td>
+                        <td className="py-2 px-3">
+                          <input
+                            type="text"
+                            value={rowVal.gate_pass_number}
+                            onChange={(e) =>
+                              setGpBulkEdits((prev) => ({
+                                ...prev,
+                                [w.id]: { ...rowVal, gate_pass_number: e.target.value },
+                              }))
+                            }
+                            placeholder="Enter Gate Pass No."
+                            className="w-full min-w-[140px] px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded focus:outline-none focus:border-[#0B4EA2]"
+                          />
+                        </td>
+                        <td className="py-2 px-3">
+                          <input
+                            type="date"
+                            value={rowVal.gate_pass_expiry}
+                            onChange={(e) =>
+                              setGpBulkEdits((prev) => ({
+                                ...prev,
+                                [w.id]: { ...rowVal, gate_pass_expiry: e.target.value },
+                              }))
+                            }
+                            className="w-full min-w-[135px] px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded focus:outline-none focus:border-[#0B4EA2]"
+                          />
+                        </td>
+                        <td className="py-2 px-3">
+                          <input
+                            type="text"
+                            value={rowVal.gate_pass_company}
+                            onChange={(e) =>
+                              setGpBulkEdits((prev) => ({
+                                ...prev,
+                                [w.id]: { ...rowVal, gate_pass_company: e.target.value },
+                              }))
+                            }
+                            placeholder="Company / Plant"
+                            className="w-full min-w-[125px] px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0B4EA2]"
+                          />
+                        </td>
+                      </tr>
+                    );
+                  })}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
+            <button type="button" onClick={() => setGpBulkOpen(false)} className={secondaryBtnCls}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleSaveBulkGatePass}
+              disabled={gpBulkSaving}
+              className={primaryBtnCls}
+            >
+              <Check className="w-4 h-4" />
+              {gpBulkSaving ? 'Saving All...' : 'Save Gate Pass Changes'}
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Bulk Daily Wages Edit Modal */}
+      <Modal
+        open={wageBulkOpen}
+        title="Edit Worker Daily Wages"
+        subtitle="Update individual daily wage rates or filter by skill category (Skilled, Semi-Skilled, Unskilled) to apply a new rate across multiple workers at once."
+        onClose={() => setWageBulkOpen(false)}
+        maxWidth="max-w-4xl"
+      >
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-end gap-3 bg-slate-50 border border-slate-200 rounded-md p-3.5">
+            <div className="flex-1 min-w-[180px]">
+              <label className={labelCls}>Search Worker / ID / WO</label>
+              <input
+                type="text"
+                value={wageBulkSearch}
+                onChange={(e) => setWageBulkSearch(e.target.value)}
+                placeholder="Type name, ID, designation..."
+                className={inputCls}
+              />
+            </div>
+            <div className="w-40">
+              <label className={labelCls}>Skill Category</label>
+              <select
+                value={wageBulkSkill}
+                onChange={(e) => setWageBulkSkill(e.target.value)}
+                className={inputCls}
+              >
+                <option value="ALL">All Categories</option>
+                <option value="Highly Skilled">Highly Skilled</option>
+                <option value="Skilled">Skilled</option>
+                <option value="Semi-Skilled">Semi-Skilled</option>
+                <option value="Unskilled">Unskilled</option>
+              </select>
+            </div>
+            <div className="flex items-end gap-2">
+              <div className="w-36">
+                <label className={labelCls}>Apply Rate (₹/day)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={wageBulkApplyValue}
+                  onChange={(e) => setWageBulkApplyValue(e.target.value)}
+                  placeholder="e.g. 794"
+                  className={inputCls}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={applyWageToFilteredWorkers}
+                className={secondaryBtnCls}
+                title="Set this daily wage for all currently filtered workers"
+              >
+                Apply to Listed
+              </button>
+            </div>
+          </div>
+
+          <div className="border border-slate-200 rounded-md overflow-hidden max-h-[55vh] overflow-y-auto">
+            <table className="w-full text-left text-xs border-collapse">
+              <thead className="bg-slate-50 border-b border-slate-200 sticky top-0 text-slate-600 font-semibold">
+                <tr>
+                  <th className="py-2.5 px-3">Worker ID &amp; Name</th>
+                  <th className="py-2.5 px-3">Skill / Trade</th>
+                  <th className="py-2.5 px-3">Work Order</th>
+                  <th className="py-2.5 px-3 text-right">Current Wage</th>
+                  <th className="py-2.5 px-3 text-right">New Daily Wage (₹)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {getFilteredBulkWageWorkers().map((w) => {
+                  const val = wageBulkEdits[w.id] ?? String(w.daily_wage ?? 0);
+                  const parsed = Number(val);
+                  const isChanged = val.trim() !== '' && Number.isFinite(parsed) && Math.round(parsed * 100) / 100 !== Number(w.daily_wage || 0);
+                  return (
+                    <tr key={w.id} className={isChanged ? 'bg-emerald-50/60' : 'hover:bg-slate-50'}>
+                      <td className="py-2 px-3">
+                        <div className="font-medium text-slate-900">
+                          {w.staff_code ? <span className="font-mono text-[#0B4EA2] mr-1.5">{w.staff_code}</span> : null}
+                          {w.name}
+                        </div>
+                      </td>
+                      <td className="py-2 px-3 text-slate-600">
+                        {w.skill_category || 'Unskilled'}
+                        {w.designation ? ` · ${w.designation}` : ''}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-slate-600">{w.work_order_number || '—'}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-500">
+                        {formatINR(w.daily_wage)}
+                      </td>
+                      <td className="py-2 px-3 text-right">
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={val}
+                          onChange={(e) =>
+                            setWageBulkEdits((prev) => ({
+                              ...prev,
+                              [w.id]: e.target.value,
+                            }))
+                          }
+                          className={`w-28 px-2.5 py-1.5 text-right font-mono text-xs border rounded focus:outline-none focus:border-[#0B4EA2] ${
+                            isChanged ? 'border-emerald-500 bg-white font-semibold text-emerald-900' : 'border-slate-300'
+                          }`}
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
+                {getFilteredBulkWageWorkers().length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="py-6 text-center text-slate-500">
+                      No workers match the selected filter.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200">
+            <span className="text-xs text-slate-600">
+              {workers.filter((w) => {
+                const raw = wageBulkEdits[w.id];
+                if (raw === undefined || raw.trim() === '') return false;
+                const num = Number(raw);
+                return Number.isFinite(num) && Math.round(num * 100) / 100 !== Number(w.daily_wage || 0);
+              }).length}{' '}
+              worker wage(s) modified
+            </span>
+            <div className="flex gap-2">
+              <button type="button" onClick={() => setWageBulkOpen(false)} className={secondaryBtnCls}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSaveBulkDailyWages()}
+                disabled={wageBulkSaving}
+                className={primaryBtnCls}
+              >
+                <Check className="w-4 h-4" />
+                {wageBulkSaving ? 'Saving Wages...' : 'Save Daily Wages'}
+              </button>
+            </div>
+          </div>
+        </div>
       </Modal>
 
       {/* Bulk Worker Master Excel/CSV Import Modal */}

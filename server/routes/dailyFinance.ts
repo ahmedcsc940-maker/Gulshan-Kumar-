@@ -13,6 +13,7 @@ import {
 } from '../auth.ts';
 import { memoryUpload, savePrivateFile } from '../fileStorage.ts';
 import { rememberExpenseOption } from './financeDocs.ts';
+import { enforceNoDuplicateEntity } from '../duplicateGuard.ts';
 
 export const dailyFinanceRouter = Router();
 
@@ -173,19 +174,31 @@ dailyFinanceRouter.post(
     }
 
     const fp = buildCreditFingerprint(cleanDate, numAmount, locId, cleanFrom, cleanCat, cleanRef);
-    if (allow_duplicate !== '1' && allow_duplicate !== true) {
-      const dup = db
-        .prepare(
-          `SELECT id, receipt_number FROM daily_credits
-           WHERE is_deleted = 0 AND status != 'Reversed' AND fingerprint = ? AND fingerprint != ''
-           LIMIT 1`
-        )
-        .get(fp) as { id: number; receipt_number: string } | undefined;
-      if (dup) {
-        res.status(409).json({
-          error: `Possible duplicate credit receipt detected (matches ${dup.receipt_number}). Verify reference number or confirm to save anyway.`,
-          duplicate_receipt: dup.receipt_number,
-        });
+    const dup = db
+      .prepare(
+        `SELECT id, receipt_number, credit_date, amount, received_from FROM daily_credits
+         WHERE is_deleted = 0 AND status != 'Reversed' AND fingerprint = ? AND fingerprint != ''
+         LIMIT 1`
+      )
+      .get(fp) as { id: number; receipt_number: string; credit_date: string; amount: number; received_from: string } | undefined;
+    if (dup) {
+      if (
+        !enforceNoDuplicateEntity(req, res, {
+          entityType: 'Daily Credits',
+          entityLabel: 'Credit Receipt',
+          fieldLabel: 'Credit Entry',
+          attemptedValue: `${cleanFrom} — INR ${numAmount} (${cleanDate})`,
+          matches: [
+            {
+              id: dup.id,
+              label: dup.receipt_number || `Credit #${dup.id}`,
+              details: `${dup.credit_date} · INR ${dup.amount} · ${dup.received_from}`,
+            },
+          ],
+          extraOverrideFlag: allow_duplicate,
+          extraResponseFields: { duplicate_receipt: dup.receipt_number },
+        })
+      ) {
         return;
       }
     }

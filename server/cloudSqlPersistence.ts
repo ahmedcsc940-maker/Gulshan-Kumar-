@@ -32,6 +32,7 @@ const EXTRA_RESTORE_TABLES = [
   'backup_manifest',
   'backup_runs',
   'system_health_events',
+  'dr_offline_drive_config',
   'sessions',
   'android_app_releases',
   'android_assetlinks_config',
@@ -40,6 +41,12 @@ const EXTRA_RESTORE_TABLES = [
 const ALL_SYNC_TABLES = Array.from(new Set([...BACKUP_DATA_TABLES, ...EXTRA_RESTORE_TABLES]));
 
 let hydrationDone = false;
+let hydrationRetryAfterMs = 0;
+let lastHydrationStatus = 'idle';
+let lastHydratedRevision = '';
+let lastHydratedAt = '';
+let lastRestoredTables = 0;
+let lastRestoredFiles = 0;
 let hydrationPromise: Promise<{ status: string; restoredTables: number; restoredFiles: number }> | null = null;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let persistInFlight: Promise<void> | null = null;
@@ -47,6 +54,19 @@ let persistDirty = false;
 let lastActorEmail = 'system';
 let lastSyncedSnapshotSha = '';
 const syncedFileHashes = new Map<string, string>();
+
+export function getHydrationStatus() {
+  const localState = getServerSyncState();
+  return {
+    done: hydrationDone,
+    pending: Boolean(hydrationPromise) || (!hydrationDone && isCloudSqlConfigured()),
+    status: lastHydrationStatus,
+    revision: lastHydratedRevision || localState.revision || '',
+    hydrated_at: lastHydratedAt,
+    restored_tables: lastRestoredTables,
+    restored_files: lastRestoredFiles,
+  };
+}
 
 function sha256Hex(buf: Buffer): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -194,7 +214,7 @@ function applyVerifiedSqliteSnapshotInPlace(
     } finally {
       db.pragma('foreign_keys = ON');
     }
-    checkpointDatabase();
+    checkpointDatabase({ sync: true });
     resetCachedBankKey();
     return restoredTables;
   } finally {
@@ -401,7 +421,7 @@ export async function persistNowToCloudSql(opts?: {
     };
   }
 
-  checkpointDatabase();
+  checkpointDatabase({ sync: true });
   const tmpPath = path.join(
     os.tmpdir(),
     `siteledger-online-snap-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.db`
@@ -562,7 +582,21 @@ export function scheduleCloudSqlPersist(actorEmail?: string): void {
   persistTimer = setTimeout(() => {
     persistTimer = null;
     void flushCloudSqlPersistQueue();
-  }, 450);
+  }, 150);
+}
+
+export async function flushPendingCloudSqlPersistNow(): Promise<void> {
+  if (!isCloudSqlConfigured()) return;
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (persistInFlight) {
+    await persistInFlight.catch(() => {});
+  }
+  if (persistDirty) {
+    await flushCloudSqlPersistQueue().catch(() => {});
+  }
 }
 
 async function flushCloudSqlPersistQueue(): Promise<void> {
@@ -571,7 +605,11 @@ async function flushCloudSqlPersistQueue(): Promise<void> {
 
   persistDirty = false;
   persistInFlight = persistNowToCloudSql({ snapshotType: 'live', actorEmail: lastActorEmail })
-    .then(() => {})
+    .then((res) => {
+      if (res?.revision) {
+        lastHydratedRevision = res.revision;
+      }
+    })
     .catch((err) => {
       console.error('Background permanent sync warning:', err);
     })
@@ -589,113 +627,183 @@ async function flushCloudSqlPersistQueue(): Promise<void> {
  * Lazy once-per-container hydration invoked on the first incoming /api request
  * (strictly adheres to lazy connection pooling — zero startup probes, zero reconnect loops).
  */
-export async function ensureContainerHydratedFromCloudSql(): Promise<{
+export async function ensureContainerHydratedFromCloudSql(options?: {
+  nonBlockingIfLocalAdmin?: boolean;
+}): Promise<{
   status: string;
   restoredTables: number;
   restoredFiles: number;
 }> {
   if (hydrationDone) {
-    return { status: 'ready', restoredTables: 0, restoredFiles: 0 };
+    return {
+      status: lastHydrationStatus || 'ready',
+      restoredTables: lastRestoredTables,
+      restoredFiles: lastRestoredFiles,
+    };
   }
   if (!isCloudSqlConfigured()) {
     hydrationDone = true;
+    lastHydrationStatus = 'unconfigured';
     return { status: 'unconfigured', restoredTables: 0, restoredFiles: 0 };
   }
-  if (hydrationPromise) {
-    return hydrationPromise;
+  if (!hydrationPromise && hydrationRetryAfterMs > 0 && Date.now() < hydrationRetryAfterMs) {
+    return { status: 'retry-backoff', restoredTables: 0, restoredFiles: 0 };
   }
 
-  hydrationPromise = (async () => {
-    try {
-      const stateRows = await pgDb
-        .select()
-        .from(permanentSyncState)
-        .where(eq(permanentSyncState.id, 1))
-        .limit(1);
-
-      const cloudState = stateRows[0];
-
-      // First boot ever on a fresh Cloud SQL instance: seed permanent server from existing local SQLite
-      if (!cloudState || !cloudState.revision) {
-        await persistNowToCloudSql({
-          snapshotType: 'live',
-          label: 'Initial Permanent Server Migration',
-          actorEmail: 'system-initial-migration',
-          forceMirrorRecords: true,
-        });
-        await persistNowToCloudSql({
-          snapshotType: 'backup',
-          label: 'Initial Pre-CloudSQL Verified Backup',
-          actorEmail: 'system-initial-migration',
-        });
-        hydrationDone = true;
-        return { status: 'seeded', restoredTables: 0, restoredFiles: 0 };
-      }
-
-      const localState = getServerSyncState();
-      if (localState.revision === cloudState.revision && localState.source === 'cloudsql') {
-        lastSyncedSnapshotSha = cloudState.liveSha256;
-        hydrationDone = true;
-        return { status: 'up-to-date', restoredTables: 0, restoredFiles: 0 };
-      }
-
-      // Container restarted or spun up fresh -> restore live_primary + uploaded files automatically!
-      const snapRows = await pgDb
-        .select()
-        .from(permanentSnapshots)
-        .where(eq(permanentSnapshots.snapshotKey, LIVE_SNAPSHOT_KEY))
-        .limit(1);
-
-      const snap = snapRows[0];
-      if (!snap || !snap.dbBase64) {
-        await persistNowToCloudSql({
-          snapshotType: 'live',
-          actorEmail: 'system-seed-fallback',
-          forceMirrorRecords: true,
-        });
-        hydrationDone = true;
-        return { status: 'seeded-fallback', restoredTables: 0, restoredFiles: 0 };
-      }
-
-      const buf = Buffer.from(snap.dbBase64, 'base64');
-      const actualSha = sha256Hex(buf);
-      if (actualSha !== snap.sha256) {
-        throw new Error('Permanent server snapshot checksum mismatch');
-      }
-
-      const verified = verifySqliteBuffer(buf);
-      let restoredTables: string[] = [];
+  if (!hydrationPromise) {
+    lastHydrationStatus = 'hydrating';
+    hydrationPromise = (async () => {
       try {
-        restoredTables = applyVerifiedSqliteSnapshotInPlace(verified.tmpPath, {
-          preserveActiveSessions: true,
-        });
-      } finally {
+        const isTransientWakeupErr = (err: unknown): boolean => {
+          const msg = (
+            (err instanceof Error ? err.message : String(err || '')) +
+            ' ' +
+            (err instanceof Error && err.cause instanceof Error ? err.cause.message : '')
+          ).toLowerCase();
+          return (
+            msg.includes('connection terminated') ||
+            msg.includes('connection timeout') ||
+            msg.includes('timeout exceeded') ||
+            msg.includes('etimedout') ||
+            msg.includes('econnreset') ||
+            msg.includes('econnrefused') ||
+            msg.includes('starting up') ||
+            msg.includes('57p03')
+          );
+        };
+
+        let stateRows: Array<typeof permanentSyncState.$inferSelect>;
         try {
-          if (fs.existsSync(verified.tmpPath)) fs.unlinkSync(verified.tmpPath);
-        } catch {
-          // ignore
+          stateRows = await pgDb
+            .select()
+            .from(permanentSyncState)
+            .where(eq(permanentSyncState.id, 1))
+            .limit(1);
+        } catch (firstErr) {
+          if (!isTransientWakeupErr(firstErr)) throw firstErr;
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          stateRows = await pgDb
+            .select()
+            .from(permanentSyncState)
+            .where(eq(permanentSyncState.id, 1))
+            .limit(1);
         }
+
+        const cloudState = stateRows[0];
+
+        // First boot ever on a fresh Cloud SQL instance: seed permanent server from existing local SQLite
+        if (!cloudState || !cloudState.revision) {
+          const seeded = await persistNowToCloudSql({
+            snapshotType: 'live',
+            label: 'Initial Permanent Server Migration',
+            actorEmail: 'system-initial-migration',
+            forceMirrorRecords: true,
+          });
+          await persistNowToCloudSql({
+            snapshotType: 'backup',
+            label: 'Initial Pre-CloudSQL Verified Backup',
+            actorEmail: 'system-initial-migration',
+          });
+          hydrationDone = true;
+          hydrationRetryAfterMs = 0;
+          lastHydrationStatus = 'seeded';
+          lastHydratedRevision = seeded.revision;
+          lastHydratedAt = new Date().toISOString();
+          return { status: 'seeded', restoredTables: 0, restoredFiles: 0 };
+        }
+
+        const localState = getServerSyncState();
+        if (localState.revision === cloudState.revision && localState.source === 'cloudsql') {
+          lastSyncedSnapshotSha = cloudState.liveSha256;
+          hydrationDone = true;
+          hydrationRetryAfterMs = 0;
+          lastHydrationStatus = 'up-to-date';
+          lastHydratedRevision = cloudState.revision;
+          lastHydratedAt = new Date().toISOString();
+          return { status: 'up-to-date', restoredTables: 0, restoredFiles: 0 };
+        }
+
+        // Container restarted or spun up fresh -> restore live_primary + uploaded files automatically!
+        const snapRows = await pgDb
+          .select()
+          .from(permanentSnapshots)
+          .where(eq(permanentSnapshots.snapshotKey, LIVE_SNAPSHOT_KEY))
+          .limit(1);
+
+        const snap = snapRows[0];
+        if (!snap || !snap.dbBase64) {
+          const seeded = await persistNowToCloudSql({
+            snapshotType: 'live',
+            actorEmail: 'system-seed-fallback',
+            forceMirrorRecords: true,
+          });
+          hydrationDone = true;
+          hydrationRetryAfterMs = 0;
+          lastHydrationStatus = 'seeded-fallback';
+          lastHydratedRevision = seeded.revision;
+          lastHydratedAt = new Date().toISOString();
+          return { status: 'seeded-fallback', restoredTables: 0, restoredFiles: 0 };
+        }
+
+        const buf = Buffer.from(snap.dbBase64, 'base64');
+        const actualSha = sha256Hex(buf);
+        if (actualSha !== snap.sha256) {
+          throw new Error('Permanent server snapshot checksum mismatch');
+        }
+
+        const verified = verifySqliteBuffer(buf);
+        let restoredTables: string[] = [];
+        try {
+          restoredTables = applyVerifiedSqliteSnapshotInPlace(verified.tmpPath, {
+            preserveActiveSessions: true,
+          });
+        } finally {
+          try {
+            if (fs.existsSync(verified.tmpPath)) fs.unlinkSync(verified.tmpPath);
+          } catch {
+            // ignore
+          }
+        }
+
+        const restoredFiles = await restoreMissingFilesFromCloudSql();
+        lastSyncedSnapshotSha = snap.sha256;
+        setServerSyncState(cloudState.revision, 'cloudsql');
+        hydrationDone = true;
+        hydrationRetryAfterMs = 0;
+        lastHydrationStatus = 'restored';
+        lastHydratedRevision = cloudState.revision;
+        lastHydratedAt = new Date().toISOString();
+        lastRestoredTables = restoredTables.length;
+        lastRestoredFiles = restoredFiles;
+
+        return {
+          status: 'restored',
+          restoredTables: restoredTables.length,
+          restoredFiles,
+        };
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error || '');
+        const causeMsg = error instanceof Error && error.cause instanceof Error ? error.cause.message : '';
+        const combined = `${errMsg} ${causeMsg}`.toLowerCase();
+        const isTransient =
+          combined.includes('connection terminated') ||
+          combined.includes('connection timeout') ||
+          combined.includes('timeout exceeded') ||
+          combined.includes('starting up');
+        if (isTransient) {
+          console.warn('Permanent server cold wake-up still in progress; scheduling hydration retry in 10s.');
+          hydrationRetryAfterMs = Date.now() + 10000;
+        } else {
+          console.error('Container hydration from permanent server encountered an error (will retry automatically):', error);
+          hydrationRetryAfterMs = Date.now() + 5000;
+        }
+        lastHydrationStatus = 'retry-pending';
+        return { status: 'retry-pending', restoredTables: 0, restoredFiles: 0 };
+      } finally {
+        hydrationPromise = null;
       }
-
-      const restoredFiles = await restoreMissingFilesFromCloudSql();
-      lastSyncedSnapshotSha = snap.sha256;
-      setServerSyncState(cloudState.revision, 'cloudsql');
-      hydrationDone = true;
-
-      return {
-        status: 'restored',
-        restoredTables: restoredTables.length,
-        restoredFiles,
-      };
-    } catch (error) {
-      console.error('Container hydration from permanent server encountered an error:', error);
-      // Do not block the app permanently if a transient error occurred on boot
-      hydrationDone = true;
-      return { status: 'fallback-local', restoredTables: 0, restoredFiles: 0 };
-    } finally {
-      hydrationPromise = null;
-    }
-  })();
+    })();
+  }
 
   const hasLocalAdmin = (() => {
     try {
@@ -709,11 +817,14 @@ export async function ensureContainerHydratedFromCloudSql(): Promise<{
   })();
 
   if (hasLocalAdmin) {
-    // Do not stall Admin Login behind a slow cold-start Cloud SQL connection; finish hydration in background if > 350ms
+    // Fast auth endpoints never stall behind Cloud SQL cold-start; hydration finishes in background & UI auto-refreshes
+    if (options?.nonBlockingIfLocalAdmin) {
+      return { status: 'background-hydrating', restoredTables: 0, restoredFiles: 0 };
+    }
     const timeoutResult = new Promise<{ status: string; restoredTables: number; restoredFiles: number }>((resolve) => {
       const t = setTimeout(() => {
         resolve({ status: 'background-hydrating', restoredTables: 0, restoredFiles: 0 });
-      }, 350);
+      }, 250);
       t.unref?.();
     });
     return Promise.race([hydrationPromise, timeoutResult]);

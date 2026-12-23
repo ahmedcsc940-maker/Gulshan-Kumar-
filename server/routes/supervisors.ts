@@ -13,6 +13,7 @@ import {
   type AuthedRequest,
   type SupervisorPermissions,
 } from '../auth.ts';
+import { enforceNoDuplicateEntity, findTableDuplicates } from '../duplicateGuard.ts';
 
 export const supervisorsRouter = Router();
 
@@ -186,6 +187,46 @@ supervisorsRouter.post('/supervisors', requireAuth, requireRole('admin'), (req: 
     }
   }
 
+  const supNameMatches = findTableDuplicates({
+    table: 'supervisor_profiles',
+    column: 'full_name',
+    value: fullName,
+    selectCols: ['supervisor_code', 'mobile', 'employment_status'],
+    formatDetails: (r) => [String(r.supervisor_code || ''), String(r.mobile || ''), String(r.employment_status || '')].filter(Boolean).join(' · '),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Supervisors',
+      entityLabel: 'Supervisor',
+      fieldLabel: 'Full Name',
+      attemptedValue: fullName,
+      matches: supNameMatches,
+    })
+  ) {
+    return;
+  }
+
+  const supMobileMatches = findTableDuplicates({
+    table: 'supervisor_profiles',
+    column: 'mobile',
+    value: mobile,
+    mode: 'phone',
+    selectCols: ['full_name', 'supervisor_code'],
+    formatLabel: (r) => String(r.full_name || r.mobile || `#${r.id}`),
+    formatDetails: (r) => [String(r.supervisor_code || ''), String(r.mobile || '')].filter(Boolean).join(' · '),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Supervisors',
+      entityLabel: 'Supervisor',
+      fieldLabel: 'Mobile Number',
+      attemptedValue: mobile,
+      matches: supMobileMatches,
+    })
+  ) {
+    return;
+  }
+
   const supervisorCode = generateNextSupervisorCode();
 
   let createdId: number;
@@ -335,6 +376,50 @@ supervisorsRouter.patch('/supervisors/:id', requireAuth, requireRole('admin'), (
   if (!['Active', 'Inactive', 'On Leave', 'Terminated'].includes(employmentStatus)) {
     res.status(400).json({ error: 'Invalid employment status.' });
     return;
+  }
+
+  const supEditNameMatches = findTableDuplicates({
+    table: 'supervisor_profiles',
+    column: 'full_name',
+    value: fullName,
+    excludeId: id,
+    selectCols: ['supervisor_code', 'mobile'],
+    formatDetails: (r) => [String(r.supervisor_code || ''), String(r.mobile || '')].filter(Boolean).join(' · '),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Supervisors',
+      entityLabel: 'Supervisor',
+      fieldLabel: 'Full Name',
+      attemptedValue: fullName,
+      matches: supEditNameMatches,
+    })
+  ) {
+    return;
+  }
+
+  if (mobile) {
+    const supEditMobileMatches = findTableDuplicates({
+      table: 'supervisor_profiles',
+      column: 'mobile',
+      value: mobile,
+      mode: 'phone',
+      excludeId: id,
+      selectCols: ['full_name', 'supervisor_code'],
+      formatLabel: (r) => String(r.full_name || r.mobile || `#${r.id}`),
+      formatDetails: (r) => [String(r.supervisor_code || ''), String(r.mobile || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Supervisors',
+        entityLabel: 'Supervisor',
+        fieldLabel: 'Mobile Number',
+        attemptedValue: mobile,
+        matches: supEditMobileMatches,
+      })
+    ) {
+      return;
+    }
   }
 
   if (createLogin) {

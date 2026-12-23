@@ -1417,25 +1417,88 @@ const VALID_IOCL_FORMS = [
 ] as const;
 type IoclFormType = (typeof VALID_IOCL_FORMS)[number];
 
+function formatSkillBadge(skillCategory: unknown, designation: unknown, workType: unknown): string {
+  const rawSkill = String(skillCategory || '').trim().toLowerCase();
+  if (rawSkill === 'highly skilled' || rawSkill === 'hsk') return 'HSK';
+  if (rawSkill === 'skilled' || rawSkill === 'sk') return 'SK';
+  if (rawSkill === 'semi-skilled' || rawSkill === 'semi skilled' || rawSkill === 'smsk') return 'SMSK';
+  if (rawSkill === 'unskilled' || rawSkill === 'usk') return 'USK';
+  const des = String(designation || workType || '').trim();
+  if (/semi/i.test(des)) return 'SMSK';
+  if (/highly/i.test(des)) return 'HSK';
+  if (/unskill/i.test(des)) return 'USK';
+  if (/skill/i.test(des)) return 'SK';
+  return des || '—';
+}
+
+function formatWagePeriodHeader(periodMonth: string): { wagePeriodText: string; forMonthText: string } {
+  const m = /^(\d{4})-(\d{2})$/.exec(String(periodMonth || '').trim());
+  if (!m) {
+    return { wagePeriodText: `Monthly ${periodMonth}`, forMonthText: periodMonth };
+  }
+  const year = Number(m[1]);
+  const monthIdx = Number(m[2]); // 1..12
+  const lastDay = new Date(year, monthIdx, 0).getDate();
+  const yy = String(year).slice(-2);
+  const mm = String(monthIdx).padStart(2, '0');
+  const monthAbbr = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'][monthIdx - 1] || mm;
+  return {
+    wagePeriodText: `Monthly 01.${mm}.${yy} to ${String(lastDay).padStart(2, '0')}.${mm}.${year}`,
+    forMonthText: `${monthAbbr}-${year}`,
+  };
+}
+
+function formatDotDate(raw: unknown): string {
+  const s = String(raw || '').trim();
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+  if (iso) return `${iso[3]}.${iso[2]}.${iso[1]}`;
+  return s;
+}
+
 function buildIoclFormData(params: {
   formType: IoclFormType;
   locationId: number;
   contractId: number | null;
   periodMonth: string;
   workerId?: number | null;
+  statutoryAllowancePct?: number;
+  nonStatutoryAllowancePct?: number;
+  pfAdminPct?: number;
+  natureOfJob?: string;
+  capPfWages?: boolean;
 }) {
   const { formType, locationId, contractId, periodMonth, workerId = null } = params;
+  const statutoryAllowancePct = Number.isFinite(params.statutoryAllowancePct) ? Math.max(0, Number(params.statutoryAllowancePct)) : 13.13;
+  const nonStatutoryAllowancePct = Number.isFinite(params.nonStatutoryAllowancePct) ? Math.max(0, Number(params.nonStatutoryAllowancePct)) : 24;
+  const pfAdminPct = Number.isFinite(params.pfAdminPct) ? Math.max(0, Number(params.pfAdminPct)) : 13.61;
+  const natureOfJobOverride = String(params.natureOfJob || '').trim();
+  const capPfWages = Boolean(params.capPfWages);
+
   const loc = db.prepare(`SELECT id, name, address FROM locations WHERE id = ?`).get(locationId) as
     | { id: number; name: string; address: string }
     | undefined;
   const contract = contractId
     ? (db
-        .prepare(`SELECT id, work_order_number, client_name, start_date, end_date FROM contracts WHERE id = ?`)
+        .prepare(`SELECT id, work_order_number, client_name, start_date, end_date, description FROM contracts WHERE id = ?`)
         .get(contractId) as
-        | { id: number; work_order_number: string; client_name: string; start_date: string; end_date: string }
+        | { id: number; work_order_number: string; client_name: string; start_date: string; end_date: string; description?: string }
         | undefined)
     : undefined;
   const cfg = getEffectiveStatutoryConfig(locationId);
+
+  type PayrollRunSummary = {
+    id: number;
+    status: string;
+    total_workers: number;
+    total_gross: number;
+    total_pf_employee: number;
+    total_pf_employer: number;
+    total_esi_employee: number;
+    total_esi_employer: number;
+    total_net_payable: number;
+    payment_date: string;
+    payment_reference: string;
+  };
 
   // Check active approved/paid payroll run for the month
   const payrollRun = db
@@ -1447,36 +1510,39 @@ function buildIoclFormData(params: {
          AND status IN ('Approved', 'Paid')
        ORDER BY id DESC LIMIT 1`
     )
-    .get(locationId, periodMonth, contractId, contractId) as
-    | {
-        id: number;
-        status: string;
-        total_workers: number;
-        total_gross: number;
-        total_pf_employee: number;
-        total_pf_employer: number;
-        total_esi_employee: number;
-        total_esi_employer: number;
-        total_net_payable: number;
-        payment_date: string;
-        payment_reference: string;
-      }
-    | undefined;
+    .get(locationId, periodMonth, contractId, contractId) as PayrollRunSummary | undefined;
 
-  const payrollItemsRaw = payrollRun
+  // Fallback Draft payroll run for Annexure IV preview/export before final approval
+  const fallbackDraftRun: PayrollRunSummary | undefined =
+    !payrollRun && formType === 'Annexure IV'
+      ? (db
+          .prepare(
+            `SELECT * FROM payroll_runs
+             WHERE location_id = ? AND payroll_month = ?
+               AND COALESCE(is_deleted, 0) = 0
+               AND (? IS NULL OR contract_id IS NULL OR contract_id = ?)
+               AND status = 'Draft'
+             ORDER BY id DESC LIMIT 1`
+          )
+          .get(locationId, periodMonth, contractId, contractId) as PayrollRunSummary | undefined)
+      : undefined;
+
+  const activeRunForRows = payrollRun || fallbackDraftRun;
+
+  const payrollItemsRaw = activeRunForRows
     ? (db
         .prepare(
           `SELECT pi.*, w.name as worker_name, w.father_name, w.designation, w.skill_category,
                   w.staff_code, w.mobile, w.date_of_birth, w.address as worker_address,
                   w.work_type, w.joining_date, w.uan_number, w.esic_ip_number, w.pan_number,
                   w.bank_account_number, w.bank_ifsc, w.bank_name, w.gate_pass_number,
-                  w.pmjjby_enrolled, w.pmsby_enrolled
+                  w.pmjjby_enrolled, w.pmsby_enrolled, w.pf_applicable, w.esi_applicable
            FROM payroll_items pi
            JOIN workers w ON w.id = pi.worker_id
            WHERE pi.payroll_run_id = ?
            ORDER BY w.name ASC`
         )
-        .all(payrollRun.id) as Array<Record<string, unknown>>)
+        .all(activeRunForRows.id) as Array<Record<string, unknown>>)
     : [];
 
   const payrollItems = workerId
@@ -1558,6 +1624,8 @@ function buildIoclFormData(params: {
       passed: Boolean(payrollRun && payrollItems.length > 0),
       detail: payrollRun
         ? `Payroll Run #${payrollRun.id} (${payrollRun.status}) with ${payrollItems.length} worker(s)`
+        : fallbackDraftRun
+        ? `Draft Payroll Run #${fallbackDraftRun.id} found (${payrollItems.length} worker(s)) — Approve payroll to confirm`
         : `No Approved/Paid payroll run exists for ${periodMonth} at this site`,
       blocking: true,
     });
@@ -1602,50 +1670,229 @@ function buildIoclFormData(params: {
 
   let columns: string[] = [];
   let rows: Array<Array<string | number>> = [];
+  let annexure4Meta: Record<string, unknown> | undefined;
 
   if (formType === 'Annexure IV') {
+    const otMult = Number(cfg.overtime_multiplier) || 2.0;
+    const pfEmpRate = Number(cfg.pf_employee_rate) || 12.0;
+    const esiEmpRate = Number(cfg.esi_employee_rate) || 0.75;
+    const esiEmprRate = Number(cfg.esi_employer_rate) || 3.25;
+    const pfWageCeiling = Number(cfg.pf_wage_ceiling) || 15000;
+    const esiWageCeiling = Number(cfg.esi_wage_ceiling) || 21000;
+
+    // If neither Approved nor Draft payroll exists yet, derive draft rows from Attendance for this site/month
+    let sourceRows: Array<Record<string, unknown>> = payrollItems;
+    let dataSourceMode: 'approved_payroll' | 'draft_payroll' | 'attendance_draft' = payrollRun
+      ? 'approved_payroll'
+      : fallbackDraftRun
+      ? 'draft_payroll'
+      : 'attendance_draft';
+
+    if (sourceRows.length === 0) {
+      const attParams: unknown[] = [locationId, periodMonth];
+      let conFilter = '';
+      if (contractId) {
+        conFilter = ' AND COALESCE(a.contract_id, w.contract_id) = ?';
+        attParams.push(contractId);
+      }
+      if (workerId) {
+        conFilter += ' AND a.worker_id = ?';
+        attParams.push(workerId);
+      }
+      sourceRows = db
+        .prepare(
+          `SELECT a.worker_id,
+                  w.name as worker_name,
+                  w.designation,
+                  w.skill_category,
+                  w.work_type,
+                  w.daily_wage,
+                  w.uan_number,
+                  w.esic_ip_number,
+                  w.pf_applicable,
+                  w.esi_applicable,
+                  SUM(CASE WHEN a.status = 'Present' THEN 1 WHEN a.status = 'Half-Day' THEN 0.5 ELSE 0 END) as paid_days,
+                  SUM(COALESCE(a.overtime_hours, 0)) as overtime_hours,
+                  0 as allowances,
+                  0 as advance_recovery,
+                  0 as loan_recovery,
+                  0 as ration_deduction,
+                  0 as other_deduction,
+                  '' as remarks
+           FROM attendance a
+           JOIN workers w ON w.id = a.worker_id
+           WHERE a.location_id = ? AND substr(a.attendance_date, 1, 7) = ?
+             AND COALESCE(w.is_deleted, 0) = 0${conFilter}
+           GROUP BY a.worker_id
+           HAVING paid_days > 0 OR overtime_hours > 0
+           ORDER BY w.name ASC`
+        )
+        .all(...attParams) as Array<Record<string, unknown>>;
+    }
+
     columns = [
-      'Sl',
-      'Worker ID',
-      'Worker Name',
-      "Father's Name",
-      'Designation / Skill',
-      'Gate Pass',
-      'UAN',
-      'ESIC IP',
-      'Paid Days',
-      'OT Hrs',
-      'OT Wages (INR)',
-      'Gross (INR)',
-      'PF Emp',
-      'PF Empr',
-      'ESI Emp',
-      'ESI Empr',
-      'Adv/Loan/Ration',
-      'Net Paid (INR)',
-      'Bank A/C / IFSC',
+      'SL NO',
+      'Name',
+      'Designation skill/unskill',
+      'No of Days Payable',
+      'Rate Of Basic Wages',
+      'Basic Wages (Col 4XCol 5)',
+      'Total Overtime Hrs',
+      'Overtime rate of wages',
+      'Total Overtime Wages (Col7 x Col 8)',
+      `Statutory Allowance @${statutoryAllowancePct} % of Col 6`,
+      `Non Statutory Allowance ( ${nonStatutoryAllowancePct} % of wages in col 6)`,
+      'Shift Allowance',
+      'Gross Wages (Col 6+Col 9+Col 10+Col 11+Col 12)',
+      'Wages for PF',
+      `PF Deduction @ ${pfEmpRate} % of wages ;${pfEmpRate} % of Col 14`,
+      `ESIC Deduction @.${String(esiEmpRate).replace(/^0\./, '')} % of wages ; 1.75% of Col 14`,
+      'Final Deduction /Advances if any',
+      'Total Deductions (Col 15+Col 16+Col17)',
+      'Net Wages Payable to Worker(Col13-Col18)',
+      'Signature /Thumb Impression of Worker',
+      `PF/EDLI& other admn charge@${pfAdminPct}% wages in col 14`,
+      `ESIC Contribution @ ${esiEmprRate} % of wages in col 15`,
+      'Remarks',
+      'UAN NO',
     ];
-    rows = payrollItems.map((it, idx) => [
-      idx + 1,
-      String(it.staff_code || `W-${it.worker_id}`),
-      String(it.worker_name || ''),
-      String(it.father_name || '—'),
-      `${String(it.designation || it.work_type || '')}${it.skill_category ? ` (${it.skill_category})` : ''}`,
-      String(it.gate_pass_number || '—'),
-      String(it.uan_number || '—'),
-      String(it.esic_ip_number || '—'),
-      Number(it.paid_days || 0),
-      Number(it.overtime_hours || 0),
-      Number(it.overtime_wages || 0),
-      Number(it.gross_wages || 0),
-      Number(it.pf_employee || 0),
-      Number(it.pf_employer || 0),
-      Number(it.esi_employee || 0),
-      Number(it.esi_employer || 0),
-      Math.round((Number(it.advance_recovery || 0) + Number(it.loan_recovery || 0) + Number(it.ration_deduction || 0)) * 100) / 100,
-      Number(it.net_payable || 0),
-      it.bank_account_number ? `${it.bank_account_number} / ${it.bank_ifsc || ''}` : '—',
-    ]);
+
+    let sumBasic = 0;
+    let sumOtHrs = 0;
+    let sumOtWages = 0;
+    let sumStatAllow = 0;
+    let sumNonStatAllow = 0;
+    let sumShiftAllow = 0;
+    let sumGross = 0;
+    let sumPfWages = 0;
+    let sumPfDed = 0;
+    let sumEsicDed = 0;
+    let sumFinalDed = 0;
+    let sumTotalDed = 0;
+    let sumNetPay = 0;
+    let sumPfAdmin = 0;
+    let sumEsicEmpr = 0;
+
+    rows = sourceRows.map((it, idx) => {
+      const paidDays = Math.round(Number(it.paid_days || 0) * 100) / 100;
+      const basicRate = Math.round(Number(it.daily_wage || 0) * 100) / 100;
+      const basicWages = Math.round(paidDays * basicRate * 100) / 100;
+      const otHrs = Math.round(Number(it.overtime_hours || 0) * 100) / 100;
+      const otRate = basicRate > 0 ? Math.round(((basicRate / 8) * otMult) * 100) / 100 : 0;
+      const otWages = Math.round(otHrs * otRate * 100) / 100;
+      const statAllow = Math.round(basicWages * (statutoryAllowancePct / 100) * 100) / 100;
+      const nonStatAllow = Math.round(basicWages * (nonStatutoryAllowancePct / 100) * 100) / 100;
+      const shiftAllow = Math.round(Number(it.allowances || 0) * 100) / 100;
+      const grossWages = Math.round((basicWages + otWages + statAllow + nonStatAllow + shiftAllow) * 100) / 100;
+
+      const pfApplicable = Number(it.pf_applicable ?? 1) === 1 && cfg.pf_enabled === 1;
+      const pfWages = pfApplicable
+        ? capPfWages && pfWageCeiling > 0
+          ? Math.min(basicWages, pfWageCeiling)
+          : basicWages
+        : 0;
+      const pfDed = pfApplicable ? Math.round(pfWages * (pfEmpRate / 100) * 100) / 100 : 0;
+
+      const esiApplicable =
+        cfg.esi_enabled === 1 &&
+        Number(it.esi_applicable ?? 0) === 1 &&
+        (esiWageCeiling <= 0 || grossWages <= esiWageCeiling);
+      const esicDed = esiApplicable ? Math.round(grossWages * (esiEmpRate / 100) * 100) / 100 : 0;
+      const esicEmpr = esiApplicable ? Math.round(grossWages * (esiEmprRate / 100) * 100) / 100 : 0;
+
+      const finalDed =
+        Math.round(
+          (Number(it.advance_recovery || 0) +
+            Number(it.loan_recovery || 0) +
+            Number(it.ration_deduction || 0) +
+            Number(it.other_deduction || 0)) *
+            100
+        ) / 100;
+      const totalDed = Math.round((pfDed + esicDed + finalDed) * 100) / 100;
+      const netPayable = Math.max(0, Math.round(grossWages - totalDed));
+      const pfAdmin = pfApplicable ? Math.round(pfWages * (pfAdminPct / 100) * 100) / 100 : 0;
+
+      sumBasic += basicWages;
+      sumOtHrs += otHrs;
+      sumOtWages += otWages;
+      sumStatAllow += statAllow;
+      sumNonStatAllow += nonStatAllow;
+      sumShiftAllow += shiftAllow;
+      sumGross += grossWages;
+      sumPfWages += pfWages;
+      sumPfDed += pfDed;
+      sumEsicDed += esicDed;
+      sumFinalDed += finalDed;
+      sumTotalDed += totalDed;
+      sumNetPay += netPayable;
+      sumPfAdmin += pfAdmin;
+      sumEsicEmpr += esicEmpr;
+
+      return [
+        idx + 1,
+        String(it.worker_name || '').toUpperCase(),
+        formatSkillBadge(it.skill_category, it.designation, it.work_type),
+        paidDays,
+        basicRate,
+        basicWages,
+        otHrs,
+        otRate,
+        otWages,
+        statAllow,
+        nonStatAllow,
+        shiftAllow > 0 ? shiftAllow : '',
+        grossWages,
+        pfWages > 0 ? pfWages : '',
+        pfDed > 0 ? pfDed : '',
+        esicDed > 0 ? esicDed : '',
+        finalDed > 0 ? finalDed : '',
+        totalDed > 0 ? totalDed : '',
+        netPayable,
+        '', // Col 20: Signature / Thumb Impression of Worker
+        pfAdmin > 0 ? pfAdmin : '',
+        esicEmpr > 0 ? esicEmpr : '',
+        String(it.remarks || ''),
+        String(it.uan_number || ''),
+      ];
+    });
+
+    const periodFmt = formatWagePeriodHeader(periodMonth);
+    annexure4Meta = {
+      contractorName: cfg.company_name || 'M/s Gulshan Kumar',
+      principalEmployer: contract?.client_name
+        ? `${contract.client_name}${loc?.name ? ` ,${loc.name}` : ''}`
+        : 'IOCL ,Guwahati Refinery',
+      workOrderNo: contract?.work_order_number || '',
+      workOrderDate: formatDotDate(contract?.start_date || ''),
+      natureAndLocationOfWork: String(contract?.description || '').trim() || (loc?.name ? `${loc.name}${loc.address ? ` (${loc.address})` : ''}` : ''),
+      natureOfJob: natureOfJobOverride || 'Civil job',
+      wagePeriodText: periodFmt.wagePeriodText,
+      forMonthText: periodFmt.forMonthText,
+      statutoryAllowancePct,
+      nonStatutoryAllowancePct,
+      pfEmployeePct: pfEmpRate,
+      pfAdminPct,
+      esicEmployeePct: esiEmpRate,
+      esicEmployerPct: esiEmprRate,
+      dataSourceMode,
+      totals: {
+        basicWages: Math.round(sumBasic * 100) / 100,
+        overtimeHours: Math.round(sumOtHrs * 100) / 100,
+        overtimeWages: Math.round(sumOtWages * 100) / 100,
+        statutoryAllowance: Math.round(sumStatAllow * 100) / 100,
+        nonStatutoryAllowance: Math.round(sumNonStatAllow * 100) / 100,
+        shiftAllowance: Math.round(sumShiftAllow * 100) / 100,
+        grossWages: Math.round(sumGross * 100) / 100,
+        wagesForPf: Math.round(sumPfWages * 100) / 100,
+        pfDeduction: Math.round(sumPfDed * 100) / 100,
+        esicDeduction: Math.round(sumEsicDed * 100) / 100,
+        finalDeduction: Math.round(sumFinalDed * 100) / 100,
+        totalDeductions: Math.round(sumTotalDed * 100) / 100,
+        netWagesPayable: Math.round(sumNetPay),
+        pfAdminCharge: Math.round(sumPfAdmin * 100) / 100,
+        esicContribution: Math.round(sumEsicEmpr * 100) / 100,
+      },
+    };
   } else if (formType === 'Form A') {
     // Form A: Employee Master Register (CLRA / Ease of Compliance)
     columns = [
@@ -1936,6 +2183,7 @@ function buildIoclFormData(params: {
     validationPassed,
     columns,
     rows,
+    ...(annexure4Meta ? { annexure4Meta } : {}),
   };
 }
 
@@ -1961,7 +2209,33 @@ payrollIoclRouter.get('/iocl-forms/preview', requireAuth, requireRole('admin', '
     return;
   }
 
-  const data = buildIoclFormData({ formType, locationId, contractId, periodMonth, workerId });
+  const statutoryAllowancePct =
+    req.query.statutory_pct !== undefined && req.query.statutory_pct !== ''
+      ? Number(req.query.statutory_pct)
+      : undefined;
+  const nonStatutoryAllowancePct =
+    req.query.non_statutory_pct !== undefined && req.query.non_statutory_pct !== ''
+      ? Number(req.query.non_statutory_pct)
+      : undefined;
+  const pfAdminPct =
+    req.query.pf_admin_pct !== undefined && req.query.pf_admin_pct !== ''
+      ? Number(req.query.pf_admin_pct)
+      : undefined;
+  const natureOfJob = req.query.nature_of_job ? String(req.query.nature_of_job) : undefined;
+  const capPfWages = String(req.query.cap_pf_wages || '') === '1' || String(req.query.cap_pf_wages || '') === 'true';
+
+  const data = buildIoclFormData({
+    formType,
+    locationId,
+    contractId,
+    periodMonth,
+    workerId,
+    statutoryAllowancePct,
+    nonStatutoryAllowancePct,
+    pfAdminPct,
+    natureOfJob,
+    capPfWages,
+  });
   res.json(data);
 });
 

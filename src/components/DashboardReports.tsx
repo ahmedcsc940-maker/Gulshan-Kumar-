@@ -705,6 +705,11 @@ export function DashboardReports({
             />
           </div>
 
+          {/* Real-Time Punching Records (Auto-Showing Live Stream immediately below KPIs) */}
+          {mode === 'dashboard' && (
+            <TodayPunchingDashboard user={user} onNavigate={onNavigate} />
+          )}
+
           {/* Visible Attendance Approval & Register Action Bar */}
           {mode === 'dashboard' && isAdmin && (
             <div
@@ -842,11 +847,6 @@ export function DashboardReports({
                 tone={k.pendingBankReviewCount > 0 ? 'warning' : 'default'}
               />
             </div>
-          )}
-
-          {/* Today's Punching Dashboard (loads asynchronously after core KPIs paint) */}
-          {mode === 'dashboard' && secondaryReady && (
-            <TodayPunchingDashboard user={user} onNavigate={onNavigate} />
           )}
 
           {/* Material Stock Overview on Main Dashboard (loads asynchronously after core KPIs paint) */}

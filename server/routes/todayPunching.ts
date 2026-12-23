@@ -4,9 +4,20 @@ import {
   getManagerLocationIds,
   getUserWorkOrderIds,
   hasGranularPermission,
+  logActivity,
   requireAuth,
+  requireRole,
+  type AuthUser,
   type AuthedRequest,
 } from '../auth.ts';
+import { scheduleCloudSqlPersist } from '../cloudSqlPersistence.ts';
+import { executeCloudSync } from './biometricAttendance.ts';
+import { subscribePunchingUpdates, type PunchUpdateEvent } from '../punchingEvents.ts';
+import {
+  filterPunchesByCooldown,
+  getPunchCooldownMinutes,
+  parsePunchDateTimeToMs,
+} from '../punchDeduplication.ts';
 
 export const todayPunchingRouter = Router();
 
@@ -130,31 +141,27 @@ interface PersonAccumulator {
   has_actual_punch: boolean;
 }
 
-todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRequest, res: Response) => {
-  try {
-    const user = req.user!;
-    const canView =
-      user.role === 'admin' ||
-      user.role === 'staff' ||
-      hasGranularPermission(user, 'attendance_view') ||
-      hasGranularPermission(user, 'dashboard_view');
+interface TodayPunchingQueryInput {
+  date?: string;
+  location_id?: string | number | null;
+  contract_id?: string | number | null;
+  person_type?: string;
+  shift_id?: string | number | null;
+  search?: string;
+}
 
-    if (!canView) {
-      res.status(403).json({ error: 'You do not have permission to view punching records.' });
-      return;
-    }
+function buildTodayPunchingPayload(user: AuthUser, q: TodayPunchingQueryInput) {
+  const istNow = getCurrentIstDateInfo();
+  const rawDate = String(q.date || '').trim();
+  const selectedDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : istNow.isoDate;
+  const selectedDateDisplay = formatDisplayDate(selectedDate);
+  const isToday = selectedDate === istNow.isoDate;
 
-    const istNow = getCurrentIstDateInfo();
-    const rawDate = String(req.query.date || '').trim();
-    const selectedDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : istNow.isoDate;
-    const selectedDateDisplay = formatDisplayDate(selectedDate);
-    const isToday = selectedDate === istNow.isoDate;
-
-    const filterLocationId = req.query.location_id ? Number(req.query.location_id) : null;
-    const filterContractId = req.query.contract_id ? Number(req.query.contract_id) : null;
-    const filterPersonType = String(req.query.person_type || 'all').trim();
-    const filterShiftId = req.query.shift_id ? Number(req.query.shift_id) : null;
-    const search = String(req.query.search || '').trim().toLowerCase();
+  const filterLocationId = q.location_id ? Number(q.location_id) : null;
+  const filterContractId = q.contract_id ? Number(q.contract_id) : null;
+  const filterPersonType = String(q.person_type || 'all').trim();
+  const filterShiftId = q.shift_id ? Number(q.shift_id) : null;
+  const search = String(q.search || '').trim().toLowerCase();
 
     // Role & location/work-order scope
     const isAdmin = user.role === 'admin';
@@ -645,6 +652,8 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
       return true;
     }
 
+    const cooldownMinutes = getPunchCooldownMinutes();
+
     // Build final consolidated unique-person register & detailed event list
     const registerRows: Array<{
       person_key: string;
@@ -666,6 +675,7 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
       punch_out_date: string | null;
       punch_out_time: string | null;
       punch_count: number;
+      ignored_punch_count: number;
       is_late: boolean | null;
       late_minutes: number | null;
       attendance_status: string;
@@ -674,11 +684,13 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
       all_sources: PunchSourceLabel[];
       has_actual_punch: boolean;
       punch_events: PunchEventDetail[];
+      ignored_punch_events: Array<PunchEventDetail & { diff_minutes: number }>;
     }> = [];
 
     let uniqueWorkersPunched = 0;
     let uniqueStaffPunched = 0;
     let totalPunchEvents = 0;
+    let totalIgnoredRepeatPunches = 0;
     let presentCount = 0;
     let lateCount = 0;
     let explicitAbsentCount = 0;
@@ -691,9 +703,27 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
       // Sort person's punch events chronologically
       p.punch_events.sort((a, b) => a.punch_time.localeCompare(b.punch_time));
 
-      const timedEvents = p.punch_events.filter((e) => Boolean(e.punch_time));
-      const firstEvent = timedEvents[0] || null;
-      const lastEvent = timedEvents.length > 1 ? timedEvents[timedEvents.length - 1] : null;
+      const timedEventsWithMs = p.punch_events
+        .filter((e) => Boolean(e.punch_time))
+        .map((e) => ({
+          event: e,
+          ms: parsePunchDateTimeToMs(e.punch_date || selectedDate, e.punch_time) ?? 0,
+        }))
+        .filter((x) => x.ms > 0);
+
+      const { accepted: acceptedItems, ignored: ignoredItems } = filterPunchesByCooldown(
+        timedEventsWithMs,
+        cooldownMinutes
+      );
+
+      const countedEvents = acceptedItems.map((x) => x.event);
+      const ignoredEvents = ignoredItems.map((x) => ({
+        ...x.item.event,
+        diff_minutes: x.diffMinutes,
+      }));
+
+      const firstEvent = countedEvents[0] || null;
+      const lastEvent = countedEvents.length > 1 ? countedEvents[countedEvents.length - 1] : null;
 
       const punchInTime = firstEvent ? firstEvent.punch_time : null;
       const punchOutTime = lastEvent && lastEvent.punch_time !== punchInTime ? lastEvent.punch_time : null;
@@ -744,7 +774,8 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
         else uniqueWorkersPunched++;
         presentCount++;
         if (isLate) lateCount++;
-        totalPunchEvents += p.punch_events.length;
+        totalPunchEvents += countedEvents.length;
+        totalIgnoredRepeatPunches += ignoredEvents.length;
       } else if (p.attendance_status === 'Present' || p.attendance_status === 'Half-Day') {
         presentCount++;
       } else if (p.attendance_status === 'Absent') {
@@ -772,7 +803,8 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
         punch_in_time: punchInTime,
         punch_out_date: punchOutTime && lastEvent ? formatDisplayDate(lastEvent.punch_date) : null,
         punch_out_time: punchOutTime,
-        punch_count: p.punch_events.length,
+        punch_count: countedEvents.length,
+        ignored_punch_count: ignoredEvents.length,
         is_late: isLate,
         late_minutes: lateMinutes,
         attendance_status: displayStatus,
@@ -780,7 +812,8 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
         punch_source: primarySource,
         all_sources: Array.from(p.sources),
         has_actual_punch: p.has_actual_punch,
-        punch_events: p.punch_events,
+        punch_events: countedEvents,
+        ignored_punch_events: ignoredEvents,
       });
     }
 
@@ -896,7 +929,35 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
       return true;
     });
 
-    res.json({
+    const recentLivePunches = registerRows
+      .filter((row) => row.has_actual_punch && row.punch_events.length > 0)
+      .flatMap((row) =>
+        row.punch_events.map((ev) => ({
+          event_id: ev.event_id,
+          person_key: row.person_key,
+          person_code: row.person_code,
+          person_name: row.person_name,
+          person_type: row.person_type,
+          location_name: row.location_name,
+          work_order_number: row.work_order_number,
+          punch_date: ev.punch_date,
+          punch_date_display: formatDisplayDate(ev.punch_date),
+          punch_time: ev.punch_time,
+          punch_direction: ev.punch_direction || 'PUNCH',
+          punch_source: ev.punch_source,
+          source_detail: ev.source_detail,
+        }))
+      )
+      .sort((a, b) => {
+        const dCmp = b.punch_date.localeCompare(a.punch_date);
+        if (dCmp !== 0) return dCmp;
+        return b.punch_time.localeCompare(a.punch_time);
+      })
+      .slice(0, 15);
+
+    const canAutoFastSync = Boolean(deviceCfg?.corporate_id && deviceCfg?.api_username);
+
+    return {
       ok: true,
       timezone: 'Asia/Kolkata',
       today_ist_iso: istNow.isoDate,
@@ -906,6 +967,7 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
       is_today: isToday,
       generated_at_ist: istNow.timestampIst,
       can_view_mobile: canViewMobile || isSelfWorkerOnly,
+      can_auto_fast_sync: canAutoFastSync,
       sync_status: syncStatus,
       sync_message: syncMessage,
       device_status: {
@@ -928,6 +990,8 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
         unique_staff_punched: uniqueStaffPunched,
         total_unique_persons_punched: uniqueWorkersPunched + uniqueStaffPunched,
         total_punch_events: totalPunchEvents,
+        total_ignored_repeat_punches: totalIgnoredRepeatPunches,
+        punch_cooldown_minutes: cooldownMinutes,
         present_count: hasReliablePresentData ? presentCount : null,
         absent_count: absentCount,
         absent_note: absentNote,
@@ -936,6 +1000,7 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
         last_punch_out_time: latestPunchOut,
         last_data_sync_time: formatUtcOrLocalTimestampToIst(lastDataSyncRaw),
       },
+      recent_live_punches: recentLivePunches,
       register: registerRows,
       filters: {
         locations: scopedLocations,
@@ -948,8 +1013,165 @@ todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRe
           end_time: s.end_time,
         })),
       },
+    };
+}
+
+todayPunchingRouter.get('/dashboard/today-punching', requireAuth, (req: AuthedRequest, res: Response) => {
+  try {
+    const user = req.user!;
+    const canView =
+      user.role === 'admin' ||
+      user.role === 'staff' ||
+      hasGranularPermission(user, 'attendance_view') ||
+      hasGranularPermission(user, 'dashboard_view');
+
+    if (!canView) {
+      res.status(403).json({ error: 'You do not have permission to view punching records.' });
+      return;
+    }
+
+    const payload = buildTodayPunchingPayload(user, {
+      date: typeof req.query.date === 'string' ? req.query.date : undefined,
+      location_id: typeof req.query.location_id === 'string' ? req.query.location_id : null,
+      contract_id: typeof req.query.contract_id === 'string' ? req.query.contract_id : null,
+      person_type: typeof req.query.person_type === 'string' ? req.query.person_type : 'all',
+      shift_id: typeof req.query.shift_id === 'string' ? req.query.shift_id : null,
+      search: typeof req.query.search === 'string' ? req.query.search : '',
     });
+    res.json(payload);
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load Today\'s Punching dashboard.' });
+    res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load Today's Punching dashboard." });
   }
 });
+
+// Real-time Server-Sent Events (SSE) stream for live Dashboard punching notifications
+todayPunchingRouter.get('/dashboard/today-punching/stream', requireAuth, (req: AuthedRequest, res: Response) => {
+  const user = req.user!;
+  const canView =
+    user.role === 'admin' ||
+    user.role === 'staff' ||
+    hasGranularPermission(user, 'attendance_view') ||
+    hasGranularPermission(user, 'dashboard_view');
+
+  if (!canView) {
+    res.status(403).json({ error: 'You do not have permission to view punching records.' });
+    return;
+  }
+
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const istNow = getCurrentIstDateInfo();
+  res.write(
+    `event: connected\ndata: ${JSON.stringify({ ok: true, today_ist_iso: istNow.isoDate, connected_at_ist: istNow.timestampIst })}\n\n`
+  );
+
+  const onPunchUpdate = (ev: PunchUpdateEvent) => {
+    try {
+      res.write(`event: punch_update\ndata: ${JSON.stringify(ev)}\n\n`);
+    } catch {
+      // ignore write failures on closing socket
+    }
+  };
+
+  const unsubscribe = subscribePunchingUpdates(onPunchUpdate);
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': keepalive\n\n');
+    } catch {
+      // ignore heartbeat write failures
+    }
+  }, 25_000);
+  if (typeof heartbeat.unref === 'function') heartbeat.unref();
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    clearInterval(heartbeat);
+    unsubscribe();
+  };
+
+  req.on('close', cleanup);
+  res.on('close', cleanup);
+});
+
+// Single-round-trip Fast Sync for Today's Punching details (Admin only):
+// Pulls latest biometric machine punches for the selected date and immediately returns refreshed dashboard data.
+todayPunchingRouter.post(
+  '/dashboard/today-punching/fast-sync',
+  requireAuth,
+  requireRole('admin'),
+  async (req: AuthedRequest, res: Response) => {
+    const startedMs = Date.now();
+    try {
+      const user = req.user!;
+      const body = (req.body || {}) as Record<string, unknown>;
+      const istNow = getCurrentIstDateInfo();
+      const rawDate = String(body.date || '').trim();
+      const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : istNow.isoDate;
+
+      const syncResult = await executeCloudSync({
+        syncType: 'manual_sync',
+        fromDate: targetDate,
+        toDate: targetDate,
+        postToAttendance: body.post_to_attendance !== false,
+        actorUserId: user.id,
+        actorName: user.full_name,
+      });
+
+      if (syncResult.ok && (Number(syncResult.inserted_punches || 0) > 0 || Number(syncResult.posted_attendance || 0) > 0)) {
+        scheduleCloudSqlPersist(user.email);
+      }
+
+      if (syncResult.ok) {
+        logActivity(
+          user,
+          'BIOMETRIC_FAST_SYNC',
+          'biometric_attendance',
+          syncResult.log_id,
+          JSON.stringify({
+            date: targetDate,
+            inserted_punches: syncResult.inserted_punches,
+            duplicate_punches: syncResult.duplicate_punches,
+            posted_attendance: syncResult.posted_attendance,
+            duration_ms: Date.now() - startedMs,
+          })
+        );
+      }
+
+      const dashboard = buildTodayPunchingPayload(user, {
+        date: targetDate,
+        location_id: body.location_id ? String(body.location_id) : null,
+        contract_id: body.contract_id ? String(body.contract_id) : null,
+        person_type: typeof body.person_type === 'string' ? body.person_type : 'all',
+        shift_id: body.shift_id ? String(body.shift_id) : null,
+        search: typeof body.search === 'string' ? body.search : '',
+      });
+
+      const durationMs = Date.now() - startedMs;
+      res.json({
+        ok: true,
+        sync_ok: syncResult.ok,
+        sync_status: syncResult.status,
+        duration_ms: durationMs,
+        fetched_count: 'fetched_count' in syncResult ? syncResult.fetched_count : 0,
+        inserted_punches: 'inserted_punches' in syncResult ? syncResult.inserted_punches : 0,
+        duplicate_punches: 'duplicate_punches' in syncResult ? syncResult.duplicate_punches : 0,
+        posted_attendance: 'posted_attendance' in syncResult ? syncResult.posted_attendance : 0,
+        sync_message: syncResult.ok
+          ? `Fast sync completed in ${(durationMs / 1000).toFixed(2)}s — ${syncResult.inserted_punches ?? 0} new punch(es), ${syncResult.posted_attendance ?? 0} attendance row(s) updated.`
+          : syncResult.error || 'Punching machine sync did not return new records; showing latest stored punches.',
+        dashboard,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Fast punching sync failed.',
+      });
+    }
+  }
+);

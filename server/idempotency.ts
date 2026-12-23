@@ -22,10 +22,11 @@ export function idempotencyMiddleware(req: AuthedRequest, res: Response, next: N
     return;
   }
 
-  // Skip auth & sync endpoints
+  // Skip auth, sync & DR agent endpoints
   if (
     req.path.startsWith('/auth/') ||
     req.path.startsWith('/sync/') ||
+    req.path.startsWith('/dr/') ||
     req.path.startsWith('/pdf-tools/')
   ) {
     next();

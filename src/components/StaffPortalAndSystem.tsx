@@ -19,6 +19,8 @@ import {
   Check,
   Copy,
   FolderArchive,
+  FolderOpen,
+  ExternalLink,
   CalendarOff,
   Ban,
 } from 'lucide-react';
@@ -57,6 +59,23 @@ import {
 } from '../lib/firebase';
 import { exportPayslipPDF, formatBytes, formatINR, TODAY_ISO } from '../lib/exportUtils';
 import { isValidClientIfsc, lookupIfscClient } from '../lib/ifscLookup';
+import {
+  disconnectPcBackupFolder,
+  downloadWindowsAutoSyncScript,
+  getPcFolderState,
+  initPcFolderBackupState,
+  listPcFolderBackups,
+  pickPcBackupFolder,
+  reauthorizePcBackupFolder,
+  restoreFromPcFolderFile,
+  setPcFolderSettings,
+  subscribePcFolderState,
+  syncBackupToPcFolder,
+  type PcFolderBackupFileItem,
+  type PcFolderBackupState,
+} from '../lib/pcFolderBackup';
+import { WindowsDesktopBridgePanel } from './WindowsDesktopBridgePanel';
+import { DisasterRecoveryPanel } from './DisasterRecoveryPanel';
 import {
   EmptyState,
   FileInputWithRemove,
@@ -2034,6 +2053,14 @@ export function AuditBackupModule() {
   const [cloudRestoreConfirm, setCloudRestoreConfirm] = useState('');
   const [cloudRestoring, setCloudRestoring] = useState(false);
 
+  // PC Hard Disk Permanent Folder Backup & Auto-Save state
+  const [pcFolderState, setPcFolderState] = useState<PcFolderBackupState>(() => getPcFolderState());
+  const [pcFolderFiles, setPcFolderFiles] = useState<PcFolderBackupFileItem[]>([]);
+  const [pcFolderBusy, setPcFolderBusy] = useState(false);
+  const [pcFolderRestoreTarget, setPcFolderRestoreTarget] = useState<PcFolderBackupFileItem | null>(null);
+  const [pcFolderRestoreConfirm, setPcFolderRestoreConfirm] = useState('');
+  const [pcFolderRestoring, setPcFolderRestoring] = useState(false);
+
   // Permanent Server Backup Vault state
   const [serverVaultBackups, setServerVaultBackups] = useState<
     Array<{
@@ -2201,9 +2228,147 @@ export function AuditBackupModule() {
         void refreshCloudBackups();
       }
     });
+    const unsubPc = subscribePcFolderState((st) => {
+      setPcFolderState(st);
+      if (st.linked && st.permissionState === 'granted' && !st.syncing) {
+        void listPcFolderBackups().then(setPcFolderFiles).catch(() => {});
+      } else if (!st.linked) {
+        setPcFolderFiles([]);
+      }
+    });
+    void initPcFolderBackupState().then((st) => {
+      if (st.linked && st.permissionState === 'granted') {
+        void listPcFolderBackups().then(setPcFolderFiles).catch(() => {});
+      }
+    });
     loadAudit();
-    return unsub;
+    return () => {
+      unsub();
+      unsubPc();
+    };
   }, []);
+
+  useEffect(() => {
+    if (pcFolderState.linked && pcFolderState.permissionState === 'granted' && pcFolderState.lastBackupAt) {
+      void listPcFolderBackups().then(setPcFolderFiles).catch(() => {});
+    }
+  }, [pcFolderState.linked, pcFolderState.permissionState, pcFolderState.lastBackupAt]);
+
+  async function refreshPcFolderList() {
+    const list = await listPcFolderBackups().catch(() => []);
+    setPcFolderFiles(list);
+  }
+
+  async function handlePickPcFolder() {
+    setError('');
+    setSuccess('');
+    setPcFolderBusy(true);
+    try {
+      const next = await pickPcBackupFolder();
+      await refreshPcFolderList();
+      setSuccess(
+        `Hard Disk folder "${next.folderName}" is now permanently linked with Auto-Save enabled (${next.lastRecordCount} records & uploaded documents saved).`
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Unable to link PC Hard Disk folder');
+    } finally {
+      setPcFolderBusy(false);
+    }
+  }
+
+  async function handleReauthorizePcFolder() {
+    setError('');
+    setSuccess('');
+    setPcFolderBusy(true);
+    try {
+      const next = await reauthorizePcBackupFolder();
+      await refreshPcFolderList();
+      if (next.permissionState === 'granted') {
+        setSuccess(`Hard Disk Auto-Save resumed cleanly for "${next.folderName}".`);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Folder re-authorization failed');
+    } finally {
+      setPcFolderBusy(false);
+    }
+  }
+
+  async function handleSyncPcFolderNow() {
+    setError('');
+    setSuccess('');
+    setPcFolderBusy(true);
+    try {
+      const res = await syncBackupToPcFolder({
+        silent: false,
+        createFreshDbBackup: true,
+        includeDocuments: pcFolderState.includeDocuments,
+      });
+      await refreshPcFolderList();
+      if (res.ok) {
+        setSuccess(
+          `Saved live SQLite (.db), JSON snapshot (${res.recordCount} records), and ${res.documentsSynced} uploaded document(s) to "${pcFolderState.folderName}".`
+        );
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Hard disk backup sync failed');
+    } finally {
+      setPcFolderBusy(false);
+    }
+  }
+
+  async function handleDisconnectPcFolder() {
+    await disconnectPcBackupFolder();
+    setPcFolderFiles([]);
+    setSuccess('Unlinked PC Hard Disk folder (existing files stored on your hard disk were NOT deleted).');
+  }
+
+  async function handleDownloadLiveDbDirect() {
+    setError('');
+    try {
+      const token = getAuthToken();
+      const res = await fetch('/api/admin/backups/live-db-snapshot', {
+        credentials: 'include',
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error((j as { error?: string }).error || `Download failed (HTTP ${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `GK_CMS_Live_Database_${new Date().toISOString().slice(0, 10)}.db`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      setSuccess('Downloaded live verified SQLite (.db) backup file to your PC Downloads folder.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to download live .db backup');
+    }
+  }
+
+  async function handleConfirmPcFolderRestore(e: React.FormEvent) {
+    e.preventDefault();
+    if (!pcFolderRestoreTarget) return;
+    setError('');
+    setSuccess('');
+    setPcFolderRestoring(true);
+    try {
+      const res = await restoreFromPcFolderFile(pcFolderRestoreTarget, pcFolderRestoreConfirm);
+      setSuccess(
+        `Restored "${pcFolderRestoreTarget.relativePath}" from your PC Hard Disk across ${res.restored_tables.length} tables. Pre-restore safety snapshot: ${res.safety_backup}.`
+      );
+      setPcFolderRestoreTarget(null);
+      setPcFolderRestoreConfirm('');
+      await loadAudit();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Hard Disk backup restore failed');
+    } finally {
+      setPcFolderRestoring(false);
+    }
+  }
 
   async function handleConnectCloudSync() {
     setError('');
@@ -3365,6 +3530,246 @@ export function AuditBackupModule() {
         </div>
       ) : (
         <div className="space-y-5">
+          {/* PC Hard Disk Permanent Folder Backup & Real-Time Auto-Save */}
+          <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                  <HardDrive className="w-4 h-4 text-[#0B4EA2]" />
+                  PC Hard Disk Permanent Backup Folder (with Auto-Save)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Choose any folder on your computer hard disk (e.g. <span className="font-mono">D:\GK_CMS_Backups</span>). Every save or biometric punch auto-saves in real time with SHA-256 &amp; SQLite integrity check, preserving a shadow rollback copy (<span className="font-mono">GK_CMS_Live_Database.prev.db</span>) for zero data loss alongside <span className="font-mono">GK_CMS_Live_Database.db</span>, daily snapshots, and <span className="font-mono">uploaded_documents/</span>.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {pcFolderState.linked ? (
+                  <>
+                    {pcFolderState.permissionState === 'prompt' ? (
+                      <button
+                        type="button"
+                        onClick={handleReauthorizePcFolder}
+                        disabled={pcFolderBusy}
+                        className={primaryBtnCls}
+                      >
+                        <ShieldCheck className="w-4 h-4" />
+                        {pcFolderBusy ? 'Resuming...' : 'Resume Auto-Save Permission'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleSyncPcFolderNow}
+                        disabled={pcFolderBusy || pcFolderState.syncing}
+                        className={primaryBtnCls}
+                      >
+                        <RefreshCw className={`w-4 h-4 ${pcFolderState.syncing ? 'animate-spin' : ''}`} />
+                        {pcFolderState.syncing || pcFolderBusy ? 'Saving to Hard Disk...' : 'Backup DB + Docs Now'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handlePickPcFolder}
+                      disabled={pcFolderBusy}
+                      className={secondaryBtnCls}
+                    >
+                      <FolderOpen className="w-4 h-4" />
+                      Change Folder
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDisconnectPcFolder}
+                      disabled={pcFolderBusy}
+                      className="px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-300 rounded-md"
+                    >
+                      Unlink
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handlePickPcFolder}
+                    disabled={pcFolderBusy}
+                    className={primaryBtnCls}
+                  >
+                    <FolderOpen className="w-4 h-4" />
+                    {pcFolderBusy ? 'Linking Folder...' : 'Select PC Hard Disk Folder'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleDownloadLiveDbDirect}
+                  className={secondaryBtnCls}
+                  title="Download a live verified SQLite .db copy immediately"
+                >
+                  <Download className="w-4 h-4" />
+                  Save .db Copy Now
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    downloadWindowsAutoSyncScript(window.location.origin);
+                    setSuccess(
+                      'Downloaded GK_CMS_HardDisk_AutoBackup.ps1 — run it in Windows PowerShell or Task Scheduler to auto-backup to D:\\GK_CMS_Backups.'
+                    );
+                  }}
+                  className={secondaryBtnCls}
+                  title="Download PowerShell script for scheduled Windows hard disk backups"
+                >
+                  <FileCheck2 className="w-4 h-4" />
+                  Windows Auto-Script (.ps1)
+                </button>
+              </div>
+            </div>
+
+            {pcFolderState.inIframe && (
+              <div className="bg-amber-50 border border-amber-200 rounded-md p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+                <div>
+                  <span className="font-semibold">Preview Frame Restriction:</span> Chrome blocks selecting a PC Hard Disk folder inside an embedded preview window. Open the app in a full browser tab to link your Hard Disk folder with Auto-Save, or use &quot;Save .db Copy Now&quot; / &quot;Windows Auto-Script&quot;.
+                </div>
+                <a
+                  href={typeof window !== 'undefined' ? window.location.href : '#'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white font-semibold rounded text-xs shrink-0"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Open Full Browser Tab
+                </a>
+              </div>
+            )}
+
+            {!pcFolderState.supported && (
+              <div className="bg-slate-50 border border-slate-200 rounded-md p-3 text-xs text-slate-700">
+                Direct browser folder auto-save requires desktop <strong>Google Chrome</strong> or <strong>Microsoft Edge</strong>. In this browser, use <strong>Save .db Copy Now</strong> or the <strong>Windows Auto-Script (.ps1)</strong> to store files on your hard disk.
+              </div>
+            )}
+
+            {pcFolderState.lastError && (
+              <InlineAlert type="error" message={pcFolderState.lastError} />
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="border border-slate-200 rounded-md p-3 bg-slate-50/50">
+                <div className="text-slate-500">Linked Hard Disk Folder</div>
+                <div
+                  className={`mt-1 font-semibold ${
+                    pcFolderState.linked && pcFolderState.permissionState === 'granted'
+                      ? 'text-emerald-700'
+                      : pcFolderState.linked
+                      ? 'text-amber-700'
+                      : 'text-slate-700'
+                  }`}
+                >
+                  {pcFolderState.linked
+                    ? `${pcFolderState.folderName} · ${
+                        pcFolderState.permissionState === 'granted'
+                          ? 'Connected'
+                          : 'Click Resume Permission'
+                      }`
+                    : 'Not Linked — Click Select Folder above'}
+                </div>
+              </div>
+              <div className="border border-slate-200 rounded-md p-3 bg-slate-50/50">
+                <div className="text-slate-500">Real-Time Auto-Save Engine (Zero-Loss)</div>
+                <div className="mt-1 font-semibold text-slate-900">
+                  {pcFolderState.linked
+                    ? pcFolderState.autoSyncEnabled
+                      ? pcFolderState.syncing
+                        ? 'Auto-Saving & Verifying Now...'
+                        : pcFolderState.realtimeStreamConnected
+                        ? 'Real-Time Live (Instant + SHA-256 Verified)'
+                        : 'Active (Auto-Catchup Enabled)'
+                      : 'Paused (Manual Only)'
+                    : 'Waiting for Folder Selection'}
+                </div>
+              </div>
+              <div className="border border-slate-200 rounded-md p-3 bg-slate-50/50">
+                <div className="text-slate-500">Last Verified Save to Hard Disk</div>
+                <div className="mt-1 font-mono font-semibold text-slate-900">
+                  {pcFolderState.lastBackupAt
+                    ? `${new Date(pcFolderState.lastBackupAt).toLocaleString('en-IN')} · ${pcFolderState.lastRecordCount} rec / ${pcFolderState.lastDocumentsSynced} docs${pcFolderState.zeroLossVerified ? ' · Verified' : ''}`
+                    : 'No backup written yet'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-5 pt-1 text-xs text-slate-700">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={pcFolderState.autoSyncEnabled}
+                  onChange={(e) => void setPcFolderSettings({ autoSyncEnabled: e.target.checked })}
+                  className="rounded border-slate-300 text-[#0B4EA2]"
+                />
+                <span>Auto-save to Hard Disk after every change</span>
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={pcFolderState.includeDocuments}
+                  onChange={(e) => void setPcFolderSettings({ includeDocuments: e.target.checked })}
+                  className="rounded border-slate-300 text-[#0B4EA2]"
+                />
+                <span>Include uploaded documents (<span className="font-mono">uploaded_documents/</span>)</span>
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={pcFolderState.includeDailySnapshots}
+                  onChange={(e) => void setPcFolderSettings({ includeDailySnapshots: e.target.checked })}
+                  className="rounded border-slate-300 text-[#0B4EA2]"
+                />
+                <span>Save dated daily copies (<span className="font-mono">daily/</span>)</span>
+              </label>
+            </div>
+
+            {pcFolderState.linked && pcFolderState.permissionState === 'granted' && pcFolderFiles.length > 0 && (
+              <div className="border border-slate-200 rounded-md overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-slate-500">
+                      <th className="py-2.5 px-4">File in Hard Disk Folder ({pcFolderState.folderName})</th>
+                      <th className="py-2.5 px-4">Format</th>
+                      <th className="py-2.5 px-4">Last Updated</th>
+                      <th className="py-2.5 px-4 text-right">Size</th>
+                      <th className="py-2.5 px-4 text-right">Admin Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {pcFolderFiles.slice(0, 12).map((pf) => (
+                      <tr key={pf.relativePath} className="hover:bg-slate-50/70">
+                        <td className="py-2.5 px-4 font-mono font-medium text-slate-900">{pf.relativePath}</td>
+                        <td className="py-2.5 px-4 text-slate-600">
+                          {pf.kind === 'sqlite' ? 'SQLite Database (.db)' : 'JSON Snapshot'}
+                        </td>
+                        <td className="py-2.5 px-4 font-mono text-slate-500">
+                          {new Date(pf.lastModifiedIso).toLocaleString('en-IN')}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono">{formatBytes(pf.sizeBytes)}</td>
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPcFolderRestoreTarget(pf);
+                              setPcFolderRestoreConfirm('');
+                            }}
+                            className="text-amber-700 font-medium hover:underline"
+                          >
+                            Safe Restore to Live
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <DisasterRecoveryPanel onDataRestored={() => void loadAudit()} />
+
+          <WindowsDesktopBridgePanel />
+
           {/* Permanent Cloud Database & 30-Day Automatic Daily Cloud Backups */}
           <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -4712,6 +5117,49 @@ export function AuditBackupModule() {
             >
               <RotateCcw className="w-4 h-4" />
               {serverVaultRestoring ? 'Restoring to Live...' : 'Restore Permanently to Live'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Safe Restore from PC Hard Disk Folder Modal */}
+      <Modal
+        open={Boolean(pcFolderRestoreTarget)}
+        title={`Restore from PC Hard Disk — ${pcFolderRestoreTarget?.relativePath || ''}`}
+        onClose={() => setPcFolderRestoreTarget(null)}
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleConfirmPcFolderRestore} className="space-y-4">
+          <div className="bg-amber-50 border border-amber-200 rounded-md p-3 text-xs text-amber-900 space-y-1">
+            <div className="font-semibold">Automatic Pre-Restore Safety Snapshot</div>
+            <div>
+              Before restoring <strong>{pcFolderRestoreTarget?.relativePath}</strong> from your hard disk folder (<strong>{pcFolderState.folderName}</strong>), a safety backup of your current live database is automatically saved.
+            </div>
+          </div>
+          <div>
+            <label className={labelCls}>
+              Type <span className="font-mono font-semibold text-red-700">RESTORE BACKUP</span> exactly to confirm *
+            </label>
+            <input
+              type="text"
+              required
+              value={pcFolderRestoreConfirm}
+              onChange={(e) => setPcFolderRestoreConfirm(e.target.value)}
+              placeholder="RESTORE BACKUP"
+              className={`${inputCls} font-mono`}
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
+            <button type="button" onClick={() => setPcFolderRestoreTarget(null)} className={secondaryBtnCls}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={pcFolderRestoring || pcFolderRestoreConfirm.trim() !== 'RESTORE BACKUP'}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-amber-700 hover:bg-amber-800 disabled:opacity-50 rounded-md"
+            >
+              <RotateCcw className="w-4 h-4" />
+              {pcFolderRestoring ? 'Restoring from Hard Disk...' : 'Restore to Live Database'}
             </button>
           </div>
         </form>

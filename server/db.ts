@@ -28,6 +28,10 @@ db.pragma('journal_mode = WAL');
 db.pragma('synchronous = FULL');
 db.pragma('busy_timeout = 8000');
 db.pragma('foreign_keys = ON');
+db.pragma('temp_store = MEMORY');
+db.pragma('cache_size = -32000');
+db.pragma('mmap_size = 134217728');
+db.pragma('wal_autocheckpoint = 1000');
 
 export const SCHEMA_VERSION = 16;
 
@@ -303,16 +307,20 @@ export function listBackupManifestEntries(limit = 200): BackupManifestEntry[] {
 }
 
 let lastWalCheckpointedAt: string | null = null;
+let fastCheckpointTimer: ReturnType<typeof setTimeout> | null = null;
 let durableFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let lastAutoChangeBackupAt = 0;
 let autoChangeBackupInFlight = false;
 
 /**
- * Flush WAL frames directly into siteledger.db so the main database file
- * always reflects 100% of committed transactions across restarts & updates.
+ * Synchronous full WAL truncation checkpoint for startup, backups, restores, and graceful shutdown.
  */
-export function checkpointDatabase(): void {
+export function checkpointDatabaseSync(): void {
   try {
+    if (fastCheckpointTimer) {
+      clearTimeout(fastCheckpointTimer);
+      fastCheckpointTimer = null;
+    }
     db.pragma('wal_checkpoint(TRUNCATE)');
     lastWalCheckpointedAt = new Date().toISOString();
   } catch {
@@ -321,8 +329,31 @@ export function checkpointDatabase(): void {
 }
 
 /**
+ * Fast non-blocking real-time WAL checkpoint: schedules a coalesced PASSIVE checkpoint
+ * right after the HTTP response flushes so save endpoints return in milliseconds while
+ * WAL frames stay continuously merged into siteledger.db.
+ */
+export function checkpointDatabase(opts?: { sync?: boolean }): void {
+  if (opts?.sync) {
+    checkpointDatabaseSync();
+    return;
+  }
+  if (fastCheckpointTimer) return;
+  fastCheckpointTimer = setTimeout(() => {
+    fastCheckpointTimer = null;
+    try {
+      db.pragma('wal_checkpoint(PASSIVE)');
+      lastWalCheckpointedAt = new Date().toISOString();
+    } catch {
+      // Non-fatal if another reader briefly holds a lock; SQLite retries on next checkpoint
+    }
+  }, 35);
+  fastCheckpointTimer.unref?.();
+}
+
+/**
  * Called automatically after any successful database write API response.
- * 1) Flushes WAL frames directly into siteledger.db within 250ms so zero data stays stranded in -wal.
+ * 1) Flushes WAL frames directly into siteledger.db within 150ms without blocking the save response.
  * 2) Automatically captures a verified SQLite online backup snapshot whenever changes occurred
  *    and at least 5 minutes have elapsed since the previous change-triggered backup.
  */
@@ -330,7 +361,12 @@ export function scheduleDurableFlushAndAutoBackup(): void {
   if (durableFlushTimer) clearTimeout(durableFlushTimer);
   durableFlushTimer = setTimeout(() => {
     durableFlushTimer = null;
-    checkpointDatabase();
+    try {
+      db.pragma('wal_checkpoint(PASSIVE)');
+      lastWalCheckpointedAt = new Date().toISOString();
+    } catch {
+      // Non-fatal
+    }
 
     const FIVE_MINUTES_MS = 5 * 60 * 1000;
     if (autoChangeBackupInFlight || Date.now() - lastAutoChangeBackupAt < FIVE_MINUTES_MS) {
@@ -358,7 +394,7 @@ export function scheduleDurableFlushAndAutoBackup(): void {
         autoChangeBackupInFlight = false;
       }
     })();
-  }, 250);
+  }, 150);
   durableFlushTimer.unref?.();
 }
 
@@ -527,6 +563,10 @@ export const EXTENDED_LOCAL_RESTORE_TABLES = [
   'room_inventory_items',
   'room_inventory_history',
   'android_app_download_config',
+  'dr_sync_agents',
+  'dr_backup_queue',
+  'dr_checkpoints',
+  'dr_sync_logs',
 ];
 
 export function getDatabaseVerificationSummary(targetDb: Database.Database = db) {
@@ -1370,11 +1410,7 @@ export function getSystemHealthReport() {
     recentBackupRuns.find((r) => String(r.run_type || '').includes('dry-run')) || null;
   const isEphemeralContainer =
     !CONFIGURED_DATA_DIR && (Boolean(process.env.K_SERVICE) || Boolean(process.env.CLOUD_RUN_JOB));
-  const driveHeadlessConfigured = Boolean(
-    process.env.GOOGLE_DRIVE_CLIENT_ID?.trim() &&
-      process.env.GOOGLE_DRIVE_CLIENT_SECRET?.trim() &&
-      process.env.GOOGLE_DRIVE_REFRESH_TOKEN?.trim()
-  );
+  const driveHeadlessConfigured = false;
 
   return {
     status: verification.integrity === 'ok' && missingOnActiveDisk === 0 && !recoveryWindowBreached ? 'healthy' : 'attention',
@@ -3804,6 +3840,7 @@ export function initDatabase(): void {
       overtime_after_hours REAL NOT NULL DEFAULT 8.0,
       missing_punch_rule TEXT NOT NULL DEFAULT 'half_day' CHECK (missing_punch_rule IN ('half_day', 'present_review', 'absent_review')),
       post_approval_status TEXT NOT NULL DEFAULT 'Draft' CHECK (post_approval_status IN ('Draft', 'Submitted')),
+      punch_cooldown_minutes INTEGER NOT NULL DEFAULT 30,
       updated_by INTEGER,
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -4676,6 +4713,31 @@ export function initDatabase(): void {
       UNIQUE(document_id, version_number)
     );
     CREATE INDEX IF NOT EXISTS idx_office_doc_versions_doc ON office_document_versions(document_id, version_number DESC);
+
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS entity_duplicate_marks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      entity_type TEXT NOT NULL,
+      table_name TEXT NOT NULL DEFAULT '',
+      record_id INTEGER,
+      matched_record_id INTEGER,
+      field_label TEXT NOT NULL DEFAULT 'Name',
+      normalized_value TEXT NOT NULL,
+      display_value TEXT NOT NULL,
+      mark_status TEXT NOT NULL DEFAULT 'Pending' CHECK (mark_status IN ('Pending', 'Merged', 'Ignored', 'Allowed', 'Skipped')),
+      notes TEXT NOT NULL DEFAULT '',
+      marked_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      marked_by_name TEXT NOT NULL DEFAULT '',
+      marked_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_entity_dup_marks_lookup ON entity_duplicate_marks(entity_type, normalized_value, marked_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_entity_dup_marks_status ON entity_duplicate_marks(mark_status, marked_at DESC);
   `);
 
   runSchemaMigrations();
@@ -4683,7 +4745,7 @@ export function initDatabase(): void {
   db.pragma(`user_version = ${SCHEMA_VERSION}`);
 
   // Flush WAL into main siteledger.db immediately after startup migrations
-  checkpointDatabase();
+  checkpointDatabaseSync();
 }
 
 export interface SchemaMigrationRecord {
@@ -4863,6 +4925,7 @@ const VERSIONED_MIGRATIONS: Array<{ version: string; name: string; run: () => vo
       safeAddColumn('biometric_raw_punches', `verify_mode TEXT NOT NULL DEFAULT ''`);
       safeAddColumn('biometric_sync_logs', 'device_id INTEGER');
       safeAddColumn('biometric_sync_logs', `device_serial TEXT NOT NULL DEFAULT ''`);
+      safeAddColumn('biometric_device_configs', 'punch_cooldown_minutes INTEGER NOT NULL DEFAULT 30');
 
       db.exec(`
         CREATE INDEX IF NOT EXISTS idx_bio_raw_device_date ON biometric_raw_punches(device_id, punch_date);
@@ -4937,6 +5000,18 @@ const VERSIONED_MIGRATIONS: Array<{ version: string; name: string; run: () => vo
       db.exec(`
         CREATE INDEX IF NOT EXISTS idx_users_mobile ON users(mobile);
         CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+      `);
+    },
+  },
+  {
+    version: '008_fast_punching_indexes',
+    name: 'Additive date/time indexes on biometric and selfie punching tables for fast sync and dashboard queries',
+    run: () => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_bio_raw_date_time ON biometric_raw_punches(punch_date, punch_time);
+        CREATE INDEX IF NOT EXISTS idx_bio_manual_date_active ON biometric_manual_punches(punch_date, is_active);
+        CREATE INDEX IF NOT EXISTS idx_selfie_punches_date ON selfie_punches(punch_date);
+        CREATE INDEX IF NOT EXISTS idx_bio_assignments_date ON biometric_attendance_assignments(attendance_date);
       `);
     },
   },

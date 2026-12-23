@@ -17,6 +17,7 @@ import {
   type AuthedRequest,
 } from '../auth.ts';
 import { savePrivateFile } from '../fileStorage.ts';
+import { enforceNoDuplicateEntity, findTableDuplicates } from '../duplicateGuard.ts';
 
 export const materialStockRouter = Router();
 
@@ -589,15 +590,51 @@ materialStockRouter.post(
 
     const materialCode = rawCode || generateMaterialCode(name, locationId);
 
-    const dup = db
-      .prepare(
-        `SELECT id FROM material_items
-         WHERE location_id = ? AND COALESCE(contract_id, 0) = COALESCE(?, 0) AND LOWER(material_code) = LOWER(?) AND COALESCE(is_deleted, 0) = 0
-         LIMIT 1`
-      )
-      .get(locationId, contractId, materialCode);
-    if (dup) {
-      res.status(409).json({ error: `Material code "${materialCode}" already exists for this work order/site.` });
+    const codeMatches = findTableDuplicates({
+      table: 'material_items',
+      column: 'material_code',
+      value: materialCode,
+      mode: 'code',
+      extraWhere: [
+        { sql: 'location_id = ?', params: [locationId] },
+        { sql: 'COALESCE(contract_id, 0) = COALESCE(?, 0)', params: [contractId] },
+      ],
+      selectCols: ['name', 'category'],
+      formatDetails: (r) => [String(r.name || ''), String(r.category || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Material Stock',
+        entityLabel: 'Material Item',
+        fieldLabel: 'Material Code',
+        attemptedValue: materialCode,
+        matches: codeMatches,
+        canAdminOverride: false,
+      })
+    ) {
+      return;
+    }
+
+    const nameMatches = findTableDuplicates({
+      table: 'material_items',
+      column: 'name',
+      value: name,
+      extraWhere: [
+        { sql: 'location_id = ?', params: [locationId] },
+        { sql: 'COALESCE(contract_id, 0) = COALESCE(?, 0)', params: [contractId] },
+      ],
+      selectCols: ['material_code', 'category', 'unit'],
+      formatDetails: (r) => [String(r.material_code || ''), String(r.category || ''), String(r.unit || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Material Stock',
+        entityLabel: 'Material Item',
+        fieldLabel: 'Material Name',
+        attemptedValue: name,
+        matches: nameMatches,
+      })
+    ) {
       return;
     }
 
@@ -704,6 +741,30 @@ materialStockRouter.patch(
         : existing.min_stock_level;
     const unit = req.body?.unit !== undefined ? String(req.body.unit).trim().slice(0, 30) : existing.unit;
     const remarks = req.body?.remarks !== undefined ? String(req.body.remarks).trim().slice(0, 400) : existing.remarks;
+
+    const editNameMatches = findTableDuplicates({
+      table: 'material_items',
+      column: 'name',
+      value: name,
+      excludeId: id,
+      extraWhere: [
+        { sql: 'location_id = ?', params: [existing.location_id] },
+        { sql: 'COALESCE(contract_id, 0) = COALESCE(?, 0)', params: [existing.contract_id] },
+      ],
+      selectCols: ['material_code', 'category'],
+      formatDetails: (r) => [String(r.material_code || ''), String(r.category || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Material Stock',
+        entityLabel: 'Material Item',
+        fieldLabel: 'Material Name',
+        attemptedValue: name,
+        matches: editNameMatches,
+      })
+    ) {
+      return;
+    }
 
     db.prepare(
       `UPDATE material_items
@@ -2042,11 +2103,24 @@ materialStockRouter.post(
       return;
     }
 
-    const dup = db
-      .prepare(`SELECT id, name FROM material_categories WHERE LOWER(TRIM(name)) = LOWER(?) LIMIT 1`)
-      .get(rawName) as { id: number; name: string } | undefined;
-    if (dup) {
-      res.status(409).json({ error: `Category "${dup.name}" already exists.` });
+    const catMatches = findTableDuplicates({
+      table: 'material_categories',
+      column: 'name',
+      value: rawName,
+      hasIsDeleted: false,
+      selectCols: ['description'],
+      formatDetails: (r) => String(r.description || ''),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Material Stock',
+        entityLabel: 'Material Category',
+        fieldLabel: 'Category Name',
+        attemptedValue: rawName,
+        matches: catMatches,
+        canAdminOverride: false,
+      })
+    ) {
       return;
     }
 

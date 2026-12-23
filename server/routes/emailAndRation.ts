@@ -18,6 +18,7 @@ import {
   type AuthedRequest,
 } from '../auth.ts';
 import { memoryUpload, resolveAuthorizedFile, savePrivateFile } from '../fileStorage.ts';
+import { enforceNoDuplicateEntity, findTableDuplicates, isAdminDuplicateOverrideAuthorized } from '../duplicateGuard.ts';
 
 export const emailAndRationRouter = Router();
 
@@ -1676,6 +1677,44 @@ emailAndRationRouter.post('/email/contacts', requireAuth, requireRole('admin', '
       res.status(400).json({ error: 'Please enter a valid email address.' });
       return;
     }
+    const emailDupMatches = findTableDuplicates({
+      table: 'email_contacts',
+      column: 'email',
+      value: singleEmail,
+      selectCols: ['name', 'organization', 'group_label'],
+      formatDetails: (r) => [String(r.name || ''), String(r.organization || ''), String(r.group_label || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Email System',
+        entityLabel: 'Email Contact',
+        fieldLabel: 'Email Address',
+        attemptedValue: singleEmail,
+        matches: emailDupMatches,
+      })
+    ) {
+      return;
+    }
+    if (singleName) {
+      const contactNameMatches = findTableDuplicates({
+        table: 'email_contacts',
+        column: 'name',
+        value: singleName,
+        selectCols: ['email', 'organization'],
+        formatDetails: (r) => [String(r.email || ''), String(r.organization || '')].filter(Boolean).join(' · '),
+      });
+      if (
+        !enforceNoDuplicateEntity(req, res, {
+          entityType: 'Email System',
+          entityLabel: 'Email Contact',
+          fieldLabel: 'Contact Name',
+          attemptedValue: singleName,
+          matches: contactNameMatches,
+        })
+      ) {
+        return;
+      }
+    }
     toInsert.push({
       name: singleName,
       email: singleEmail,
@@ -1704,9 +1743,11 @@ emailAndRationRouter.post('/email/contacts', requireAuth, requireRole('admin', '
   const insertedIds: number[] = [];
   let skippedCount = 0;
 
+  const allowAdminSingleOverride = !bulkText && isAdminDuplicateOverrideAuthorized(req);
+
   const tx = db.transaction(() => {
     for (const item of toInsert) {
-      if (activeEmails.has(item.email)) {
+      if (!allowAdminSingleOverride && activeEmails.has(item.email)) {
         skippedCount += 1;
         continue;
       }
@@ -1772,21 +1813,48 @@ emailAndRationRouter.put('/email/contacts/:id', requireAuth, requireRole('admin'
     return;
   }
 
-  const duplicate = (
-    user.role === 'admin'
-      ? db.prepare(`SELECT id FROM email_contacts WHERE LOWER(email) = ? AND id != ? AND is_deleted = 0`).get(nextEmail, contactId)
-      : db
-          .prepare(
-            `SELECT id FROM email_contacts WHERE LOWER(email) = ? AND id != ? AND is_deleted = 0 AND (is_shared = 1 OR created_by = ?)`
-          )
-          .get(nextEmail, contactId, user.id)
-  ) as { id: number } | undefined;
-  if (duplicate) {
-    res.status(409).json({ error: `Email address "${nextEmail}" is already saved.` });
+  const nextName = sanitizeHeaderText(String(body.name || '').trim(), 100);
+  const editEmailDupMatches = findTableDuplicates({
+    table: 'email_contacts',
+    column: 'email',
+    value: nextEmail,
+    excludeId: contactId,
+    selectCols: ['name', 'organization'],
+    formatDetails: (r) => [String(r.name || ''), String(r.organization || '')].filter(Boolean).join(' · '),
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'Email System',
+      entityLabel: 'Email Contact',
+      fieldLabel: 'Email Address',
+      attemptedValue: nextEmail,
+      matches: editEmailDupMatches,
+    })
+  ) {
     return;
   }
+  if (nextName) {
+    const editNameDupMatches = findTableDuplicates({
+      table: 'email_contacts',
+      column: 'name',
+      value: nextName,
+      excludeId: contactId,
+      selectCols: ['email', 'organization'],
+      formatDetails: (r) => [String(r.email || ''), String(r.organization || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Email System',
+        entityLabel: 'Email Contact',
+        fieldLabel: 'Contact Name',
+        attemptedValue: nextName,
+        matches: editNameDupMatches,
+      })
+    ) {
+      return;
+    }
+  }
 
-  const nextName = sanitizeHeaderText(String(body.name || '').trim(), 100);
   const nextOrg = sanitizeHeaderText(String(body.organization || '').trim(), 120);
   const nextGroup = sanitizeHeaderText(String(body.group_label || 'General').trim() || 'General', 60);
   const nextNotes = String(body.notes || '').trim().slice(0, 400);

@@ -1,8 +1,11 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
+import Database from 'better-sqlite3';
 import { Router } from 'express';
 import multer from 'multer';
+import { getCurrentDataChangeState } from '../dataChangeEvents.ts';
 import {
   BACKUPS_DIR,
   SCHEMA_VERSION,
@@ -45,6 +48,7 @@ import {
   verifyAuditLogChain,
   type AuthedRequest,
 } from '../auth.ts';
+import { enforceNoDuplicateEntity, findTableDuplicates } from '../duplicateGuard.ts';
 import {
   isPdfBuffer,
   memoryUpload,
@@ -795,20 +799,32 @@ financeDocsRouter.post(
       description: cleanRef ? `${cleanDesc} ${cleanRef}` : cleanDesc,
     });
 
-    // Duplicate entry protection unless explicitly confirmed
-    if (allow_duplicate !== '1' && allow_duplicate !== true) {
-      const existingDup = db
-        .prepare(
-          `SELECT id, voucher_number FROM expenses
-           WHERE is_deleted = 0 AND status != 'Reversed' AND fingerprint = ? AND fingerprint != ''
-           LIMIT 1`
-        )
-        .get(fp) as { id: number; voucher_number: string } | undefined;
-      if (existingDup) {
-        res.status(409).json({
-          error: `Possible duplicate expense detected (matches ${existingDup.voucher_number || `#${existingDup.id}`}). Change description/reference or confirm to save anyway.`,
-          duplicate_voucher: existingDup.voucher_number,
-        });
+    // Duplicate entry protection — non-Admin blocked strictly; Admin must explicitly approve duplicate override
+    const existingDup = db
+      .prepare(
+        `SELECT id, voucher_number, expense_date, amount, description FROM expenses
+         WHERE is_deleted = 0 AND status != 'Reversed' AND fingerprint = ? AND fingerprint != ''
+         LIMIT 1`
+      )
+      .get(fp) as { id: number; voucher_number: string; expense_date: string; amount: number; description: string } | undefined;
+    if (existingDup) {
+      if (
+        !enforceNoDuplicateEntity(req, res, {
+          entityType: 'Expenses',
+          entityLabel: 'Expense Voucher',
+          fieldLabel: 'Expense Entry',
+          attemptedValue: `${cleanDesc} — INR ${numAmount} (${expense_date})`,
+          matches: [
+            {
+              id: existingDup.id,
+              label: existingDup.voucher_number || `Expense #${existingDup.id}`,
+              details: `${existingDup.expense_date} · INR ${existingDup.amount} · ${existingDup.description}`,
+            },
+          ],
+          extraOverrideFlag: allow_duplicate,
+          extraResponseFields: { duplicate_voucher: existingDup.voucher_number },
+        })
+      ) {
         return;
       }
     }
@@ -2020,6 +2036,31 @@ financeDocsRouter.post(
       return;
     }
 
+    const cleanBillNo = String(bill_number).trim();
+    const raDupMatches = findTableDuplicates({
+      table: 'ra_bills',
+      column: 'bill_number',
+      value: cleanBillNo,
+      mode: 'code',
+      extraWhere: [
+        { sql: 'contract_id = ?', params: [contract.id] },
+        { sql: "status != 'Reversed'" },
+      ],
+      selectCols: ['submission_date', 'bill_amount', 'status'],
+      formatDetails: (r) => `${r.submission_date || ''} · INR ${r.bill_amount || 0} · ${r.status || ''}`,
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'RA Bills',
+        entityLabel: 'RA Bill',
+        fieldLabel: 'Bill Number',
+        attemptedValue: cleanBillNo,
+        matches: raDupMatches,
+      })
+    ) {
+      return;
+    }
+
     const validMeasStatus = ['Not Started', 'In Progress', 'Verified', 'Approved'].includes(String(measurement_status))
       ? String(measurement_status)
       : 'Not Started';
@@ -2131,6 +2172,30 @@ financeDocsRouter.put('/ra-bills/:id', requireAuth, requireRole('admin', 'manage
   const body = (req.body ?? {}) as Record<string, unknown>;
   const clearFields = parseClearFields(body);
   const nextBillNo = mergeText(body.bill_number, existing.bill_number, 'bill_number', clearFields, { required: true });
+  const raEditDupMatches = findTableDuplicates({
+    table: 'ra_bills',
+    column: 'bill_number',
+    value: nextBillNo,
+    mode: 'code',
+    excludeId: id,
+    extraWhere: [
+      { sql: 'contract_id = ?', params: [existing.contract_id] },
+      { sql: "status != 'Reversed'" },
+    ],
+    selectCols: ['submission_date', 'bill_amount', 'status'],
+    formatDetails: (r) => `${r.submission_date || ''} · INR ${r.bill_amount || 0} · ${r.status || ''}`,
+  });
+  if (
+    !enforceNoDuplicateEntity(req, res, {
+      entityType: 'RA Bills',
+      entityLabel: 'RA Bill',
+      fieldLabel: 'Bill Number',
+      attemptedValue: nextBillNo,
+      matches: raEditDupMatches,
+    })
+  ) {
+    return;
+  }
   const nextBillPeriod = mergeText(body.bill_period, existing.bill_period, 'bill_period', clearFields);
   const nextSubDate = mergeText(body.submission_date, existing.submission_date, 'submission_date', clearFields, { required: true });
   const nextDueDate = mergeText(body.payment_due_date, existing.payment_due_date, 'payment_due_date', clearFields);
@@ -2889,12 +2954,38 @@ financeDocsRouter.post(
           user.id
         );
 
+      // If a Gate Pass document is uploaded with an expiry/renewal date or pass number, auto-sync the Manpower worker's Gate Pass Renewal Date!
+      if (String(document_type) === 'Gate Pass') {
+        const cleanExp = String(expiry_date || '').trim();
+        const cleanNum = String(document_number || '').trim();
+        const todayIso = new Date().toISOString().slice(0, 10);
+        const in30Iso = new Date(Date.now() + 30 * 86400 * 1000).toISOString().slice(0, 10);
+        const nextStatus = cleanExp
+          ? cleanExp < todayIso
+            ? 'Expired'
+            : cleanExp <= in30Iso
+            ? 'Expiring Soon'
+            : 'Active'
+          : 'Active';
+        if (cleanExp || cleanNum) {
+          db.prepare(
+            `UPDATE workers
+             SET gate_pass_number = CASE WHEN ? != '' THEN ? ELSE gate_pass_number END,
+                 gate_pass_expiry = CASE WHEN ? != '' THEN ? ELSE gate_pass_expiry END,
+                 gate_pass_status = CASE WHEN ? != '' THEN ? ELSE gate_pass_status END,
+                 updated_by = ?,
+                 updated_at = datetime('now')
+             WHERE id = ?`
+          ).run(cleanNum, cleanNum, cleanExp, cleanExp, cleanExp, nextStatus, user.id, worker.id);
+        }
+      }
+
       logActivity(
         user,
         'WORKER_DOC_UPLOADED',
         'Worker Documents',
         info.lastInsertRowid,
-        `${document_type} uploaded for ${worker.name}`
+        `${document_type} uploaded for ${worker.name}${String(document_type) === 'Gate Pass' && expiry_date ? ` (Renewal Date auto-set: ${expiry_date})` : ''}`
       );
       res.status(201).json({ id: info.lastInsertRowid, file_id: saved.id });
     } catch (err: unknown) {
@@ -3698,10 +3789,10 @@ export function buildUserNotifications(req: AuthedRequest): { alerts: DashboardA
   const wScope = workOrderScopeSql(req, 'w.contract_id');
   const expiringDocs = db
     .prepare(
-      `SELECT wd.id, wd.document_type, wd.expiry_date, w.name as worker_name, l.name as location_name
+      `SELECT wd.id, wd.document_type, wd.expiry_date, w.name as worker_name, COALESCE(l.name, 'Unassigned Site') as location_name
        FROM worker_documents wd
        JOIN workers w ON w.id = wd.worker_id
-       JOIN locations l ON l.id = w.location_id
+       LEFT JOIN locations l ON l.id = w.location_id
        WHERE ${wScope.clause} AND wd.is_deleted = 0 AND wd.expiry_date != '' AND wd.expiry_date <= ?
        ORDER BY wd.expiry_date ASC LIMIT 20`
     )
@@ -3727,29 +3818,39 @@ export function buildUserNotifications(req: AuthedRequest): { alerts: DashboardA
 
   const expiringGatePasses = db
     .prepare(
-      `SELECT w.id, w.name, w.gate_pass_number, w.gate_pass_expiry, l.name as location_name
+      `SELECT w.id, w.name, w.staff_code, w.gate_pass_number, w.gate_pass_expiry, COALESCE(l.name, 'Unassigned Site') as location_name
        FROM workers w
-       JOIN locations l ON l.id = w.location_id
-       WHERE ${wScope.clause} AND w.is_active = 1 AND w.gate_pass_expiry != '' AND w.gate_pass_expiry <= ?
-       ORDER BY w.gate_pass_expiry ASC LIMIT 15`
+       LEFT JOIN locations l ON l.id = w.location_id
+       WHERE ${wScope.clause} AND w.is_deleted = 0 AND w.is_active = 1 AND w.gate_pass_expiry != '' AND w.gate_pass_expiry <= ?
+       ORDER BY w.gate_pass_expiry ASC LIMIT 50`
     )
     .all(...wScope.params, in30Days) as Array<{
     id: number;
     name: string;
+    staff_code: string;
     gate_pass_number: string;
     gate_pass_expiry: string;
     location_name: string;
   }>;
 
+  const todayMs = Date.parse(`${today}T00:00:00Z`);
   for (const gp of expiringGatePasses) {
+    const expMs = Date.parse(`${gp.gate_pass_expiry}T00:00:00Z`);
+    const daysDiff = Number.isFinite(expMs) && Number.isFinite(todayMs) ? Math.round((expMs - todayMs) / 86400000) : 0;
     const isExpired = gp.gate_pass_expiry < today;
+    const isUrgent = isExpired || daysDiff <= 7;
+    const timingLabel = isExpired
+      ? `Expired ${Math.abs(daysDiff)} day(s) ago (${gp.gate_pass_expiry})`
+      : daysDiff === 0
+      ? `Expires Today (${gp.gate_pass_expiry})`
+      : `Renewal due in ${daysDiff} day(s) (${gp.gate_pass_expiry})`;
     alerts.push({
       id: `gatepass-${gp.id}`,
-      category: 'Gate Pass Expiry',
-      severity: isExpired ? 'critical' : 'warning',
-      title: `${gp.name}: Gate Pass ${isExpired ? 'Expired' : 'Expiring'}`,
-      detail: `${gp.location_name} (${gp.gate_pass_number || 'No #'}) — ${gp.gate_pass_expiry}.`,
-      module: 'manpower',
+      category: 'Gate Pass Renewal',
+      severity: isUrgent ? 'critical' : 'warning',
+      title: `${gp.name}${gp.staff_code ? ` (${gp.staff_code})` : ''}: Gate Pass ${isExpired ? 'Expired' : 'Renewal Due'}`,
+      detail: `${gp.location_name} (${gp.gate_pass_number || 'No #'}) — ${timingLabel}.`,
+      module: 'worker-documents',
     });
   }
 
@@ -4850,6 +4951,43 @@ financeDocsRouter.post('/admin/system-health/events/:id/resolve', requireAuth, r
   }
   db.prepare(`UPDATE system_health_events SET resolved_at = datetime('now'), resolved_by = ? WHERE id = ?`).run(req.user!.id, id);
   res.json({ ok: true });
+});
+
+financeDocsRouter.get('/admin/backups/live-db-snapshot', requireAuth, requireRole('admin'), async (_req: AuthedRequest, res) => {
+  const tmpPath = path.join(os.tmpdir(), `gk-cms-live-export-${crypto.randomBytes(8).toString('hex')}.db`);
+  try {
+    checkpointDatabase({ sync: true });
+    await db.backup(tmpPath);
+    // Verify SQLite B-tree integrity of snapshot before serving to Hard Disk Auto-Save
+    const verifyDb = new Database(tmpPath, { readonly: true });
+    try {
+      const qc = verifyDb.pragma('quick_check') as Array<{ quick_check: string }>;
+      if (qc[0]?.quick_check !== 'ok') {
+        throw new Error(`Snapshot integrity verification failed: ${qc[0]?.quick_check || 'corrupt'}`);
+      }
+    } finally {
+      verifyDb.close();
+    }
+    const buf = fs.readFileSync(tmpPath);
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    const changeState = getCurrentDataChangeState();
+    res.setHeader('Content-Type', 'application/x-sqlite3');
+    res.setHeader('Content-Disposition', 'attachment; filename="GK_CMS_Live_Database.db"');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Backup-SHA256', sha256);
+    res.setHeader('X-Backup-Size', String(buf.length));
+    res.setHeader('X-Backup-Integrity', 'ok');
+    res.setHeader('X-Change-Seq', String(changeState.seq));
+    res.send(buf);
+  } catch (err: unknown) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create live SQLite snapshot' });
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore temp cleanup errors
+    }
+  }
 });
 
 financeDocsRouter.get('/admin/backups/:filename/download', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {

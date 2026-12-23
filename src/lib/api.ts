@@ -1,4 +1,5 @@
 import {
+  markMutationCancelled,
   markMutationFailed,
   markMutationSaving,
   notifyMutationConfirmed,
@@ -141,8 +142,34 @@ export interface AuthUser {
   mfa_enabled?: boolean;
 }
 
-// Keep auth token strictly in memory (never localStorage/sessionStorage)
-let memoryToken: string | null = null;
+// Keep auth token in memory, mirrored to tab-scoped sessionStorage (cleared on tab close/logout/401, never localStorage)
+// so same-tab refreshes inside preview iframes remain signed in even when browsers restrict third-party cookies.
+const TAB_SESSION_TOKEN_KEY = 'gk_cms_tab_session_token';
+
+function readTabSessionToken(): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return null;
+    const raw = window.sessionStorage.getItem(TAB_SESSION_TOKEN_KEY);
+    return raw && raw.trim().length >= 16 ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeTabSessionToken(token: string | null): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    if (token && token.trim()) {
+      window.sessionStorage.setItem(TAB_SESSION_TOKEN_KEY, token.trim());
+    } else {
+      window.sessionStorage.removeItem(TAB_SESSION_TOKEN_KEY);
+    }
+  } catch {
+    // Ignore storage restrictions in sandboxed environments
+  }
+}
+
+let memoryToken: string | null = readTabSessionToken();
 const sessionExpiredListeners = new Set<() => void>();
 let lastSessionExpiredNotifyMs = 0;
 
@@ -164,6 +191,47 @@ function notifySessionExpired(): void {
       // keep listeners isolated
     }
   }
+}
+
+export interface AdminDuplicateMatchItem {
+  id: number | string;
+  label: string;
+  details?: string;
+}
+
+export interface AdminDuplicatePromptPayload {
+  error: string;
+  code: string;
+  entity_type?: string;
+  entity_label?: string;
+  field_label?: string;
+  attempted_value?: string;
+  table_name?: string;
+  can_merge_incoming?: boolean;
+  policy_mode?: 'strict' | 'optional_allow';
+  existing_matches?: AdminDuplicateMatchItem[];
+}
+
+export type AdminDuplicatePromptDecision =
+  | { action: 'skip' }
+  | { action: 'merge'; targetId: number; notes?: string }
+  | { action: 'ignore'; notes?: string }
+  | { action: 'allow'; notes?: string };
+
+type AdminDuplicatePromptHandler = (
+  payload: AdminDuplicatePromptPayload
+) => Promise<AdminDuplicatePromptDecision>;
+let adminDuplicatePromptHandler: AdminDuplicatePromptHandler | null = null;
+
+export function registerAdminDuplicatePromptHandler(
+  handler: AdminDuplicatePromptHandler | null
+): () => void {
+  adminDuplicatePromptHandler = handler;
+  return () => {
+    if (adminDuplicatePromptHandler === handler) {
+      adminDuplicatePromptHandler = null;
+    }
+  };
 }
 
 // Active Work Order workspace context (synchronized by WorkOrderProvider)
@@ -309,8 +377,10 @@ const recentMutationKeys = new Map<string, { key: string; ts: number; inFlight?:
 let lastFailedMutation: PendingMutationReplay | null = null;
 
 export function setAuthToken(token: string | null): void {
-  memoryToken = token;
-  if (!token) {
+  const clean = token && token.trim() ? token.trim() : null;
+  memoryToken = clean;
+  writeTabSessionToken(clean);
+  if (!clean) {
     lastFailedMutation = null;
     recentMutationKeys.clear();
     activeWorkOrderRef = null;
@@ -318,6 +388,9 @@ export function setAuthToken(token: string | null): void {
 }
 
 export function getAuthToken(): string | null {
+  if (!memoryToken) {
+    memoryToken = readTabSessionToken();
+  }
   return memoryToken;
 }
 
@@ -353,8 +426,10 @@ function isTrackedDatabaseMutation(path: string, method: string): boolean {
   if (path.startsWith('/api/pdf-tools/')) return false;
   if (
     path.startsWith('/api/auth/login') ||
+    path.startsWith('/api/auth/mfa/') ||
     path.startsWith('/api/auth/logout') ||
-    path.startsWith('/api/auth/otp/')
+    path.startsWith('/api/auth/otp/') ||
+    path.startsWith('/api/dashboard/today-punching/fast-sync')
   ) {
     return false;
   }
@@ -382,6 +457,7 @@ export async function apiFetch<T = unknown>(
     allowOfflineQueue?: boolean;
     extraHeaders?: Record<string, string>;
     skipActiveWorkOrder?: boolean;
+    skipDuplicatePrompt?: boolean;
     timeoutMs?: number;
   } = {}
 ): Promise<T> {
@@ -541,7 +617,90 @@ export async function apiFetch<T = unknown>(
       ) {
         notifySessionExpired();
       }
-      if (tracked) markMutationFailed(errMsg);
+      if (
+        res.status === 409 &&
+        !options.skipDuplicatePrompt &&
+        headers['X-Allow-Duplicate-Override'] !== '1' &&
+        adminDuplicatePromptHandler &&
+        errPayload &&
+        typeof errPayload === 'object' &&
+        (errPayload as Record<string, unknown>).code === 'DUPLICATE_ENTITY_REQUIRES_ADMIN_APPROVAL' &&
+        (errPayload as Record<string, unknown>).admin_override_allowed === true &&
+        (errPayload as Record<string, unknown>).use_dedicated_worker_modal !== true
+      ) {
+        const promptData = errPayload as Record<string, unknown>;
+        const tableName = typeof promptData.table_name === 'string' ? promptData.table_name : '';
+        const decision = await adminDuplicatePromptHandler({
+          error: errMsg,
+          code: String(promptData.code || 'DUPLICATE_ENTITY_REQUIRES_ADMIN_APPROVAL'),
+          entity_type: typeof promptData.entity_type === 'string' ? promptData.entity_type : undefined,
+          entity_label: typeof promptData.entity_label === 'string' ? promptData.entity_label : undefined,
+          field_label: typeof promptData.field_label === 'string' ? promptData.field_label : undefined,
+          attempted_value: typeof promptData.attempted_value === 'string' ? promptData.attempted_value : undefined,
+          table_name: tableName || undefined,
+          can_merge_incoming: promptData.can_merge_incoming === true,
+          policy_mode: promptData.policy_mode === 'optional_allow' ? 'optional_allow' : 'strict',
+          existing_matches: Array.isArray(promptData.existing_matches)
+            ? (promptData.existing_matches as AdminDuplicateMatchItem[])
+            : [],
+        });
+
+        if (decision.action === 'merge' && tableName && decision.targetId > 0) {
+          const incomingData =
+            resolvedBodyInput &&
+            typeof resolvedBodyInput === 'object' &&
+            !(resolvedBodyInput instanceof FormData) &&
+            !Array.isArray(resolvedBodyInput)
+              ? (resolvedBodyInput as Record<string, unknown>)
+              : {};
+          return apiFetch<T>('/api/duplicates/merge-incoming', {
+            method: 'POST',
+            body: {
+              table_name: tableName,
+              target_id: decision.targetId,
+              incoming_data: incomingData,
+              notes: decision.notes || '',
+            },
+            skipDuplicatePrompt: true,
+          });
+        }
+
+        if (decision.action === 'ignore' || decision.action === 'allow') {
+          const retryBody =
+            options.body &&
+            typeof options.body === 'object' &&
+            !(options.body instanceof FormData) &&
+            !Array.isArray(options.body)
+              ? {
+                  ...(options.body as Record<string, unknown>),
+                  allow_duplicate_override: true,
+                  duplicate_decision: decision.action,
+                  ...(decision.notes ? { duplicate_override_reason: decision.notes } : {}),
+                }
+              : options.body;
+          return apiFetch<T>(rawPath, {
+            ...options,
+            body: retryBody,
+            idempotencyKey: undefined,
+            skipDuplicatePrompt: true,
+            extraHeaders: {
+              ...(options.extraHeaders || {}),
+              'X-Allow-Duplicate-Override': '1',
+              'X-Duplicate-Decision': decision.action,
+            },
+          });
+        }
+
+        errMsg = 'Skipped duplicate entry (existing record kept unchanged).';
+        errCode = 'DUPLICATE_SKIPPED';
+      }
+      if (tracked) {
+        if (errCode === 'DUPLICATE_SKIPPED') {
+          markMutationCancelled();
+        } else {
+          markMutationFailed(errMsg);
+        }
+      }
       const errObj = new Error(errMsg) as Error & { status?: number; code?: string; payload?: unknown };
       errObj.status = res.status;
       errObj.code = errCode;

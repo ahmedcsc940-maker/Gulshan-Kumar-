@@ -11,6 +11,7 @@ import {
   type AuthedRequest,
   type GranularPermissions,
 } from '../auth.ts';
+import { enforceNoDuplicateEntity, findTableDuplicates } from '../duplicateGuard.ts';
 
 export const roomPersonsAndInventoryRouter = Router();
 
@@ -307,6 +308,25 @@ roomPersonsAndInventoryRouter.post(
       return;
     }
 
+    const personMatches = findTableDuplicates({
+      table: 'accommodation_persons',
+      column: 'name',
+      value: name,
+      selectCols: ['person_type', 'mobile', 'worker_id_ref'],
+      formatDetails: (r) => [String(r.person_type || ''), String(r.mobile || ''), String(r.worker_id_ref || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Accommodation',
+        entityLabel: 'Room Person / Occupant',
+        fieldLabel: 'Person Name',
+        attemptedValue: name,
+        matches: personMatches,
+      })
+    ) {
+      return;
+    }
+
     let targetRoom: { id: number; room_code: string; room_name: string; location_id: number; contract_id: number | null; status: string } | null =
       null;
     if (roomId) {
@@ -489,6 +509,25 @@ roomPersonsAndInventoryRouter.put(
 
     if (!name) {
       res.status(400).json({ error: 'Person Name is required.' });
+      return;
+    }
+    const editPersonMatches = findTableDuplicates({
+      table: 'accommodation_persons',
+      column: 'name',
+      value: name,
+      excludeId: personId,
+      selectCols: ['person_type', 'mobile', 'worker_id_ref'],
+      formatDetails: (r) => [String(r.person_type || ''), String(r.mobile || ''), String(r.worker_id_ref || '')].filter(Boolean).join(' · '),
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Accommodation',
+        entityLabel: 'Room Person / Occupant',
+        fieldLabel: 'Person Name',
+        attemptedValue: name,
+        matches: editPersonMatches,
+      })
+    ) {
       return;
     }
     if (!VALID_PERSON_TYPES.includes(personType as (typeof VALID_PERSON_TYPES)[number])) {
@@ -973,6 +1012,26 @@ roomPersonsAndInventoryRouter.post(
       return;
     }
 
+    const roomInvMatches = findTableDuplicates({
+      table: 'room_inventory_items',
+      column: 'item_name',
+      value: itemName,
+      extraWhere: [{ sql: 'room_id = ?', params: [access.room.id] }],
+      selectCols: ['item_type', 'total_stock', 'unit'],
+      formatDetails: (r) => `${r.item_type || ''} · Qty: ${r.total_stock ?? 0} ${r.unit || ''}`,
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Accommodation',
+        entityLabel: 'Room Inventory Item',
+        fieldLabel: 'Item Name',
+        attemptedValue: itemName,
+        matches: roomInvMatches,
+      })
+    ) {
+      return;
+    }
+
     const newId = db.transaction(() => {
       const ins = db
         .prepare(
@@ -1134,6 +1193,26 @@ roomPersonsAndInventoryRouter.put(
 
     if (!itemName) {
       res.status(400).json({ error: 'Item Name is required.' });
+      return;
+    }
+    const editRoomInvMatches = findTableDuplicates({
+      table: 'room_inventory_items',
+      column: 'item_name',
+      value: itemName,
+      excludeId: id,
+      extraWhere: [{ sql: 'room_id = ?', params: [Number(existing.room_id)] }],
+      selectCols: ['item_type', 'total_stock', 'unit'],
+      formatDetails: (r) => `${r.item_type || ''} · Qty: ${r.total_stock ?? 0} ${r.unit || ''}`,
+    });
+    if (
+      !enforceNoDuplicateEntity(req, res, {
+        entityType: 'Accommodation',
+        entityLabel: 'Room Inventory Item',
+        fieldLabel: 'Item Name',
+        attemptedValue: itemName,
+        matches: editRoomInvMatches,
+      })
+    ) {
       return;
     }
     if (!VALID_ITEM_TYPES.includes(itemType as (typeof VALID_ITEM_TYPES)[number])) {

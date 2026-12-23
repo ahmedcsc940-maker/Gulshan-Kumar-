@@ -715,17 +715,26 @@ function parseCookieValue(req: Request, name: string): string | null {
   return null;
 }
 
-export function extractSessionToken(req: Request): { token: string; source: 'header' | 'cookie' } | null {
+export function extractSessionTokens(req: Request): Array<{ token: string; source: 'header' | 'cookie' }> {
+  const tokens: Array<{ token: string; source: 'header' | 'cookie' }> = [];
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const rawToken = authHeader.slice(7).trim();
-    if (rawToken) return { token: rawToken, source: 'header' };
+    if (rawToken) tokens.push({ token: rawToken, source: 'header' });
   }
   const cookieToken = parseCookieValue(req, SESSION_COOKIE_NAME);
   if (cookieToken && cookieToken.trim()) {
-    return { token: cookieToken.trim(), source: 'cookie' };
+    const cleanCookie = cookieToken.trim();
+    if (!tokens.some((t) => t.token === cleanCookie)) {
+      tokens.push({ token: cleanCookie, source: 'cookie' });
+    }
   }
-  return null;
+  return tokens;
+}
+
+export function extractSessionToken(req: Request): { token: string; source: 'header' | 'cookie' } | null {
+  const tokens = extractSessionTokens(req);
+  return tokens[0] || null;
 }
 
 export function extractSessionTokenHash(req: Request): string | null {
@@ -736,6 +745,10 @@ export function extractSessionTokenHash(req: Request): string | null {
 function isOriginAllowedForCookieMutation(req: Request): boolean {
   const method = req.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+
+  // Browser-enforced Fetch Metadata: same-origin requests are guaranteed non-CSRF
+  const fetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (fetchSite === 'same-origin') return true;
 
   const allowedOrigins = new Set<string>();
   const addHostOrigins = (rawHost: string) => {
@@ -758,7 +771,14 @@ function isOriginAllowedForCookieMutation(req: Request): boolean {
 
   if (process.env.APP_URL && /^https?:\/\//i.test(process.env.APP_URL.trim())) {
     try {
-      allowedOrigins.add(new URL(process.env.APP_URL.trim()).origin.toLowerCase());
+      const appOrigin = new URL(process.env.APP_URL.trim()).origin.toLowerCase();
+      allowedOrigins.add(appOrigin);
+      const pairedDevPre = appOrigin.includes('://ais-dev-')
+        ? appOrigin.replace('://ais-dev-', '://ais-pre-')
+        : appOrigin.includes('://ais-pre-')
+        ? appOrigin.replace('://ais-pre-', '://ais-dev-')
+        : '';
+      if (pairedDevPre) allowedOrigins.add(pairedDevPre);
     } catch {
       // ignore malformed APP_URL
     }
@@ -783,20 +803,29 @@ function isOriginAllowedForCookieMutation(req: Request): boolean {
     }
   }
 
-  // Allow non-browser / same-origin requests with Sec-Fetch-Site: same-origin
-  const fetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
-  if (fetchSite === 'same-origin' || fetchSite === 'none') return true;
+  if (fetchSite === 'none') return true;
   if (fetchSite && fetchSite !== 'same-origin') return false;
   return true;
+}
+
+function isLoopbackProxyIp(ip: string): boolean {
+  const clean = String(ip || '').trim().toLowerCase();
+  return clean === '127.0.0.1' || clean === '::1' || clean === '::ffff:127.0.0.1' || clean === 'localhost';
 }
 
 export function checkLoginThrottle(
   ip: string,
   identifier: string
 ): { allowed: boolean; retryAfterSec?: number; delayMs: number; hasRecords: boolean } {
-  const keys = [`ip:${ip || 'unknown'}`];
+  const keys: string[] = [];
+  if (!isLoopbackProxyIp(ip)) {
+    keys.push(`ip:${ip || 'unknown'}`);
+  }
   const normId = String(identifier || '').trim().toLowerCase().slice(0, 120);
   if (normId) keys.push(`id:${normId}`);
+  if (keys.length === 0) {
+    return { allowed: true, delayMs: 0, hasRecords: false };
+  }
 
   const now = Date.now();
   let maxFailures = 0;
@@ -841,7 +870,10 @@ export function recordFailedLogin(
   ip: string,
   identifier: string
 ): { locked: boolean; failedCount: number; lockoutMinutes: number } {
-  const keys = [`ip:${ip || 'unknown'}`];
+  const keys: string[] = [];
+  if (!isLoopbackProxyIp(ip)) {
+    keys.push(`ip:${ip || 'unknown'}`);
+  }
   const normId = String(identifier || '').trim().toLowerCase().slice(0, 120);
   if (normId) keys.push(`id:${normId}`);
 
@@ -1040,56 +1072,12 @@ export function buildEnrichedAuthUser(session: {
 }
 
 export function resolveUserFromAuthHeader(req: AuthedRequest): AuthUser | null {
-  const extracted = extractSessionToken(req);
-  if (!extracted) return null;
+  const candidates = extractSessionTokens(req);
+  if (candidates.length === 0) return null;
 
-  const tokenHash = hashSessionToken(extracted.token);
-  const session = db
-    .prepare(
-      `SELECT s.token_hash, s.expires_at, u.id, u.full_name, u.email, u.mobile, u.role, u.sub_role, u.is_active, u.worker_id, u.staff_code,
-              COALESCE(u.can_view_full_bank_details, 0) as can_view_full_bank_details,
-              COALESCE(u.admin_otp_enabled, 1) as admin_otp_enabled,
-              COALESCE(u.mobile_verified, 0) as mobile_verified,
-              COALESCE(m.is_enabled, 0) as mfa_enabled_flag
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       LEFT JOIN admin_mfa_configs m ON m.user_id = u.id
-       WHERE s.token_hash = ?`
-    )
-    .get(tokenHash) as (AuthUser & { token_hash: string; expires_at: string; mfa_enabled_flag?: number }) | undefined;
-
-  if (!session) return null;
-  if (new Date(session.expires_at).getTime() <= Date.now()) {
-    revokeSession(tokenHash);
-    return null;
-  }
-  if (!session.is_active) {
-    revokeSession(tokenHash);
-    return null;
-  }
-
-  const user = buildEnrichedAuthUser(session);
-  req.user = user;
-  req.sessionTokenHash = tokenHash;
-  return user;
-}
-
-export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const extracted = extractSessionToken(req);
-  if (!extracted) {
-    res.status(401).json({ error: 'Authentication required', code: 'AUTH_REQUIRED' });
-    return;
-  }
-
-  if (extracted.source === 'cookie' && !isOriginAllowedForCookieMutation(req)) {
-    res.status(403).json({ error: 'Cross-origin request blocked for session security', code: 'CSRF_BLOCKED' });
-    return;
-  }
-
-  const tokenHash = hashSessionToken(extracted.token);
-  let session: (AuthUser & { token_hash: string; expires_at: string; mfa_enabled_flag?: number }) | undefined;
-  try {
-    session = db
+  for (const extracted of candidates) {
+    const tokenHash = hashSessionToken(extracted.token);
+    const session = db
       .prepare(
         `SELECT s.token_hash, s.expires_at, u.id, u.full_name, u.email, u.mobile, u.role, u.sub_role, u.is_active, u.worker_id, u.staff_code,
                 COALESCE(u.can_view_full_bank_details, 0) as can_view_full_bank_details,
@@ -1102,6 +1090,85 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
          WHERE s.token_hash = ?`
       )
       .get(tokenHash) as (AuthUser & { token_hash: string; expires_at: string; mfa_enabled_flag?: number }) | undefined;
+
+    if (!session) continue;
+    if (new Date(session.expires_at).getTime() <= Date.now()) {
+      revokeSession(tokenHash);
+      continue;
+    }
+    if (!session.is_active) {
+      revokeSession(tokenHash);
+      continue;
+    }
+
+    const user = buildEnrichedAuthUser(session);
+    req.user = user;
+    req.sessionTokenHash = tokenHash;
+    return user;
+  }
+
+  return null;
+}
+
+export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const candidates = extractSessionTokens(req);
+  if (candidates.length === 0) {
+    res.status(401).json({ error: 'Authentication required', code: 'AUTH_REQUIRED' });
+    return;
+  }
+
+  const lookupStmt = db.prepare(
+    `SELECT s.token_hash, s.expires_at, u.id, u.full_name, u.email, u.mobile, u.role, u.sub_role, u.is_active, u.worker_id, u.staff_code,
+            COALESCE(u.can_view_full_bank_details, 0) as can_view_full_bank_details,
+            COALESCE(u.admin_otp_enabled, 1) as admin_otp_enabled,
+            COALESCE(u.mobile_verified, 0) as mobile_verified,
+            COALESCE(m.is_enabled, 0) as mfa_enabled_flag
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     LEFT JOIN admin_mfa_configs m ON m.user_id = u.id
+     WHERE s.token_hash = ?`
+  );
+
+  let matched:
+    | {
+        extracted: { token: string; source: 'header' | 'cookie' };
+        tokenHash: string;
+        session: AuthUser & { token_hash: string; expires_at: string; mfa_enabled_flag?: number };
+      }
+    | undefined;
+  let sawExpired = false;
+  let sawDeactivated = false;
+  let sawInvalidCookie = false;
+
+  try {
+    for (const extracted of candidates) {
+      const tokenHash = hashSessionToken(extracted.token);
+      const session = lookupStmt.get(tokenHash) as
+        | (AuthUser & { token_hash: string; expires_at: string; mfa_enabled_flag?: number })
+        | undefined;
+
+      if (!session) {
+        if (extracted.source === 'cookie') sawInvalidCookie = true;
+        continue;
+      }
+
+      if (new Date(session.expires_at).getTime() <= Date.now()) {
+        revokeSession(tokenHash);
+        sawExpired = true;
+        if (extracted.source === 'cookie') sawInvalidCookie = true;
+        continue;
+      }
+
+      if (!session.is_active) {
+        revokeSession(tokenHash);
+        sawDeactivated = true;
+        if (extracted.source === 'cookie') sawInvalidCookie = true;
+        continue;
+      }
+
+      matched = { extracted, tokenHash, session };
+      break;
+    }
   } catch (err) {
     if (isDatabaseUnavailableError(err)) {
       res.status(503).json({
@@ -1114,28 +1181,27 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
     return;
   }
 
-  if (!session) {
-    if (extracted.source === 'cookie') clearSessionCookie(req, res);
+  if (!matched) {
+    if (sawInvalidCookie) clearSessionCookie(req, res);
+    if (sawDeactivated) {
+      res.status(403).json({ error: 'Account has been deactivated. Contact administrator.', code: 'ACCOUNT_DEACTIVATED' });
+      return;
+    }
+    if (sawExpired) {
+      res.status(401).json({ error: 'Session expired. Please log in again.', code: 'SESSION_EXPIRED' });
+      return;
+    }
     res.status(401).json({ error: 'Session expired or invalid. Please log in again.', code: 'SESSION_INVALID' });
     return;
   }
 
-  if (new Date(session.expires_at).getTime() <= Date.now()) {
-    revokeSession(tokenHash);
-    if (extracted.source === 'cookie') clearSessionCookie(req, res);
-    res.status(401).json({ error: 'Session expired. Please log in again.', code: 'SESSION_EXPIRED' });
+  if (matched.extracted.source === 'cookie' && !isOriginAllowedForCookieMutation(req)) {
+    res.status(403).json({ error: 'Cross-origin request blocked for session security', code: 'CSRF_BLOCKED' });
     return;
   }
 
-  if (!session.is_active) {
-    revokeSession(tokenHash);
-    if (extracted.source === 'cookie') clearSessionCookie(req, res);
-    res.status(403).json({ error: 'Account has been deactivated. Contact administrator.', code: 'ACCOUNT_DEACTIVATED' });
-    return;
-  }
-
-  req.user = buildEnrichedAuthUser(session);
-  req.sessionTokenHash = tokenHash;
+  req.user = buildEnrichedAuthUser(matched.session);
+  req.sessionTokenHash = matched.tokenHash;
   next();
 }
 
